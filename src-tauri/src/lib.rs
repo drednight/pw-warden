@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::io::BufWriter;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -625,38 +624,6 @@ fn decode_pcap(path: String, out_dir: Option<String>) -> Result<String, String> 
     ))
 }
 
-/// Путь к проверенному движку PWtool рядом с данными.
-fn pwtool_exe() -> Result<PathBuf, String> {
-    let exe = data_root()
-        .parent()
-        .map(|p| p.join("pwtool.exe"))
-        .unwrap_or_else(|| PathBuf::from("pwtool.exe"));
-    if exe.exists() {
-        Ok(exe)
-    } else {
-        Err(format!("не найден {}", exe.display()))
-    }
-}
-
-/// Выполнить команду PWtool и вернуть её вывод.
-///
-/// Пока разбор протокола переносится в PW Warden, расшифровка и
-/// восстановление ключей идут через проверенный движок PWtool.
-#[tauri::command]
-fn run_pwtool(args: Vec<String>) -> Result<String, String> {
-    let exe = pwtool_exe()?;
-    let out = Command::new(exe)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("не удалось запустить pwtool: {e}"))?;
-    Ok(format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    ))
-}
-
-
 /// Реплики игрока с указанным ником из чатов всех записей.
 #[tauri::command]
 fn player_lines(nick: String) -> Result<TableData, String> {
@@ -680,6 +647,160 @@ fn player_lines(nick: String) -> Result<TableData, String> {
         }
     }
     Ok(TableData { header, rows })
+}
+
+/// Импортировать ключи из файла в локальный keys.txt (старые записи не удаляются).
+#[tauri::command]
+fn import_keys(path: String) -> Result<String, String> {
+    let dst = data_root().join("Ключи").join("keys.txt");
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let src = std::fs::read_to_string(&path)
+        .map_err(|e| format!("не удалось прочитать {path}: {e}"))?;
+    let mut text = std::fs::read_to_string(&dst).unwrap_or_default();
+    let mut known: BTreeSet<String> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("conn="))
+        .map(|r| r.split('|').next().unwrap_or("").to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut added = 0usize;
+    for line in src.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("conn=") else { continue };
+        let conn = rest.split('|').next().unwrap_or("").to_string();
+        if conn.is_empty() || !known.insert(conn) {
+            continue;
+        }
+        if !text.ends_with('\n') && !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+        added += 1;
+    }
+    std::fs::write(&dst, text).map_err(|e| e.to_string())?;
+    Ok(format!("добавлено ключей: {added} → {}", dst.display()))
+}
+
+/// Восстановить ключ для записи без рукопожатия.
+///
+/// Собирает серверные TCP-потоки порта 29000, перебирает ключи из `keys.txt`
+/// и сдвиги ключевого потока RC4 и проверяет, что после расшифровки поток
+/// читается как последовательность GNET-пакетов. Найденный поток сохраняется
+/// рядом с записью как `s2c_восстановленный.bin`.
+#[tauri::command]
+fn recover_key(dir: String) -> Result<String, String> {
+    const SERVER_PORT: u16 = 29000;
+    const PROBE: usize = 64;
+    const CONFIRM: usize = 8192;
+    const MAX_SKIP: usize = 1_000_000;
+
+    let pcap = Path::new(&dir).join("запись.pcap");
+    let mut rd = PcapInput::open(&pcap.display().to_string())?;
+    let linktype = rd.linktype();
+    // Потоки сервер → клиент по соединениям.
+    let mut streams: BTreeMap<String, (pwcap::stream::Reassembler, Vec<u8>)> = BTreeMap::new();
+    while let Some((ts, data)) = rd.next().map_err(|e| e.to_string())? {
+        let Some(seg) = pwcap::net::parse_frame(&data, linktype, ts) else { continue };
+        if seg.sport != SERVER_PORT && seg.dport != SERVER_PORT {
+            continue;
+        }
+        let server_first = seg.sport == SERVER_PORT;
+        let conn = if server_first {
+            pwcap::ConnKey {
+                server_ip: seg.src,
+                server_port: seg.sport,
+                client_ip: seg.dst,
+                client_port: seg.dport,
+            }
+        } else {
+            pwcap::ConnKey {
+                server_ip: seg.dst,
+                server_port: seg.dport,
+                client_ip: seg.src,
+                client_port: seg.sport,
+            }
+        };
+        let entry = streams
+            .entry(pwcap::net::conn_str(&conn))
+            .or_insert_with(|| (pwcap::stream::Reassembler::new(), Vec::new()));
+        if server_first {
+            let (out, _) = entry.0.add(seg.seq, &seg.payload, false);
+            entry.1.extend_from_slice(&out);
+        }
+    }
+    if streams.is_empty() {
+        return Err("в записи нет TCP-потоков порта 29000".into());
+    }
+    let keys_path = data_root().join("Ключи").join("keys.txt");
+    let store = pwcap::KeyStore::new(Some(&keys_path.display().to_string()));
+    if store.entries.is_empty() {
+        return Err(format!("нет ключей в {}", keys_path.display()));
+    }
+
+    // Лучший вариант: (ключ, сдвиг, длина цепочки, соединение).
+    let mut best: Option<(usize, usize, usize, String)> = None;
+    for (conn, (_re, stream)) in streams.iter() {
+        if stream.len() < PROBE * 2 {
+            continue;
+        }
+        let max_skip = (stream.len().saturating_sub(CONFIRM)).min(MAX_SKIP);
+        for (ki, entry) in store.entries.iter().enumerate() {
+            if entry.ks.len() != 16 {
+                continue;
+            }
+            // Ключевой поток считается один раз на весь диапазон перебора.
+            let mut ks = vec![0u8; max_skip + CONFIRM];
+            pwcap::crypto::Rc4::new(&entry.ks).crypt(&mut ks);
+            for skip in 0..=max_skip {
+                let probe: Vec<u8> = stream[skip..skip + PROBE]
+                    .iter()
+                    .zip(&ks[skip..skip + PROBE])
+                    .map(|(a, b)| a ^ b)
+                    .collect();
+                if pwcap::protocol::looks_like_packets(&probe).is_none() {
+                    continue;
+                }
+                let long: Vec<u8> = stream[skip..skip + CONFIRM]
+                    .iter()
+                    .zip(&ks[skip..skip + CONFIRM])
+                    .map(|(a, b)| a ^ b)
+                    .collect();
+                if let Some(chain) = pwcap::protocol::looks_like_packets(&long) {
+                    if best.as_ref().map(|b| chain > b.2).unwrap_or(true) {
+                        best = Some((ki, skip, chain, conn.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((ki, skip, chain, conn)) = best else {
+        return Err("ключ не подошёл: ни один сдвиг не дал читаемого потока".into());
+    };
+    let entry = &store.entries[ki];
+    let stream = &streams[&conn].1;
+    let mut ks = vec![0u8; skip + stream.len()];
+    pwcap::crypto::Rc4::new(&entry.ks).crypt(&mut ks);
+    let plain: Vec<u8> = stream
+        .iter()
+        .zip(&ks[skip..])
+        .map(|(a, b)| a ^ b)
+        .collect();
+    let out = Path::new(&dir).join("s2c_восстановленный.bin");
+    std::fs::write(&out, &plain).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "поток {conn}: ключ {} ← {}, сдвиг {skip}, цепочка {chain}; сохранено {} байт в {}",
+        pwcap::net::ip_str(entry.conn.client_ip),
+        pwcap::net::ip_str(entry.conn.server_ip),
+        plain.len(),
+        out.display()
+    ))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -720,7 +841,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, pick_folder, pick_files, run_pwtool, start_capture, stop_capture, player_lines, devices, decode_pcap
+            recordings, table, chat, characters, guilds, pick_folder, pick_files, start_capture, stop_capture, player_lines, devices, decode_pcap, import_keys, recover_key
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска PW Warden");

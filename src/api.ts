@@ -108,10 +108,16 @@ export async function pickFiles(filters: string[]): Promise<string[]> {
   return invoke<string[]>("pick_files", { filters });
 }
 
-/** Выполнить команду PWtool и вернуть её вывод. */
-export async function runPwtool(args: string[]): Promise<string> {
-  if (!inTauri()) return "в браузере PWtool недоступен";
-  return invoke<string>("run_pwtool", { args });
+/** Импортировать ключи из файла в локальный кэш. */
+export async function importKeys(path: string): Promise<string> {
+  if (!inTauri()) return "импорт ключей доступен только в приложении PW Warden";
+  return invoke<string>("import_keys", { path });
+}
+
+/** Восстановить ключ для записи без рукопожатия. */
+export async function recoverKey(dir: string): Promise<string> {
+  if (!inTauri()) return "восстановление ключа доступно только в приложении PW Warden";
+  return invoke<string>("recover_key", { dir });
 }
 
 /** Локальные IPv4-адреса интерфейсов для выбора адаптера. */

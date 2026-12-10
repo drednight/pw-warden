@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, pickFiles, recordings, runPwtool } from "../api";
+import { decodePcap, importKeys, pickFiles, recordings, recoverKey } from "../api";
 import type { PageResult } from "../types";
 import { bytes, esc } from "../util";
 
@@ -54,7 +54,7 @@ export async function renderDecode(): Promise<PageResult> {
       root.querySelector("#add-keys")?.addEventListener("click", async () => {
         for (const k of await pickFiles(["txt"])) {
           log("импорт ключей " + k);
-          log(await runPwtool(["keys", "import", k]));
+          log(await importKeys(k));
         }
       });
       root.querySelectorAll<HTMLElement>("[data-decode]").forEach((b) => {
@@ -73,7 +73,7 @@ export async function renderDecode(): Promise<PageResult> {
       root.querySelector("#recover")?.addEventListener("click", async () => {
         const dir = root.querySelector<HTMLSelectElement>("#recover-target")!.value;
         log("восстановление ключа " + dir);
-        log(await runPwtool(["recover", dir]));
+        log(await recoverKey(dir));
       });
     },
   };
