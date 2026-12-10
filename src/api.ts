@@ -1,0 +1,136 @@
+/**
+ * Доступ к данным.
+ *
+ * В окне Tauri команды выполняет Rust-ядро. В обычном браузере (npm run dev
+ * без Tauri) используется демонстрационный набор из настоящих разборов
+ * PWtool, чтобы вёрстку можно было проверять без запуска приложения.
+ */
+import { invoke } from "@tauri-apps/api/core";
+import type { Character, Guild, Recording, TableData } from "./types";
+
+export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
+
+const DEMO_RECORDINGS: Recording[] = [
+  { name: "2026-12-06_20-17-10", path: "…\\Записи\\2026-12-06_20-17-10", size: 17_118_132, decoded: true,
+    tables: ["clan.csv", "entities.csv", "guilds.csv", "role_faction.csv", "classes.csv"], has_chat: true },
+  { name: "2026-12-05_20-17-37", path: "…\\Записи\\2026-12-05_20-17-37", size: 12_903_118, decoded: true,
+    tables: ["clan.csv", "entities.csv", "guilds.csv"], has_chat: true },
+  { name: "2026-12-04_14-13-26", path: "…\\Записи\\2026-12-04_14-13-26", size: 9_812_430, decoded: true,
+    tables: ["clan.csv", "entities.csv", "guilds.csv"], has_chat: true },
+  { name: "2026-12-03_16-18-06", path: "…\\Записи\\2026-12-03_16-18-06", size: 7_024_991, decoded: true,
+    tables: ["clan.csv", "entities.csv", "guilds.csv"], has_chat: true },
+  { name: "2026-12-02_20-04-58", path: "…\\Записи\\2026-12-02_20-04-58", size: 4_112_008, decoded: false,
+    tables: [], has_chat: false },
+];
+
+const DEMO_CLAN: TableData = {
+  header: ["id", "Никнейм", "Титул", "Уровень", "Класс", "Должность", "Доблесть"],
+  rows: [
+    ["4976", "ТвояMамка", "Настя", "105", "Паладин", "Капитан", "43"],
+    ["31856", "Рpriorа", "Блэк", "105", "Лучник", "Капитан", "212"],
+    ["7584500", "Angel_Fox", "Марина", "105", "Друид", "Рядовой", "240"],
+    ["13320677", "Sway", "Карина", "105", "Друид", "Майор", "240"],
+    ["13287682", "Crаg_Hack", "Игоръ", "105", "Маг", "Мастер", "42"],
+    ["2082946116", "Шaлyнишкa", "Анатолий", "105", "Убийца", "Рядовой", "56"],
+    ["2072399923", "Deplоre", "Лёша", "105", "Убийца", "Рядовой", "48"],
+  ],
+};
+
+const DEMO_GUILDS: TableData = {
+  header: ["Сцена", "ID", "Название", "Участников", "Рейтинг единства", "Ранг", "Мастер"],
+  rows: [
+    ["694629", "1613", "Eternals", "190", "29865", "1", "13287682"],
+    ["694629", "93015", "Aura", "200", "25406", "0", "2070239120"],
+    ["694629", "6", "Murr", "189", "20171", "1", "7760769"],
+    ["694629", "42446", "КopниOзеp", "199", "43327", "1", "12084774"],
+    ["694629", "51285", "Order", "200", "29486", "1", "2083156641"],
+  ],
+};
+
+const DEMO_CHAT: TableData = {
+  header: ["время", "тип", "канал", "id", "автор", "текст"],
+  rows: [
+    ["20:17:26.667", "реплика игрока", "1", "2069946672", "GeroStraz", "Вар и дд в ми с пб"],
+    ["20:17:49.463", "реплика игрока", "1", "2069946672", "GeroStraz", "мист + дд в ми"],
+    ["20:17:57.659", "системное сообщение", "11", "", "", "{IDICON:92} перенос урона"],
+    ["20:18:02.114", "реплика игрока", "12", "2070524471", "Крусс", "кто в кх?"],
+    ["20:20:45.902", "реплика игрока", "1", "154684736", "Shomchik", "кто в рейд на дракона?"],
+  ],
+};
+
+const DEMO_CHARACTERS: Character[] = [
+  { id: 7584500, nick: "Angel_Fox", cls: "Друид", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "240", prev_nicks: [], clan_history: ["Eternals (1613)"] },
+  { id: 2082946116, nick: "Шaлyнишкa", cls: "Убийца", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "56", prev_nicks: [], clan_history: ["Eternals (1613)"] },
+  { id: 2072399923, nick: "Deplоre", cls: "Убийца", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "48", prev_nicks: [], clan_history: ["Eternals (1613)"] },
+  { id: 2081622497, nick: "Singulaг", cls: "Убийца", guild: "", guild_id: 0, level: "105", post: "", merit: "", prev_nicks: [], clan_history: [] },
+  { id: 2070239120, nick: "Somehalе", cls: "Жнец", guild: "Aura", guild_id: 93015, level: "105", post: "Рядовой", merit: "150", prev_nicks: ["Sоmehale"], clan_history: ["Aura (93015)"] },
+  { id: 13218705, nick: "oтБога", cls: "Шаман", guild: "Murr", guild_id: 6, level: "105", post: "Мастер", merit: "20", prev_nicks: [], clan_history: ["Murr (6)"] },
+];
+
+const DEMO_GUILD_LIST: Guild[] = [
+  { id: 1613, name: "Eternals", members: 190, unity: 29865, rank: 1, master: 13287682 },
+  { id: 93015, name: "Aura", members: 200, unity: 25406, rank: 0, master: 2070239120 },
+  { id: 6, name: "Murr", members: 189, unity: 20171, rank: 1, master: 7760769 },
+  { id: 42446, name: "КopниOзеp", members: 199, unity: 43327, rank: 1, master: 12084774 },
+  { id: 51285, name: "Order", members: 200, unity: 29486, rank: 1, master: 2083156641 },
+];
+
+export async function recordings(): Promise<Recording[]> {
+  return inTauri() ? invoke<Recording[]>("recordings") : DEMO_RECORDINGS;
+}
+
+export async function table(session: string, name: string): Promise<TableData> {
+  if (!inTauri()) return name.startsWith("guilds") ? DEMO_GUILDS : DEMO_CLAN;
+  return invoke<TableData>("table", { session, name });
+}
+
+export async function chat(session: string): Promise<TableData> {
+  return inTauri() ? invoke<TableData>("chat", { session }) : DEMO_CHAT;
+}
+
+export async function characters(): Promise<Character[]> {
+  return inTauri() ? invoke<Character[]>("characters") : DEMO_CHARACTERS;
+}
+
+export async function guilds(): Promise<Guild[]> {
+  return inTauri() ? invoke<Guild[]>("guilds") : DEMO_GUILD_LIST;
+}
+
+/** Выбрать папку проводником (только в приложении). */
+export async function pickFolder(start?: string): Promise<string | null> {
+  if (!inTauri()) return null;
+  return invoke<string | null>("pick_folder", { start: start ?? null });
+}
+
+/** Выбрать файлы проводником (только в приложении). */
+export async function pickFiles(filters: string[]): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("pick_files", { filters });
+}
+
+/** Выполнить команду PWtool и вернуть её вывод. */
+export async function runPwtool(args: string[]): Promise<string> {
+  if (!inTauri()) return "в браузере PWtool недоступен";
+  return invoke<string>("run_pwtool", { args });
+}
+
+/** Начать запись трафика в папку. */
+export async function startCapture(dir: string, adapter?: number): Promise<string> {
+  if (!inTauri()) throw new Error("запись доступна только в приложении PW Warden");
+  return invoke<string>("start_capture", { dir, adapter: adapter ?? null });
+}
+
+/** Остановить запись. */
+export async function stopCapture(): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("stop_capture");
+}
+
+/** Реплики игрока из всех чатов. */
+export async function playerLines(nick: string): Promise<TableData> {
+  if (!inTauri()) {
+    const rows = DEMO_CHAT.rows.filter((r) => r[4] === nick);
+    return { header: DEMO_CHAT.header, rows };
+  }
+  return invoke<TableData>("player_lines", { nick });
+}

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Базовые права главного окна PW Warden",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

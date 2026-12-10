@@ -1,0 +1,548 @@
+//! Rust-ядро PW Warden: читает данные записей и базы PWtool.
+//!
+//! Интерфейс на TypeScript вызывает эти команды через Tauri. Тяжёлый разбор
+//! протокола сюда переносится постепенно из проекта PWtool.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::Manager;
+
+/// Где лежат данные PWtool. Путь можно переопределить переменной PW_DATA.
+fn data_root() -> PathBuf {
+    std::env::var_os("PW_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Projects\Клан-доблесть\PW-Tool\PWtool"))
+}
+
+#[derive(Serialize)]
+pub struct Recording {
+    name: String,
+    path: String,
+    size: u64,
+    decoded: bool,
+    tables: Vec<String>,
+    has_chat: bool,
+}
+
+#[derive(Serialize)]
+pub struct TableData {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+#[derive(Serialize, Default)]
+pub struct Character {
+    id: u32,
+    nick: String,
+    cls: String,
+    guild: String,
+    guild_id: u32,
+    level: String,
+    post: String,
+    merit: String,
+    /// Другие ники этого же ID, встреченные в записях.
+    prev_nicks: Vec<String>,
+    /// Гильдии, в которых персонаж встречался (ID и название).
+    clan_history: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct Guild {
+    id: u32,
+    name: String,
+    members: u32,
+    unity: u32,
+    rank: u32,
+    master: u32,
+}
+
+fn dir_size(path: &Path) -> u64 {
+    std::fs::read_dir(path)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() {
+                        dir_size(&p)
+                    } else {
+                        e.metadata().map(|m| m.len()).unwrap_or(0)
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Все записи в папке PWtool\\Записи, свежие сверху.
+#[tauri::command]
+fn recordings() -> Result<Vec<Recording>, String> {
+    let root = data_root().join("Записи");
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Ok(out);
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".csv"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tables.sort();
+        let decoded = path.join("s2c.bin").exists();
+        let has_chat = path.join("чат_весь.csv").exists();
+        out.push(Recording {
+            name,
+            path: path.display().to_string(),
+            size: dir_size(&path),
+            decoded,
+            tables,
+            has_chat,
+        });
+    }
+    out.sort_by(|a, b| b.name.cmp(&a.name));
+    Ok(out)
+}
+
+/// Безопасное имя файла внутри папки: без переходов вверх по пути.
+fn safe_name(name: &str) -> Result<(), String> {
+    if name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err(format!("недопустимое имя файла: {name}"));
+    }
+    Ok(())
+}
+
+/// Таблица `таблицы\\<name>` из записи.
+#[tauri::command]
+fn table(session: String, name: String) -> Result<TableData, String> {
+    safe_name(&session)?;
+    safe_name(&name)?;
+    let path = data_root()
+        .join("Записи")
+        .join(session)
+        .join("таблицы")
+        .join(name);
+    let (header, rows) = read_csv(&path)?;
+    Ok(TableData { header, rows })
+}
+
+/// Чат записи (`чат_весь.csv`).
+#[tauri::command]
+fn chat(session: String) -> Result<TableData, String> {
+    safe_name(&session)?;
+    let path = data_root().join("Записи").join(session).join("чат_весь.csv");
+    let (header, rows) = read_csv(&path)?;
+    Ok(TableData { header, rows })
+}
+
+/// Колонка CSV по имени заголовка.
+fn col(header: &[String], name: &str) -> Option<usize> {
+    header.iter().position(|h| h == name)
+}
+
+/// Значение ячейки по номеру колонки (пустая строка, если её нет).
+fn get(row: &[String], i: Option<usize>) -> String {
+    i.and_then(|i| row.get(i)).cloned().unwrap_or_default()
+}
+
+/// Слить поля персонажа: свежее перекрывает старое, старые ники и кланы копятся.
+fn merge(
+    chars: &mut BTreeMap<u32, Character>,
+    prev_nicks: &mut BTreeMap<u32, BTreeSet<String>>,
+    clan_seen: &mut BTreeMap<u32, BTreeSet<u32>>,
+    c: Character,
+) {
+    let e = chars
+        .entry(c.id)
+        .or_insert_with(|| Character { id: c.id, ..Default::default() });
+    if !c.nick.is_empty() {
+        if !e.nick.is_empty() && e.nick != c.nick {
+            prev_nicks.entry(c.id).or_default().insert(e.nick.clone());
+        }
+        e.nick = c.nick;
+    }
+    if !c.cls.is_empty() {
+        e.cls = c.cls;
+    }
+    if c.guild_id != 0 {
+        e.guild_id = c.guild_id;
+        clan_seen.entry(c.id).or_default().insert(c.guild_id);
+    }
+    if !c.guild.is_empty() {
+        e.guild = c.guild;
+    }
+    if !c.level.is_empty() {
+        e.level = c.level;
+    }
+    if !c.post.is_empty() {
+        e.post = c.post;
+    }
+    if !c.merit.is_empty() {
+        e.merit = c.merit;
+    }
+}
+
+/// Все персонажи из всех разборов и базы, слитые по ID.
+///
+/// Приоритет полей: role_faction (4817) > clan (4503) > entities (92/108),
+/// база PWtool даёт начальные значения. Так устаревшая надпись из состава
+/// клана не затирает свежие данные.
+#[tauri::command]
+fn characters() -> Result<Vec<Character>, String> {
+    let root = data_root();
+    let mut guild_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut chars: BTreeMap<u32, Character> = BTreeMap::new();
+    let mut prev_nicks: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    let mut clan_seen: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+
+    if let Ok((header, rows)) = read_csv(&root.join("База").join("персонажи.csv")) {
+        for r in rows {
+            let Ok(id) = get(&r, col(&header, "id")).parse() else { continue };
+            merge(&mut chars, &mut prev_nicks, &mut clan_seen, Character {
+                id,
+                nick: get(&r, col(&header, "Никнейм")),
+                cls: get(&r, col(&header, "Класс")),
+                guild: get(&r, col(&header, "Клан")),
+                guild_id: get(&r, col(&header, "ID клана")).parse().unwrap_or(0),
+                level: get(&r, col(&header, "Уровень")),
+                post: get(&r, col(&header, "Должность")),
+                merit: get(&r, col(&header, "Доблесть")),
+                ..Default::default()
+            });
+        }
+    }
+    if let Ok((header, rows)) = read_csv(&root.join("База").join("гильдии.csv")) {
+        for r in rows {
+            let Ok(id) = get(&r, col(&header, "id")).parse() else { continue };
+            guild_names.insert(id, get(&r, col(&header, "Название")));
+        }
+    }
+
+    let Ok(rd) = std::fs::read_dir(root.join("Записи")) else {
+        return Ok(chars.into_values().collect());
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let tables = dir.join("таблицы");
+        if let Ok((header, rows)) = read_csv(&tables.join("guilds.csv")) {
+            let (gi, ni) = (col(&header, "ID"), col(&header, "Название"));
+            for r in rows {
+                if let Ok(id) = get(&r, gi).parse() {
+                    guild_names.entry(id).or_insert_with(|| get(&r, ni));
+                }
+            }
+        }
+        if let Ok((header, rows)) = read_csv(&tables.join("entities.csv")) {
+            let (id, nick) = (col(&header, "id"), col(&header, "Никнейм"));
+            for r in rows {
+                if let Ok(cid) = get(&r, id).parse() {
+                    merge(&mut chars, &mut prev_nicks, &mut clan_seen,
+                        Character { id: cid, nick: get(&r, nick), ..Default::default() });
+                }
+            }
+        }
+        if let Ok((header, rows)) = read_csv(&tables.join("clan.csv")) {
+            for r in rows {
+                let Ok(cid) = get(&r, col(&header, "id")).parse() else { continue };
+                merge(&mut chars, &mut prev_nicks, &mut clan_seen, Character {
+                    id: cid,
+                    nick: get(&r, col(&header, "Никнейм")),
+                    cls: get(&r, col(&header, "Класс")),
+                    level: get(&r, col(&header, "Уровень")),
+                    post: get(&r, col(&header, "Должность")),
+                    merit: get(&r, col(&header, "Доблесть")),
+                    ..Default::default()
+                });
+            }
+        }
+        if let Ok((header, rows)) = read_csv(&tables.join("role_faction.csv")) {
+            for r in rows {
+                let Ok(cid) = get(&r, col(&header, "id")).parse() else { continue };
+                merge(&mut chars, &mut prev_nicks, &mut clan_seen, Character {
+                    id: cid,
+                    nick: get(&r, col(&header, "Никнейм")),
+                    cls: get(&r, col(&header, "Класс")),
+                    guild_id: get(&r, col(&header, "Клан")).parse().unwrap_or(0),
+                    post: get(&r, col(&header, "Должность")),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    for c in chars.values_mut() {
+        if c.guild.is_empty() && c.guild_id != 0 {
+            if let Some(n) = guild_names.get(&c.guild_id) {
+                c.guild = n.clone();
+            }
+        }
+        if c.guild_id != 0 {
+            clan_seen.entry(c.id).or_default().insert(c.guild_id);
+        }
+        c.prev_nicks = prev_nicks
+            .get(&c.id)
+            .map(|s| s.iter().filter(|n| **n != c.nick).cloned().collect())
+            .unwrap_or_default();
+        c.clan_history = clan_seen
+            .get(&c.id)
+            .map(|s| {
+                s.iter()
+                    .map(|id| match guild_names.get(id) {
+                        Some(n) => format!("{} ({})", n, id),
+                        None => id.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    Ok(chars.into_values().collect())
+}
+
+/// Гильдии из базы и всех записей, слитые по ID.
+#[tauri::command]
+fn guilds() -> Result<Vec<Guild>, String> {
+    let root = data_root();
+    let mut map: BTreeMap<u32, Guild> = BTreeMap::new();
+    let mut sources: Vec<PathBuf> = vec![root.join("База").join("гильдии.csv")];
+    if let Ok(rd) = std::fs::read_dir(root.join("Записи")) {
+        for d in rd.flatten() {
+            let p = d.path().join("таблицы").join("guilds.csv");
+            if p.exists() { sources.push(p); }
+        }
+    }
+    for path in sources {
+        let Ok((header, rows)) = read_csv(&path) else { continue };
+        let col = |n: &str| header.iter().position(|h| h == n);
+        let (id, name) = (col("ID").or_else(|| col("id")), col("Название"));
+        let (members, unity) = (col("Участников"), col("Рейтинг единства").or_else(|| col("Фонд")));
+        let (rank, master) = (col("Ранг"), col("Мастер"));
+        for r in rows {
+            let Some(id) = id.and_then(|i| r.get(i)).and_then(|v| v.parse().ok()) else { continue };
+            let g = |i: Option<usize>| i.and_then(|i| r.get(i)).cloned().unwrap_or_default();
+            let e = map.entry(id).or_insert(Guild { id, name: String::new(), members: 0, unity: 0, rank: 0, master: 0 });
+            if e.name.is_empty() { e.name = g(name); }
+            let m: u32 = g(members).parse().unwrap_or(0);
+            if m > 0 { e.members = m; }
+            let u: u32 = g(unity).parse().unwrap_or(0);
+            if u > 0 { e.unity = u; }
+            let rk: u32 = g(rank).parse().unwrap_or(0);
+            if rk > 0 { e.rank = rk; }
+            let ms: u32 = g(master).parse().unwrap_or(0);
+            if ms > 0 { e.master = ms; }
+        }
+    }
+    Ok(map.into_values().collect())
+}
+
+/// Прочитать CSV с разделителем «;» и BOM (формат выгрузок PWtool).
+fn read_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("не удалось прочитать {}: {e}", path.display()))?;
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header: Vec<String> = lines
+        .next()
+        .ok_or_else(|| format!("пустой файл: {}", path.display()))?
+        .split(';')
+        .map(clean)
+        .collect();
+    let rows = lines.map(|l| l.split(';').map(clean).collect()).collect();
+    Ok((header, rows))
+}
+
+/// Снять кавычки и лишние пробелы у значения CSV.
+fn clean(s: &str) -> String {
+    let s = s.trim();
+    let s = s.strip_prefix('"').unwrap_or(s);
+    let s = s.strip_suffix('"').unwrap_or(s);
+    s.replace("\"\"", "\"")
+}
+
+/// Выбрать папку системным проводником.
+#[tauri::command]
+fn pick_folder(start: Option<String>) -> Option<String> {
+    let mut d = rfd::FileDialog::new();
+    if let Some(s) = start.filter(|s| !s.is_empty()) {
+        d = d.set_directory(s);
+    }
+    d.pick_folder().map(|p| p.display().to_string())
+}
+
+/// Выбрать файлы системным проводником (`filters` — расширения без точки).
+#[tauri::command]
+fn pick_files(filters: Vec<String>) -> Vec<String> {
+    let refs: Vec<&str> = filters.iter().map(String::as_str).collect();
+    let mut d = rfd::FileDialog::new();
+    if !refs.is_empty() {
+        d = d.add_filter("Файлы", &refs);
+    }
+    d.pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+
+/// Запущенная запись трафика (дочерний процесс PWtool).
+struct CaptureProcess(Mutex<Option<Child>>);
+
+/// Путь к проверенному движку PWtool рядом с данными.
+fn pwtool_exe() -> Result<PathBuf, String> {
+    let exe = data_root()
+        .parent()
+        .map(|p| p.join("pwtool.exe"))
+        .unwrap_or_else(|| PathBuf::from("pwtool.exe"));
+    if exe.exists() {
+        Ok(exe)
+    } else {
+        Err(format!("не найден {}", exe.display()))
+    }
+}
+
+/// Выполнить команду PWtool и вернуть её вывод.
+///
+/// Пока разбор протокола переносится в PW Warden, расшифровка и
+/// восстановление ключей идут через проверенный движок PWtool.
+#[tauri::command]
+fn run_pwtool(args: Vec<String>) -> Result<String, String> {
+    let exe = pwtool_exe()?;
+    let out = Command::new(exe)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("не удалось запустить pwtool: {e}"))?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+/// Начать запись трафика в папку `dir`.
+#[tauri::command]
+fn start_capture(
+    state: tauri::State<CaptureProcess>,
+    dir: String,
+    adapter: Option<usize>,
+) -> Result<String, String> {
+    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("запись уже идёт".into());
+    }
+    let exe = pwtool_exe()?;
+    let pcap = Path::new(&dir).join("запись.pcap");
+    let pcap_text = pcap.display().to_string();
+    let mut cmd = Command::new(exe);
+    cmd.arg("capture").arg(&pcap_text);
+    if let Some(n) = adapter {
+        cmd.arg(n.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("не удалось запустить pwtool: {e}"))?;
+    *guard = Some(child);
+    Ok(pcap_text)
+}
+
+/// Остановить запись.
+#[tauri::command]
+fn stop_capture(state: tauri::State<CaptureProcess>) -> Result<(), String> {
+    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Ok(())
+}
+
+
+/// Реплики игрока с указанным ником из чатов всех записей.
+#[tauri::command]
+fn player_lines(nick: String) -> Result<TableData, String> {
+    let mut header: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let root = data_root().join("Записи");
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let Ok((h, rs)) = read_csv(&dir.join("чат_весь.csv")) else { continue };
+            if header.is_empty() {
+                header = h.clone();
+            }
+            let author = h.iter().position(|x| x == "автор");
+            let Some(ai) = author else { continue };
+            for r in rs {
+                if r.get(ai).map(|a| !nick.is_empty() && a.eq_ignore_ascii_case(&nick)).unwrap_or(false) {
+                    rows.push(r);
+                }
+            }
+        }
+    }
+    Ok(TableData { header, rows })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(CaptureProcess(Mutex::new(None)))
+        .setup(|app| {
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::TrayIconBuilder;
+            let open = MenuItem::with_id(app, "open", "Открыть PW Warden", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("PW Warden")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Крестик прячет окно в трей, а не завершает программу.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            recordings, table, chat, characters, guilds, pick_folder, pick_files, run_pwtool, start_capture, stop_capture, player_lines
+        ])
+        .run(tauri::generate_context!())
+        .expect("ошибка запуска PW Warden");
+}
