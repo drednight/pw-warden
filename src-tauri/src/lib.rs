@@ -5,8 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::io::BufWriter;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use serde::Serialize;
 use tauri::Manager;
@@ -400,8 +403,227 @@ fn pick_files(filters: Vec<String>) -> Vec<String> {
 }
 
 
-/// Запущенная запись трафика (дочерний процесс PWtool).
-struct CaptureProcess(Mutex<Option<Child>>);
+/// Идущая запись трафика в pcap.
+struct CaptureHandle {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    writer: Arc<Mutex<pwcap::pcapio::PcapWriter<BufWriter<std::fs::File>>>>,
+}
+
+/// Общее состояние записи: одновременно идёт не более одной.
+struct CaptureState(Mutex<Option<CaptureHandle>>);
+
+/// Метка времени кадра.
+fn now_ts() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Разобрать IPv4-адрес из строки.
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let p: Vec<u8> = s.split('.').filter_map(|x| x.parse().ok()).collect();
+    if p.len() == 4 {
+        Some([p[0], p[1], p[2], p[3]])
+    } else {
+        None
+    }
+}
+
+/// IPv4-адреса локальных интерфейсов: из них выбирается адаптер.
+#[tauri::command]
+fn devices() -> Vec<String> {
+    pwcap::capture::local_ipv4s()
+        .iter()
+        .map(|ip| pwcap::net::ip_str(*ip))
+        .collect()
+}
+
+/// Начать запись трафика в папку `dir`.
+///
+/// В каждом потоке свой raw-сокет на локальный IPv4; пакеты пишутся в один pcap
+/// под общим замком. Остановка выставляет флаг, ждёт завершения потоков и
+/// сбрасывает буфер на диск, поэтому файл не обрывается на середине пакета.
+#[tauri::command]
+fn start_capture(
+    state: tauri::State<CaptureState>,
+    dir: String,
+    ips: Vec<String>,
+) -> Result<String, String> {
+    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("запись уже идёт".into());
+    }
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let pcap = dir.join("запись.pcap");
+    // linktype RAW (101): raw-сокет отдаёт IP-пакеты без Ethernet-заголовка.
+    let writer = pwcap::pcapio::PcapWriter::create(&pcap.display().to_string(), 101)
+        .map_err(|e| e.to_string())?;
+    let writer = Arc::new(Mutex::new(writer));
+    let stop = Arc::new(AtomicBool::new(false));
+    let targets: Vec<[u8; 4]> = if ips.is_empty() {
+        pwcap::capture::local_ipv4s()
+    } else {
+        ips.iter().filter_map(|s| parse_ipv4(s)).collect()
+    };
+    if targets.is_empty() {
+        return Err("не найдено ни одного IPv4-адреса".into());
+    }
+    let mut threads = Vec::new();
+    for ip in targets {
+        let writer = writer.clone();
+        let stop = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let Ok(mut cap) = pwcap::capture::RawCapture::open(ip) else {
+                return;
+            };
+            let mut buf = vec![0u8; 65536];
+            while !stop.load(Ordering::SeqCst) {
+                match cap.recv(&mut buf) {
+                    Ok(Some(n)) => {
+                        if let Ok(mut w) = writer.lock() {
+                            let _ = w.write_packet(now_ts(), &buf[..n]);
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    *guard = Some(CaptureHandle {
+        stop,
+        threads,
+        writer,
+    });
+    Ok(pcap.display().to_string())
+}
+
+/// Остановить запись и дождаться, пока pcap допишется целиком.
+#[tauri::command]
+fn stop_capture(state: tauri::State<CaptureState>) -> Result<(), String> {
+    let handle = {
+        let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+        guard.take()
+    };
+    if let Some(h) = handle {
+        h.stop.store(true, Ordering::SeqCst);
+        for t in h.threads {
+            let _ = t.join();
+        }
+        if let Ok(mut w) = h.writer.lock() {
+            let _ = w.flush();
+        }
+    }
+    Ok(())
+}
+
+/// Откуда читать запись: pcap или pcapng.
+enum PcapInput {
+    Pcap(pwcap::pcapio::PcapReader<std::io::BufReader<std::fs::File>>),
+    Ng(pwcap::pcapio::PcapNgReader<std::fs::File>),
+}
+
+impl PcapInput {
+    fn open(path: &str) -> Result<Self, String> {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| format!("{path}: {e}"))?;
+        // pcapng начинается с блока-заголовка 0A 0D 0D 0A.
+        if magic == [0x0a, 0x0d, 0x0d, 0x0a] {
+            pwcap::pcapio::PcapNgReader::open(path)
+                .map(PcapInput::Ng)
+                .map_err(|e| e.to_string())
+        } else {
+            pwcap::pcapio::PcapReader::open(path)
+                .map(PcapInput::Pcap)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn linktype(&self) -> u32 {
+        match self {
+            PcapInput::Pcap(r) => r.linktype,
+            PcapInput::Ng(r) => r.linktype,
+        }
+    }
+
+    fn next(&mut self) -> std::io::Result<Option<(f64, Vec<u8>)>> {
+        match self {
+            PcapInput::Pcap(r) => r.next_packet(),
+            PcapInput::Ng(r) => r.next_packet(),
+        }
+    }
+}
+
+/// Приёмник движка: пишет расшифрованные потоки файлами в папку.
+struct StreamSink {
+    dir: PathBuf,
+    files: BTreeMap<String, std::fs::File>,
+    packets: Arc<Mutex<u64>>,
+}
+
+impl pwcap::Sink for StreamSink {
+    fn on_stream(&mut self, _conn: &pwcap::ConnKey, name: &str, data: &[u8]) {
+        use std::io::Write;
+        if !self.files.contains_key(name) {
+            let _ = std::fs::create_dir_all(&self.dir);
+            if let Ok(f) = std::fs::File::create(self.dir.join(format!("{name}.bin"))) {
+                self.files.insert(name.to_string(), f);
+            }
+        }
+        if let Some(f) = self.files.get_mut(name) {
+            let _ = f.write_all(data);
+        }
+    }
+
+    fn on_packet(&mut self, _conn: &pwcap::ConnKey, _pkt: &pwcap::Packet) {
+        if let Ok(mut n) = self.packets.lock() {
+            *n += 1;
+        }
+    }
+}
+
+/// Расшифровать pcap/pcapng собственным движком.
+///
+/// Результат: `<out>/c2s.bin`, `<out>/s2c.bin` (и открытые части, если были).
+#[tauri::command]
+fn decode_pcap(path: String, out_dir: Option<String>) -> Result<String, String> {
+    let out = out_dir
+        .map(PathBuf::from)
+        .or_else(|| Path::new(&path).parent().map(|p| p.to_path_buf()))
+        .ok_or_else(|| "не удалось определить папку результата".to_string())?;
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let keys = data_root().join("Ключи").join("keys.txt");
+    let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
+    let mut engine = pwcap::Engine::new(Some(store), 29000);
+    let packets = Arc::new(Mutex::new(0u64));
+    engine.add_sink(Box::new(StreamSink {
+        dir: out.clone(),
+        files: BTreeMap::new(),
+        packets: packets.clone(),
+    }));
+    let mut rd = PcapInput::open(&path)?;
+    let linktype = rd.linktype();
+    let mut frames = 0u64;
+    while let Some((ts, data)) = rd.next().map_err(|e| e.to_string())? {
+        frames += 1;
+        if let Some(seg) = pwcap::net::parse_frame(&data, linktype, ts) {
+            engine.feed_segment(&seg);
+            engine.poll();
+        }
+    }
+    engine.close();
+    let n = packets.lock().map(|n| *n).unwrap_or(0);
+    Ok(format!(
+        "расшифровано: {frames} кадров, {n} пакетов; результат в {}",
+        out.display()
+    ))
+}
 
 /// Путь к проверенному движку PWtool рядом с данными.
 fn pwtool_exe() -> Result<PathBuf, String> {
@@ -434,48 +656,6 @@ fn run_pwtool(args: Vec<String>) -> Result<String, String> {
     ))
 }
 
-/// Начать запись трафика в папку `dir`.
-#[tauri::command]
-fn start_capture(
-    state: tauri::State<CaptureProcess>,
-    dir: String,
-    adapter: Option<usize>,
-) -> Result<String, String> {
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    if guard.is_some() {
-        return Err("запись уже идёт".into());
-    }
-    let exe = pwtool_exe()?;
-    let pcap = Path::new(&dir).join("запись.pcap");
-    let pcap_text = pcap.display().to_string();
-    let mut cmd = Command::new(exe);
-    cmd.arg("capture").arg(&pcap_text);
-    if let Some(n) = adapter {
-        cmd.arg(n.to_string());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("не удалось запустить pwtool: {e}"))?;
-    *guard = Some(child);
-    Ok(pcap_text)
-}
-
-/// Остановить запись.
-#[tauri::command]
-fn stop_capture(state: tauri::State<CaptureProcess>) -> Result<(), String> {
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(mut child) = guard.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    Ok(())
-}
-
 
 /// Реплики игрока с указанным ником из чатов всех записей.
 #[tauri::command]
@@ -491,8 +671,7 @@ fn player_lines(nick: String) -> Result<TableData, String> {
             if header.is_empty() {
                 header = h.clone();
             }
-            let author = h.iter().position(|x| x == "автор");
-            let Some(ai) = author else { continue };
+            let Some(ai) = h.iter().position(|x| x == "автор") else { continue };
             for r in rs {
                 if r.get(ai).map(|a| !nick.is_empty() && a.eq_ignore_ascii_case(&nick)).unwrap_or(false) {
                     rows.push(r);
@@ -506,7 +685,7 @@ fn player_lines(nick: String) -> Result<TableData, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(CaptureProcess(Mutex::new(None)))
+        .manage(CaptureState(Mutex::new(None)))
         .setup(|app| {
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::TrayIconBuilder;
@@ -541,7 +720,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, pick_folder, pick_files, run_pwtool, start_capture, stop_capture, player_lines
+            recordings, table, chat, characters, guilds, pick_folder, pick_files, run_pwtool, start_capture, stop_capture, player_lines, devices, decode_pcap
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска PW Warden");

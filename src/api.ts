@@ -114,10 +114,21 @@ export async function runPwtool(args: string[]): Promise<string> {
   return invoke<string>("run_pwtool", { args });
 }
 
-/** Начать запись трафика в папку. */
-export async function startCapture(dir: string, adapter?: number): Promise<string> {
+/** Локальные IPv4-адреса интерфейсов для выбора адаптера. */
+export async function devices(): Promise<string[]> {
+  return inTauri() ? invoke<string[]>("devices") : ["192.168.0.19", "10.20.0.1"];
+}
+
+/** Начать запись трафика в папку (пустой список адресов = все адаптеры). */
+export async function startCapture(dir: string, ips: string[] = []): Promise<string> {
   if (!inTauri()) throw new Error("запись доступна только в приложении PW Warden");
-  return invoke<string>("start_capture", { dir, adapter: adapter ?? null });
+  return invoke<string>("start_capture", { dir, ips });
+}
+
+/** Расшифровать pcap/pcapng собственным движком. */
+export async function decodePcap(path: string, outDir?: string): Promise<string> {
+  if (!inTauri()) return "расшифровка доступна только в приложении PW Warden";
+  return invoke<string>("decode_pcap", { path, outDir: outDir ?? null });
 }
 
 /** Остановить запись. */

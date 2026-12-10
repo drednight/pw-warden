@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { pickFiles, recordings, runPwtool } from "../api";
+import { decodePcap, pickFiles, recordings, runPwtool } from "../api";
 import type { PageResult } from "../types";
 import { bytes, esc } from "../util";
 
@@ -61,13 +61,13 @@ export async function renderDecode(): Promise<PageResult> {
         b.onclick = async () => {
           const dir = b.dataset.decode!;
           log("расшифровка " + dir);
-          log(await runPwtool(["decode", dir + "\\запись.pcap", dir]));
+          log(await decodePcap(dir + "\\запись.pcap", dir));
         };
       });
       root.querySelector("#decode-ext")?.addEventListener("click", async () => {
         for (const f of ext.filter((x) => /\.(pcap|pcapng)$/i.test(x))) {
           log("расшифровка " + f);
-          log(await runPwtool(["decode", f]));
+          log(await decodePcap(f));
         }
       });
       root.querySelector("#recover")?.addEventListener("click", async () => {

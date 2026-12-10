@@ -1,0 +1,16 @@
+[package]
+name = "pw-capture"
+version = "0.1.0"
+edition = "2021"
+description = "Захват и расшифровка трафика Perfect World без Npcap (только std)"
+
+[lib]
+name = "pwcap"
+path = "src/lib.rs"
+
+
+
+[dependencies]
+
+# Профили сборки задаются только в корне рабочей области (rust/Cargo.toml).
+# Свой [profile.release] здесь Cargo игнорирует и предупреждает об этом.

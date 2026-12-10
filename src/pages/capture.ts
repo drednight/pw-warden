@@ -1,5 +1,5 @@
 /** «Захват»: папка сохранения, адаптер, старт и остановка записи. */
-import { inTauri, pickFolder, startCapture, stopCapture } from "../api";
+import { devices, inTauri, pickFolder, startCapture, stopCapture } from "../api";
 import type { PageResult } from "../types";
 
 export function renderCapture(): PageResult {
@@ -33,6 +33,11 @@ export function renderCapture(): PageResult {
         logEl.textContent += "\n" + s;
         logEl.scrollTop = logEl.scrollHeight;
       };
+      void devices().then((list) => {
+        const sel = root.querySelector<HTMLSelectElement>("#cap-adapter")!;
+        sel.innerHTML = `<option value="">Все адаптеры</option>` +
+          list.map((ip) => `<option value="${ip}">${ip}</option>`).join("");
+      });
       root.querySelector("#cap-pick")?.addEventListener("click", async () => {
         const input = root.querySelector<HTMLInputElement>("#cap-dir")!;
         const dir = await pickFolder(input.value);
@@ -43,7 +48,7 @@ export function renderCapture(): PageResult {
         const dir = root.querySelector<HTMLInputElement>("#cap-dir")!.value;
         const sel = root.querySelector<HTMLSelectElement>("#cap-adapter")!;
         try {
-          const file = await startCapture(dir, sel.value ? Number(sel.value) : undefined);
+          const file = await startCapture(dir, sel.value ? [sel.value] : []);
           log("запись начата: " + file);
         } catch (e) {
           log(String(e));

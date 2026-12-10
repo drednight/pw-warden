@@ -2400,9 +2400,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-capture"
+version = "0.1.0"
+
+[[package]]
 name = "pw-warden"
 version = "0.1.0"
 dependencies = [
+ "pw-capture",
  "rfd",
  "serde",
  "serde_json",
