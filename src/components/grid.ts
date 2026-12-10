@@ -10,6 +10,7 @@ interface Prefs {
   wrap: boolean;
   dense: boolean;
   widths: Record<string, number>;
+  action?: Action;
 }
 
 /** Необязательные возможности таблицы. */
@@ -166,10 +167,11 @@ export function mountGrid(
   let sel = opts.selected ?? -1;
   let query = "";
   let filters: Record<number, string> = {};
-  let action: Action = "view";
+  let action: Action = prefs.action ?? "view";
   const actions: Action[] = ["view", "copy"];
   if (opts.onEditCell) actions.push("edit");
   if (opts.onDeleteRow) actions.push("delete");
+  if (!actions.includes(action)) action = "view";
 
   const visibleIndexes = (): number[] =>
     rows
@@ -239,6 +241,8 @@ export function mountGrid(
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
     if (act) act.onchange = () => {
       action = act.value as Action;
+      prefs.action = action;
+      savePrefs(id, prefs);
     };
     box.querySelectorAll<HTMLElement>("tbody tr[data-row]").forEach((tr) => {
       const rowIndex = () => Number(tr.dataset.row);

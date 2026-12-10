@@ -1146,6 +1146,23 @@ mod tests {
     }
 
     #[test]
+    fn real_data_smoke() {
+        // Читает настоящие данные только по явному запросу: PW_REAL=1 cargo test --lib.
+        if std::env::var_os("PW_REAL").is_none() {
+            return;
+        }
+        let recs = recordings().unwrap();
+        let chars = characters().unwrap();
+        let g = guilds().unwrap();
+        let clan = my_clan().unwrap();
+        println!(
+            "записей {}, персонажей {}, гильдий {}, строк клана {}",
+            recs.len(), chars.len(), g.len(), clan.rows.len()
+        );
+        assert!(!recs.is_empty() && !chars.is_empty() && !g.is_empty());
+    }
+
+    #[test]
     fn csv_round_trip_keeps_semicolons() {
         let dir = std::env::temp_dir().join("pw-warden-csv-test");
         std::fs::create_dir_all(&dir).unwrap();
