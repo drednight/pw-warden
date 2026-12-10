@@ -17,6 +17,14 @@ interface Atlas {
   names: string[];
 }
 
+/** Элемент страницы иконок; index — позиция в исходном каталоге (кадр атласа, ID гильдии). */
+interface PagedItem {
+  name: string;
+  index: number;
+}
+
+const PER_PAGE = 64; // 8 столбцов × 8 строк
+
 async function loadJson<T>(url: string, fallback: T): Promise<T> {
   try {
     const r = await fetch(url);
@@ -26,50 +34,120 @@ async function loadJson<T>(url: string, fallback: T): Promise<T> {
   }
 }
 
-function guildsPane(ids: number[], icons: Record<string, string[]>): string {
-  return `<div class="toolbar"><span class="chip">Иконки гильдий</span><span class="chip">${ids.length} кланов</span><span class="grow"></span><span class="muted" style="font-size:11px">кадры 16×16 из iconlist_guild.dds</span></div>
-    <div class="res" style="padding:12px">${ids
-      .map(
-        (id) =>
-          `<div class="cell guild" title="${esc((icons[String(id)] ?? []).join(", "))}">
-             <img src="/guild_icons/${esc(icons[String(id)]![0])}" alt="" />
-             <span class="cap">${id}</span></div>`,
-      )
-      .join("")}</div>`;
+/**
+ * Показать каталог иконок страницами: поиск, «назад/вперёд» и выбор страницы.
+ */
+function pagedPane(
+  pane: HTMLElement,
+  title: string,
+  hint: string,
+  items: PagedItem[],
+  cell: (item: PagedItem) => string,
+): void {
+  let page = 0;
+  let query = "";
+  pane.innerHTML = `
+    <div class="toolbar">
+      <span class="chip">${esc(title)}</span>
+      <input type="search" placeholder="поиск по названию…" data-pq />
+      <span class="grow"></span>
+      <span class="chip" data-pcount>${items.length}</span>
+      <span class="muted" style="font-size:11px">${esc(hint)}</span>
+    </div>
+    <div class="res paged" data-pgrid></div>
+    <div class="pager" data-ppager></div>`;
+  const grid = pane.querySelector<HTMLElement>("[data-pgrid]")!;
+  const pager = pane.querySelector<HTMLElement>("[data-ppager]")!;
+  const count = pane.querySelector<HTMLElement>("[data-pcount]")!;
+  const input = pane.querySelector<HTMLInputElement>("[data-pq]");
+  if (input) input.oninput = () => {
+    query = input.value.trim().toLowerCase();
+    page = 0;
+    draw();
+  };
+
+  const draw = (): void => {
+    const found = items.filter((x) => x.name.toLowerCase().includes(query));
+    const pages = Math.max(1, Math.ceil(found.length / PER_PAGE));
+    if (page >= pages) page = pages - 1;
+    const from = page * PER_PAGE;
+    const to = Math.min(from + PER_PAGE, found.length);
+    grid.innerHTML =
+      found.slice(from, to).map(cell).join("") || `<div class="muted" style="padding:12px">ничего не найдено</div>`;
+    count.textContent = String(found.length);
+    pager.innerHTML = `
+      <button class="btn sm" data-pp="prev" ${page === 0 ? "disabled" : ""}>← Назад</button>
+      <span class="muted" style="font-size:11px">Страница</span>
+      <select data-pp="sel">${Array.from({ length: pages }, (_, i) => `<option value="${i}" ${i === page ? "selected" : ""}>${i + 1}</option>`).join("")}</select>
+      <span class="muted" style="font-size:11px">из ${pages}</span>
+      <button class="btn sm" data-pp="next" ${page >= pages - 1 ? "disabled" : ""}>Вперёд →</button>
+      <span class="grow"></span>
+      <span class="muted" style="font-size:11px">${found.length ? `${from + 1}–${to} из ${found.length}` : "0"}</span>`;
+    pager.querySelector<HTMLElement>("[data-pp='prev']")?.addEventListener("click", () => {
+      page = Math.max(0, page - 1);
+      draw();
+    });
+    pager.querySelector<HTMLElement>("[data-pp='next']")?.addEventListener("click", () => {
+      page = Math.min(pages - 1, page + 1);
+      draw();
+    });
+    pager.querySelector<HTMLSelectElement>("[data-pp='sel']")?.addEventListener("change", (e) => {
+      page = Number((e.target as HTMLSelectElement).value) || 0;
+      draw();
+    });
+  };
+  draw();
 }
 
-function smileysPane(items: Smiley[], set: number): string {
-  return `<div class="toolbar"><span class="chip">Смайлы · набор ${set}</span><span class="chip">${items.length}</span><span class="grow"></span><span class="muted" style="font-size:11px">анимация из Emotions${set}.dds</span></div>
-    <div class="res" style="padding:12px">${items
-      .map(
-        (s) =>
-          `<div class="cell" title="${esc(s.name)} · кадров ${s.frames}">
-             <img src="/${esc(s.file)}" alt="${esc(s.name)}" loading="lazy" />
-             <span class="cap">${esc(s.name)}</span></div>`,
-      )
-      .join("")}</div>`;
+function guildPane(pane: HTMLElement, icons: Record<string, string[]>): void {
+  const items = Object.keys(icons)
+    .map(Number)
+    .sort((a, b) => a - b)
+    .map((id) => ({ name: String(id), index: id }));
+  pagedPane(
+    pane,
+    "Иконки гильдий из базы",
+    "только известные гильдии, подписан ID",
+    items,
+    (it) => {
+      const file = icons[String(it.index)]?.[0];
+      return `<div class="cell guild" title="${esc(it.name)}">
+        ${file ? `<img src="/guild_icons/${esc(file)}" alt="" />` : ""}
+        <span class="cap">${esc(it.name)}</span></div>`;
+    },
+  );
 }
 
-function classesPane(icons: Record<string, string>): string {
-  return `<div class="toolbar"><span class="chip">Иконки классов</span><span class="chip">${Object.keys(icons).length}</span><span class="grow"></span><span class="muted" style="font-size:11px">public/class_icons</span></div>
-    <div class="res" style="padding:12px">${Object.entries(icons)
-      .map(
-        ([name, file]) =>
-          `<div class="cell"><img class="classicon" src="/class_icons/${esc(file)}" alt="${esc(name)}" />
-             <span class="cap">${esc(name)}</span></div>`,
-      )
-      .join("")}</div>`;
+function classesPane(pane: HTMLElement, icons: Record<string, string>): void {
+  const items = Object.entries(icons).map(([name], i) => ({ name, index: i }));
+  const files = Object.values(icons);
+  pagedPane(pane, "Иконки классов", "public/class_icons", items, (it) => {
+    const file = files[it.index];
+    return `<div class="cell"><img class="classicon" src="/class_icons/${esc(file)}" alt="${esc(it.name)}" />
+      <span class="cap">${esc(it.name)}</span></div>`;
+  });
+}
+
+function smileysPane(pane: HTMLElement, all: Smiley[], set: number): void {
+  const list = all.filter((s) => s.set === set);
+  const items = list.map((s, i) => ({ name: s.name, index: i }));
+  pagedPane(pane, `Смайлы · набор ${set}`, `анимация из Emotions${set}.dds`, items, (it) => {
+    const s = list[it.index];
+    return `<div class="cell" title="${esc(s.name)} · кадров ${s.frames}">
+      <img src="/${esc(s.file)}" alt="${esc(s.name)}" loading="lazy" />
+      <span class="cap">${esc(s.name)}</span></div>`;
+  });
 }
 
 const ATLAS_TITLE: Record<string, string> = {
-  guild: "Атлас гильдий",
+  guild: "Атлас гильдий — все кадры",
   ivtrm: "Предметы (мужские)",
   ivtrf: "Предметы (женские)",
   skill: "Навыки",
   state: "Состояния",
 };
 
-/** Показать атлас с поиском по именам кадров. */
+/** Показать атлас страницами с поиском по именам кадров. */
 async function fillAtlas(pane: HTMLElement, kind: string): Promise<void> {
   const atlas = await loadJson<Atlas | null>(`/atlases/${kind}.json`, null);
   if (!atlas) {
@@ -78,42 +156,22 @@ async function fillAtlas(pane: HTMLElement, kind: string): Promise<void> {
   }
   const scale = 32 / atlas.tile;
   const bg = `background-image:url(/atlases/${kind}.webp);background-size:${atlas.columns * atlas.tile * scale}px ${atlas.rows * atlas.tile * scale}px`;
-  const cells = (q: string) => {
-    const found = atlas.names
-      .map((n, i) => ({ n: n.replace(/\.dds$/i, ""), i }))
-      .filter((x) => x.n && x.n.toLowerCase().includes(q));
-    const shown = found.slice(0, 800);
-    return {
-      total: found.length,
-      html: shown
-        .map(({ n, i }) => {
-          const x = -(i % atlas.columns) * atlas.tile * scale;
-          const y = -Math.floor(i / atlas.columns) * atlas.tile * scale;
-          return `<div class="cell at" title="${esc(n)}">
-            <span class="sprite" style="${bg};background-position:${x}px ${y}px"></span>
-            <span class="cap">${esc(n)}</span></div>`;
-        })
-        .join(""),
-    };
-  };
-  pane.innerHTML = `<div class="toolbar"><span class="chip">${ATLAS_TITLE[kind] ?? kind}</span>
-      <input type="search" placeholder="поиск по названию…" data-atlas-q />
-      <span class="grow"></span><span class="chip" data-atlas-count>${atlas.names.length}</span>
-      <span class="muted" style="font-size:11px">тайл ${atlas.tile}×${atlas.tile} · ${atlas.columns}×${atlas.rows}</span></div>
-    <div class="res atlas" style="padding:12px" data-atlas-grid></div>
-    <div class="muted" style="font-size:11px;padding:0 12px 12px" data-atlas-more></div>`;
-  const grid = pane.querySelector<HTMLElement>("[data-atlas-grid]")!;
-  const more = pane.querySelector<HTMLElement>("[data-atlas-more]")!;
-  const count = pane.querySelector<HTMLElement>("[data-atlas-count]")!;
-  const draw = (q: string) => {
-    const res = cells(q);
-    grid.innerHTML = res.html;
-    count.textContent = String(res.total);
-    more.textContent = res.total > 800 ? `показано 800 из ${res.total} — уточните поиск` : "";
-  };
-  const input = pane.querySelector<HTMLInputElement>("[data-atlas-q]");
-  if (input) input.oninput = () => draw(input.value.trim().toLowerCase());
-  draw("");
+  const items = atlas.names
+    .map((n, i) => ({ name: n.replace(/\.dds$/i, ""), index: i }))
+    .filter((x) => x.name);
+  pagedPane(
+    pane,
+    ATLAS_TITLE[kind] ?? kind,
+    `тайл ${atlas.tile}×${atlas.tile} · кадров ${atlas.columns * atlas.rows}`,
+    items,
+    (it) => {
+      const x = -(it.index % atlas.columns) * atlas.tile * scale;
+      const y = -Math.floor(it.index / atlas.columns) * atlas.tile * scale;
+      return `<div class="cell at" title="${esc(it.name)}">
+        <span class="sprite" style="${bg};background-position:${x}px ${y}px"></span>
+        <span class="cap">${esc(it.name)}</span></div>`;
+    },
+  );
 }
 
 export async function renderResources(): Promise<PageResult> {
@@ -123,7 +181,6 @@ export async function renderResources(): Promise<PageResult> {
     loadJson<Record<string, string>>("/class_icons.json", {}),
   ]);
   const sets = [...new Set(smileys.map((s) => s.set))].sort((a, b) => a - b);
-  const guildIds = Object.keys(guildIcons).map(Number).sort((a, b) => a - b);
   const atlases = Object.keys(ATLAS_TITLE);
   return {
     html: `
@@ -131,29 +188,30 @@ export async function renderResources(): Promise<PageResult> {
       <div class="ws">
         <aside class="list" id="r-list">
           <div class="head"><span class="t">Ресурсы</span></div>
-          <div class="row on" data-res="guilds"><div class="l1">Иконки гильдий</div><div class="l2"><span>${guildIds.length} кланов</span></div></div>
+          <div class="row on" data-res="guilds"><div class="l1">Иконки гильдий из базы</div><div class="l2"><span>${Object.keys(guildIcons).length} кланов</span></div></div>
           <div class="row" data-res="classes"><div class="l1">Иконки классов</div><div class="l2"><span>${Object.keys(classIcons).length}</span></div></div>
-          ${atlases.map((k) => `<div class="row" data-res="atlas-${k}"><div class="l1">${ATLAS_TITLE[k]}</div><div class="l2"><span>цельный атлас</span></div></div>`).join("")}
+          ${atlases.map((k) => `<div class="row" data-res="atlas-${k}"><div class="l1">${ATLAS_TITLE[k]}</div><div class="l2"><span>цельный DDS-атлас</span></div></div>`).join("")}
           ${sets.map((n) => `<div class="row" data-res="set-${n}"><div class="l1">Смайлы · набор ${n}</div><div class="l2"><span>${smileys.filter((s) => s.set === n).length} шт.</span></div></div>`).join("")}
         </aside>
-        <div class="pane" id="r-pane">${guildsPane(guildIds, guildIcons)}</div>
+        <div class="pane" id="r-pane"></div>
       </div>`,
     mount: (root) => {
+      const pane = root.querySelector<HTMLElement>("#r-pane")!;
+      guildPane(pane, guildIcons);
       root.querySelector("#r-list")?.addEventListener("click", async (e) => {
         const row = (e.target as HTMLElement).closest<HTMLElement>("[data-res]");
         if (!row) return;
         root.querySelectorAll("#r-list .row").forEach((x) => x.classList.toggle("on", x === row));
         const key = row.dataset.res!;
-        const pane = root.querySelector<HTMLElement>("#r-pane")!;
         if (key === "guilds") {
-          pane.innerHTML = guildsPane(guildIds, guildIcons);
+          guildPane(pane, guildIcons);
         } else if (key === "classes") {
-          pane.innerHTML = classesPane(classIcons);
+          classesPane(pane, classIcons);
         } else if (key.startsWith("atlas-")) {
           await fillAtlas(pane, key.slice(6));
         } else {
           const n = Number(key.slice(4));
-          pane.innerHTML = smileysPane(smileys.filter((s) => s.set === n), n);
+          smileysPane(pane, smileys, n);
         }
       });
     },

@@ -115,8 +115,11 @@ function tableHtml(
         .join("")}</tr>
       <tr class="filterrow">${header
         .map((h, i) => {
+          const hidden = p.hidden.includes(i);
+          // Скрытая колонка убирает и ячейку фильтра, а колонка без фильтра
+          // (ID) остаётся пустой: иначе вся строка фильтров съезжает влево.
           const skip = noFilter.includes(i) || isIdColumn(h);
-          return `<th class="${p.hidden.includes(i) || skip ? "hid" : ""}"><input type="search" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" /></th>`;
+          return `<th class="${hidden ? "hid" : ""}">${hidden || skip ? "" : `<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`}</th>`;
         })
         .join("")}</tr>
     </thead>

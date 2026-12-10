@@ -87,7 +87,7 @@ def smileys() -> None:
                     format="WEBP",
                     save_all=True,
                     append_images=frames[1:],
-                    duration=100,
+                    duration=200,
                     loop=0,
                 )
             except Exception as e:  # noqa: BLE001
