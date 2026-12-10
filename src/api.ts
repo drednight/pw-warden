@@ -169,6 +169,18 @@ export async function saveTable(session: string, name: string, header: string[],
   await invoke("save_table", { session, name, header, rows });
 }
 
+/** Перезаписать чат записи после ручной правки. */
+export async function saveChat(session: string, header: string[], rows: string[][]): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("save_chat", { session, header, rows });
+}
+
+/** Перезаписать список клана последней записи. */
+export async function saveMyClan(header: string[], rows: string[][]): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("my_clan_save", { header, rows });
+}
+
 /** Список клана из последней записи (clan.csv). */
 export async function myClan(): Promise<TableData> {
   if (!inTauri()) return DEMO_CLAN;

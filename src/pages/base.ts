@@ -1,5 +1,5 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
-import { characters, deleteCharacter, deleteGuild, guilds, myClan, playerLines, saveCharacter, saveGuild } from "../api";
+import { characters, deleteCharacter, deleteGuild, guilds, myClan, playerLines, saveCharacter, saveGuild, saveMyClan } from "../api";
 import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc } from "../util";
@@ -133,7 +133,14 @@ export async function renderBase(): Promise<PageResult> {
                  <div data-gridbox="my-clan"></div></div>`
             : `<div class="empty"><b>Список клана не найден</b>В записях нет таблицы clan.csv.</div>`;
           if (roster.header.length) {
-            mountGrid(pane, "my-clan", roster.header, roster.rows);
+            mountGrid(pane, "my-clan", roster.header, roster.rows, {
+              onEditCell: async () => { await saveMyClan(roster.header, roster.rows); },
+              onDeleteRow: async (i) => {
+                roster.rows.splice(i, 1);
+                await saveMyClan(roster.header, roster.rows);
+                await draw();
+              },
+            });
           }
         }
         await drawInspector();

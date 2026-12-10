@@ -205,6 +205,13 @@ fn save_table(session: String, name: String, header: Vec<String>, rows: Vec<Vec<
     write_csv(&dir.join(name), &header, &rows)
 }
 
+/// Перезаписать чат записи (`чат_весь.csv`).
+#[tauri::command]
+fn save_chat(session: String, header: Vec<String>, rows: Vec<Vec<String>>) -> Result<(), String> {
+    let dir = resolve_session(&session)?;
+    write_csv(&dir.join("чат_весь.csv"), &header, &rows)
+}
+
 /// Колонка CSV по имени заголовка.
 fn col(header: &[String], name: &str) -> Option<usize> {
     header.iter().position(|h| h == name)
@@ -549,16 +556,30 @@ fn default_capture_dir() -> String {
     recordings_root().display().to_string()
 }
 
+/// Путь к clan.csv самой свежей записи, где он есть.
+fn latest_clan_path() -> Option<PathBuf> {
+    for rec in recordings().ok()? {
+        let path = Path::new(&rec.path).join("таблицы").join("clan.csv");
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Список клана из последней записи (таблица clan.csv).
 #[tauri::command]
 fn my_clan() -> Result<TableData, String> {
-    for rec in recordings()? {
-        let path = Path::new(&rec.path).join("таблицы").join("clan.csv");
-        if let Ok((header, rows)) = read_csv(&path) {
-            return Ok(TableData { header, rows });
-        }
-    }
-    Err("в записях нет таблицы clan.csv".into())
+    let path = latest_clan_path().ok_or_else(|| "в записях нет таблицы clan.csv".to_string())?;
+    let (header, rows) = read_csv(&path)?;
+    Ok(TableData { header, rows })
+}
+
+/// Перезаписать список клана последней записи.
+#[tauri::command]
+fn my_clan_save(header: Vec<String>, rows: Vec<Vec<String>>) -> Result<(), String> {
+    let path = latest_clan_path().ok_or_else(|| "в записях нет таблицы clan.csv".to_string())?;
+    write_csv(&path, &header, &rows)
 }
 
 /// Отметка времени для имени папки, если такая уже есть.
@@ -1121,6 +1142,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             recordings, table, chat, characters, guilds, pick_folder, pick_files, start_capture, stop_capture, player_lines, devices, decode_pcap, import_keys, recover_key,
             save_table, delete_recording, default_capture_dir, my_clan,
+            save_chat, my_clan_save,
             character_save, character_delete, guild_save, guild_delete
         ])
         .run(tauri::generate_context!())

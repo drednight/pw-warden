@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, recordings, saveTable, table } from "../api";
+import { chat, recordings, saveChat, saveTable, table } from "../api";
 import type { PageResult, Recording, TableData } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc } from "../util";
@@ -211,7 +211,8 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
     <div class="row ${s.channel === "все" ? "on" : ""}" data-channel="все"><div class="l1">Все каналы</div></div>` +
     channels.map((ch) => `<div class="row ${s.channel === ch ? "on" : ""}" data-channel="${esc(ch)}">
       <div class="l1">Канал ${esc(ch)}</div><div class="l2"><span>${c.rows.filter((r) => r[2] === ch).length} сообщений</span></div></div>`).join("");
-  const rows = s.channel === "все" ? c.rows : c.rows.filter((r) => r[2] === s.channel);
+  const indexes = c.rows.map((_, i) => i).filter((i) => s.channel === "все" || c.rows[i][2] === s.channel);
+  const rows = indexes.map((i) => c.rows[i]);
   const drawInsp = () => {
     insp.innerHTML = `<h3>Сообщение</h3>` + (s.row !== undefined && rows[s.row]
       ? `<div class="kv">${c.header.map((h, i) => `<span class="k">${esc(h)}</span><span class="v">${esc(rows[s.row!][i] ?? "")}</span>`).join("")}</div>`
@@ -223,6 +224,13 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
   mountGrid(pane, "chat", c.header, rows, {
     selected: s.row ?? -1,
     onSelect: (i) => { s.row = i; drawInsp(); },
+    onEditCell: async () => { await saveChat(rec.path, c.header, c.rows); },
+    onDeleteRow: async (i) => {
+      c.rows.splice(indexes[i], 1);
+      s.row = undefined;
+      await saveChat(rec.path, c.header, c.rows);
+      await drawChat(s, rec, list, pane, insp);
+    },
   });
   drawInsp();
 }
