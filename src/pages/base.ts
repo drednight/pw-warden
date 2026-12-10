@@ -19,6 +19,8 @@ interface State {
   sel: number;
   card: number;
   focus: boolean;
+  mineName: string;
+  mineCount: number;
 }
 
 export async function renderBase(): Promise<PageResult> {
@@ -36,7 +38,7 @@ export async function renderBase(): Promise<PageResult> {
         <aside class="inspector" id="b-insp"></aside>
       </div>`,
     mount: (root) => {
-      const state: State = { tab: "chars", sel: 0, card: 0, focus: false };
+      const state: State = { tab: "chars", sel: 0, card: 0, focus: false, mineName: "", mineCount: 0 };
       const chats = new Map<number, TableData>();
       const insp = () => root.querySelector<HTMLElement>("#b-insp")!;
       const drawInspector = async () => {
@@ -50,7 +52,12 @@ export async function renderBase(): Promise<PageResult> {
           const g = guildList[state.sel];
           el.innerHTML = g ? guildCard(g, icons, byId) : "";
         } else {
-          el.innerHTML = `<h3>Мой клан</h3><div class="muted" style="font-size:12px">Список клана из последней записи (clan.csv).</div>`;
+          const gid = guildList.find((g) => g.name === state.mineName)?.id ?? 0;
+          el.innerHTML = `<h3>Мой клан</h3>
+            <div class="insp-hd"><div class="badge-icon">${gid ? guildIcon(gid, icons) : "◈"}</div>
+              <div><div class="nm">${esc(state.mineName || "без названия")}</div>
+              <div class="sub">${state.mineCount} участников в списке</div></div></div>
+            <div class="muted" style="font-size:12px">Список из clan.csv последней записи.</div>`;
         }
       };
       const draw = async () => {
@@ -66,6 +73,7 @@ export async function renderBase(): Promise<PageResult> {
             chars.map((x) => [String(x.id), x.nick, x.cls, x.level, String(x.guild_id || ""), iconCell(x.guild_id, icons), x.guild, x.post]),
             {
               selected: state.sel,
+              noEdit: [0, 5],
               onSelect: (i) => { state.sel = i; state.card = 0; void drawInspector(); },
               onEditCell: async (row, col, value) => {
                 const c = chars[row];
@@ -96,6 +104,7 @@ export async function renderBase(): Promise<PageResult> {
             ]),
             {
               selected: state.sel,
+              noEdit: [0, 1],
               onSelect: (i) => { state.sel = i; void drawInspector(); },
               onEditCell: async (row, col, value) => {
                 const g = guildList[row];
@@ -115,7 +124,10 @@ export async function renderBase(): Promise<PageResult> {
               },
             });
         } else {
-          const roster = await myClan().catch(() => ({ header: [], rows: [] }));
+          const roster = await myClan().catch((): TableData => ({ header: [], rows: [] }));
+          const ci = roster.header.indexOf("Клан");
+          state.mineName = ci >= 0 ? (roster.rows.find((r) => r[ci])?.[ci] ?? "") : "";
+          state.mineCount = roster.rows.length;
           pane.innerHTML = roster.header.length
             ? `<div class="card" style="margin:0"><div class="hd"><span class="t">Список клана</span><span class="right"><span class="chip">${roster.rows.length} строк</span></span></div>
                  <div data-gridbox="my-clan"></div></div>`

@@ -18,6 +18,8 @@ export interface GridOptions {
   selected?: number;
   /** Колонки без фильтра: ID и служебные значения. */
   noFilter?: number[];
+  /** Колонки, которые нельзя править вручную. */
+  noEdit?: number[];
   onEditCell?: (row: number, col: number, value: string) => void | Promise<void>;
   onDeleteRow?: (row: number) => void | Promise<void>;
 }
@@ -253,7 +255,7 @@ export function mountGrid(
           }
           return;
         }
-        if (action === "edit" && ci >= 0 && td) {
+        if (action === "edit" && ci >= 0 && td && !(opts.noEdit ?? []).includes(ci)) {
           const value = prompt(`Новое значение «${header[ci] ?? ""}»:`, cellText(rows[rowIndex()]?.[ci] ?? ""));
           if (value === null) return;
           rows[rowIndex()][ci] = value;
