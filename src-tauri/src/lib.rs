@@ -20,6 +20,51 @@ fn data_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Projects\Клан-доблесть\PW-Tool\PWtool"))
 }
 
+/// Корень проекта PW Warden: рядом лежит папка своих записей «Запись».
+fn app_root() -> PathBuf {
+    std::env::var_os("PW_APP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+}
+
+/// Папка новых записей в корне проекта.
+fn recordings_root() -> PathBuf {
+    std::env::var_os("PW_RECORDINGS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_root().join("Запись"))
+}
+
+/// Откуда читаются записи: своя папка проекта и старая папка PWtool.
+fn recording_roots() -> Vec<PathBuf> {
+    let mut roots = vec![recordings_root()];
+    let legacy = data_root().join("Записи");
+    if legacy != roots[0] {
+        roots.push(legacy);
+    }
+    roots
+}
+
+/// Найти папку записи по полному пути или по имени.
+fn resolve_session(session: &str) -> Result<PathBuf, String> {
+    let direct = Path::new(session);
+    if direct.is_dir() {
+        return Ok(direct.to_path_buf());
+    }
+    safe_name(session)?;
+    for root in recording_roots() {
+        let p = root.join(session);
+        if p.is_dir() {
+            return Ok(p);
+        }
+    }
+    Err(format!("запись не найдена: {session}"))
+}
+
 #[derive(Serialize)]
 pub struct Recording {
     name: String,
@@ -79,45 +124,50 @@ fn dir_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Все записи в папке PWtool\\Записи, свежие сверху.
+/// Все записи в папках «Запись» и PWtool\Записи, свежие сверху.
 #[tauri::command]
 fn recordings() -> Result<Vec<Recording>, String> {
-    let root = data_root().join("Записи");
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&root) else {
-        return Ok(out);
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    for root in recording_roots() {
+        let Ok(rd) = std::fs::read_dir(&root) else {
             continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if name.starts_with('_') {
+                continue;
+            }
+            let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.ends_with(".csv"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tables.sort();
+            let decoded = path.join("s2c.bin").exists() || !tables.is_empty();
+            let has_chat = path.join("чат_весь.csv").exists();
+            out.push(Recording {
+                name,
+                path: path.display().to_string(),
+                size: dir_size(&path),
+                decoded,
+                tables,
+                has_chat,
+            });
         }
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| n.ends_with(".csv"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        tables.sort();
-        let decoded = path.join("s2c.bin").exists();
-        let has_chat = path.join("чат_весь.csv").exists();
-        out.push(Recording {
-            name,
-            path: path.display().to_string(),
-            size: dir_size(&path),
-            decoded,
-            tables,
-            has_chat,
-        });
     }
     out.sort_by(|a, b| b.name.cmp(&a.name));
+    out.dedup_by(|a, b| a.path == b.path);
     Ok(out)
 }
 
@@ -129,27 +179,30 @@ fn safe_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Таблица `таблицы\\<name>` из записи.
+/// Таблица `таблицы\<name>` из записи (session — имя или полный путь).
 #[tauri::command]
 fn table(session: String, name: String) -> Result<TableData, String> {
-    safe_name(&session)?;
     safe_name(&name)?;
-    let path = data_root()
-        .join("Записи")
-        .join(session)
-        .join("таблицы")
-        .join(name);
+    let path = resolve_session(&session)?.join("таблицы").join(name);
     let (header, rows) = read_csv(&path)?;
     Ok(TableData { header, rows })
 }
 
-/// Чат записи (`чат_весь.csv`).
+/// Чат записи (`чат_весь.csv`, session — имя или полный путь).
 #[tauri::command]
 fn chat(session: String) -> Result<TableData, String> {
-    safe_name(&session)?;
-    let path = data_root().join("Записи").join(session).join("чат_весь.csv");
+    let path = resolve_session(&session)?.join("чат_весь.csv");
     let (header, rows) = read_csv(&path)?;
     Ok(TableData { header, rows })
+}
+
+/// Перезаписать таблицу записи (ручное редактирование и удаление строк).
+#[tauri::command]
+fn save_table(session: String, name: String, header: Vec<String>, rows: Vec<Vec<String>>) -> Result<(), String> {
+    safe_name(&name)?;
+    let dir = resolve_session(&session)?.join("таблицы");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_csv(&dir.join(name), &header, &rows)
 }
 
 /// Колонка CSV по имени заголовка.
@@ -288,6 +341,31 @@ fn characters() -> Result<Vec<Character>, String> {
         }
     }
 
+    // Ручные правки и удаления из базы применяются поверх всех записей.
+    if let Ok((header, rows)) = read_csv(&root.join("База").join("правки.csv")) {
+        for r in rows {
+            let Ok(id) = get(&r, col(&header, "id")).parse() else { continue };
+            merge(&mut chars, &mut prev_nicks, &mut clan_seen, Character {
+                id,
+                nick: get(&r, col(&header, "Никнейм")),
+                cls: get(&r, col(&header, "Класс")),
+                guild: get(&r, col(&header, "Клан")),
+                guild_id: get(&r, col(&header, "ID клана")).parse().unwrap_or(0),
+                level: get(&r, col(&header, "Уровень")),
+                post: get(&r, col(&header, "Должность")),
+                ..Default::default()
+            });
+        }
+    }
+    let mut hidden: BTreeSet<u32> = BTreeSet::new();
+    if let Ok((_, rows)) = read_csv(&root.join("База").join("удалённые.csv")) {
+        for r in rows {
+            if let Some(id) = r.first().and_then(|v| v.parse().ok()) {
+                hidden.insert(id);
+            }
+        }
+    }
+
     for c in chars.values_mut() {
         if c.guild.is_empty() && c.guild_id != 0 {
             if let Some(n) = guild_names.get(&c.guild_id) {
@@ -313,6 +391,7 @@ fn characters() -> Result<Vec<Character>, String> {
             })
             .unwrap_or_default();
     }
+    chars.retain(|_, c| !hidden.contains(&c.id));
     Ok(chars.into_values().collect())
 }
 
@@ -322,10 +401,14 @@ fn guilds() -> Result<Vec<Guild>, String> {
     let root = data_root();
     let mut map: BTreeMap<u32, Guild> = BTreeMap::new();
     let mut sources: Vec<PathBuf> = vec![root.join("База").join("гильдии.csv")];
-    if let Ok(rd) = std::fs::read_dir(root.join("Записи")) {
-        for d in rd.flatten() {
-            let p = d.path().join("таблицы").join("guilds.csv");
-            if p.exists() { sources.push(p); }
+    for dir in recording_roots().into_iter().flat_map(|r| {
+        std::fs::read_dir(r)
+            .map(|rd| rd.flatten().map(|d| d.path()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    }) {
+        let p = dir.join("таблицы").join("guilds.csv");
+        if p.exists() {
+            sources.push(p);
         }
     }
     for path in sources {
@@ -349,7 +432,141 @@ fn guilds() -> Result<Vec<Guild>, String> {
             if ms > 0 { e.master = ms; }
         }
     }
+    if let Ok((header, rows)) = read_csv(&root.join("База").join("гильдии_правки.csv")) {
+        for r in rows {
+            let Ok(id) = get(&r, col(&header, "id")).parse() else { continue };
+            let e = map.entry(id).or_insert(Guild { id, name: String::new(), members: 0, unity: 0, rank: 0, master: 0 });
+            let name = get(&r, col(&header, "Название"));
+            if !name.is_empty() { e.name = name; }
+            let m: u32 = get(&r, col(&header, "Участников")).parse().unwrap_or(0);
+            if m > 0 { e.members = m; }
+            let ms: u32 = get(&r, col(&header, "Мастер")).parse().unwrap_or(0);
+            if ms > 0 { e.master = ms; }
+        }
+    }
+    if let Ok((_, rows)) = read_csv(&root.join("База").join("гильдии_удалённые.csv")) {
+        for r in rows {
+            if let Some(id) = r.first().and_then(|v| v.parse().ok()) {
+                map.remove(&id);
+            }
+        }
+    }
     Ok(map.into_values().collect())
+}
+
+/// Сохранить ручную правку персонажа (поверх всех записей).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn character_save(
+    id: u32,
+    nick: String,
+    cls: String,
+    guild: String,
+    guild_id: u32,
+    level: String,
+    post: String,
+) -> Result<(), String> {
+    let path = data_root().join("База").join("правки.csv");
+    let header = vec![
+        "id".to_string(), "Никнейм".into(), "Класс".into(), "Клан".into(),
+        "ID клана".into(), "Уровень".into(), "Должность".into(),
+    ];
+    let mut rows = read_csv(&path).map(|(_, r)| r).unwrap_or_default();
+    rows.retain(|r| r.first().map(|v| v != &id.to_string()).unwrap_or(true));
+    rows.push(vec![
+        id.to_string(), nick, cls, guild, guild_id.to_string(), level, post,
+    ]);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_csv(&path, &header, &rows)
+}
+
+/// Скрыть персонажа из базы (запись остаётся в CSV и восстанавливается вручную).
+#[tauri::command]
+fn character_delete(id: u32) -> Result<(), String> {
+    let path = data_root().join("База").join("удалённые.csv");
+    let mut ids: BTreeSet<u32> = read_csv(&path)
+        .map(|(_, rows)| rows.iter().filter_map(|r| r.first()?.parse().ok()).collect())
+        .unwrap_or_default();
+    if !ids.insert(id) {
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = ids.iter().map(|i| vec![i.to_string()]).collect();
+    write_csv(&path, &["id".to_string()], &rows)
+}
+
+/// Сохранить ручную правку гильдии.
+#[tauri::command]
+fn guild_save(id: u32, name: String, members: u32, master: u32) -> Result<(), String> {
+    let path = data_root().join("База").join("гильдии_правки.csv");
+    let header = vec!["id".to_string(), "Название".into(), "Участников".into(), "Мастер".into()];
+    let mut rows = read_csv(&path).map(|(_, r)| r).unwrap_or_default();
+    rows.retain(|r| r.first().map(|v| v != &id.to_string()).unwrap_or(true));
+    rows.push(vec![id.to_string(), name, members.to_string(), master.to_string()]);
+    write_csv(&path, &header, &rows)
+}
+
+/// Скрыть гильдию из базы.
+#[tauri::command]
+fn guild_delete(id: u32) -> Result<(), String> {
+    let path = data_root().join("База").join("гильдии_удалённые.csv");
+    let mut ids: BTreeSet<u32> = read_csv(&path)
+        .map(|(_, rows)| rows.iter().filter_map(|r| r.first()?.parse().ok()).collect())
+        .unwrap_or_default();
+    if !ids.insert(id) {
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = ids.iter().map(|i| vec![i.to_string()]).collect();
+    write_csv(&path, &["id".to_string()], &rows)
+}
+
+/// Удалить запись: папка переезжает в `_Удалённые`, откуда её можно вернуть вручную.
+#[tauri::command]
+fn delete_recording(path: String) -> Result<String, String> {
+    let dir = resolve_session(&path)?;
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "запись".into());
+    let root = recording_roots()
+        .into_iter()
+        .find(|r| dir.starts_with(r))
+        .ok_or_else(|| "папка записи вне известных каталогов".to_string())?;
+    let trash = root.join("_Удалённые");
+    std::fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
+    let mut dst = trash.join(&name);
+    if dst.exists() {
+        dst = trash.join(format!("{name} {}", now_uniq()));
+    }
+    std::fs::rename(&dir, &dst).map_err(|e| e.to_string())?;
+    Ok(dst.display().to_string())
+}
+
+/// Стандартная папка записей (в корне проекта).
+#[tauri::command]
+fn default_capture_dir() -> String {
+    recordings_root().display().to_string()
+}
+
+/// Список клана из последней записи (таблица clan.csv).
+#[tauri::command]
+fn my_clan() -> Result<TableData, String> {
+    for rec in recordings()? {
+        let path = Path::new(&rec.path).join("таблицы").join("clan.csv");
+        if let Ok((header, rows)) = read_csv(&path) {
+            return Ok(TableData { header, rows });
+        }
+    }
+    Err("в записях нет таблицы clan.csv".into())
+}
+
+/// Отметка времени для имени папки, если такая уже есть.
+fn now_uniq() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Прочитать CSV с разделителем «;» и BOM (формат выгрузок PWtool).
@@ -374,6 +591,27 @@ fn clean(s: &str) -> String {
     let s = s.strip_prefix('"').unwrap_or(s);
     let s = s.strip_suffix('"').unwrap_or(s);
     s.replace("\"\"", "\"")
+}
+
+/// Значение CSV: кавычки, если внутри есть разделитель.
+fn csv_escape(s: &str) -> String {
+    if s.contains(';') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Записать CSV в формате выгрузок PWtool (BOM + «;»).
+fn write_csv(path: &Path, header: &[String], rows: &[Vec<String>]) -> Result<(), String> {
+    let mut text = String::from("\u{feff}");
+    text.push_str(&header.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(";"));
+    text.push('\n');
+    for r in rows {
+        text.push_str(&r.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(";"));
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|e| format!("не удалось записать {}: {e}", path.display()))
 }
 
 /// Выбрать папку системным проводником.
@@ -420,6 +658,35 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Дата и время по Москве в виде `ДД-ММ-ГГГГ ЧЧ-ММ`.
+///
+/// Двоеточие в имени папки Windows запрещено, поэтому часы и минуты через дефис.
+fn msk_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        + 3 * 3600;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!("{d:02}-{m:02}-{y} {:02}-{:02}", rem / 3600, (rem % 3600) / 60)
+}
+
+/// Гражданская дата из числа дней с 1970-01-01 (алгоритм Хиннанта).
+fn civil_from_days(z0: i64) -> (i64, u32, u32) {
+    let z = z0 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 /// Разобрать IPv4-адрес из строки.
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let p: Vec<u8> = s.split('.').filter_map(|x| x.parse().ok()).collect();
@@ -455,6 +722,9 @@ fn start_capture(
         return Err("запись уже идёт".into());
     }
     let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Каждый запуск записи — отдельная папка с датой и временем по Москве.
+    let dir = dir.join(msk_stamp());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let pcap = dir.join("запись.pcap");
     // linktype RAW (101): raw-сокет отдаёт IP-пакеты без Ethernet-заголовка.
@@ -629,20 +899,16 @@ fn decode_pcap(path: String, out_dir: Option<String>) -> Result<String, String> 
 fn player_lines(nick: String) -> Result<TableData, String> {
     let mut header: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let root = data_root().join("Записи");
-    if let Ok(rd) = std::fs::read_dir(root) {
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        for dir in dirs {
-            let Ok((h, rs)) = read_csv(&dir.join("чат_весь.csv")) else { continue };
-            if header.is_empty() {
-                header = h.clone();
-            }
-            let Some(ai) = h.iter().position(|x| x == "автор") else { continue };
-            for r in rs {
-                if r.get(ai).map(|a| !nick.is_empty() && a.eq_ignore_ascii_case(&nick)).unwrap_or(false) {
-                    rows.push(r);
-                }
+    for rec in recordings()? {
+        let dir = PathBuf::from(&rec.path);
+        let Ok((h, rs)) = read_csv(&dir.join("чат_весь.csv")) else { continue };
+        if header.is_empty() {
+            header = h.clone();
+        }
+        let Some(ai) = h.iter().position(|x| x == "автор") else { continue };
+        for r in rs {
+            if r.get(ai).map(|a| !nick.is_empty() && a.eq_ignore_ascii_case(&nick)).unwrap_or(false) {
+                rows.push(r);
             }
         }
     }
@@ -841,7 +1107,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, pick_folder, pick_files, start_capture, stop_capture, player_lines, devices, decode_pcap, import_keys, recover_key
+            recordings, table, chat, characters, guilds, pick_folder, pick_files, start_capture, stop_capture, player_lines, devices, decode_pcap, import_keys, recover_key,
+            save_table, delete_recording, default_capture_dir, my_clan,
+            character_save, character_delete, guild_save, guild_delete
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска PW Warden");

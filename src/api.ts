@@ -151,3 +151,58 @@ export async function playerLines(nick: string): Promise<TableData> {
   }
   return invoke<TableData>("player_lines", { nick });
 }
+
+/** Стандартная папка новых записей. */
+export async function defaultCaptureDir(): Promise<string> {
+  return inTauri() ? invoke<string>("default_capture_dir") : "C:\\Projects\\Клан-доблесть\\PW-Warden\\Запись";
+}
+
+/** Удалить запись: папка уезжает в «_Удалённые» и возвращается вручную. */
+export async function deleteRecording(path: string): Promise<string> {
+  if (!inTauri()) throw new Error("удаление доступно только в приложении PW Warden");
+  return invoke<string>("delete_recording", { path });
+}
+
+/** Перезаписать таблицу записи после ручной правки. */
+export async function saveTable(session: string, name: string, header: string[], rows: string[][]): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("save_table", { session, name, header, rows });
+}
+
+/** Список клана из последней записи (clan.csv). */
+export async function myClan(): Promise<TableData> {
+  if (!inTauri()) return DEMO_CLAN;
+  return invoke<TableData>("my_clan");
+}
+
+/** Сохранить ручную правку персонажа. */
+export async function saveCharacter(c: Character): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("character_save", {
+    id: c.id,
+    nick: c.nick,
+    cls: c.cls,
+    guild: c.guild,
+    guildId: c.guild_id,
+    level: c.level,
+    post: c.post,
+  });
+}
+
+/** Скрыть персонажа из базы. */
+export async function deleteCharacter(id: number): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("character_delete", { id });
+}
+
+/** Сохранить ручную правку гильдии. */
+export async function saveGuild(g: Guild): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("guild_save", { id: g.id, name: g.name, members: g.members, master: g.master });
+}
+
+/** Скрыть гильдию из базы. */
+export async function deleteGuild(id: number): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("guild_delete", { id });
+}

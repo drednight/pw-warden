@@ -1,5 +1,5 @@
 /** «Захват»: папка сохранения, адаптер, старт и остановка записи. */
-import { devices, inTauri, pickFolder, startCapture, stopCapture } from "../api";
+import { defaultCaptureDir, devices, inTauri, pickFolder, startCapture, stopCapture } from "../api";
 import type { PageResult } from "../types";
 
 export function renderCapture(): PageResult {
@@ -10,9 +10,10 @@ export function renderCapture(): PageResult {
         <div class="bd">
           <div class="field"><label>Куда сохранить</label>
             <div style="display:flex;gap:8px">
-              <input id="cap-dir" style="flex:1" value="C:\\Projects\\Клан-доблесть\\PW-Warden\\Записи\\новая" />
+              <input id="cap-dir" style="flex:1" placeholder="стандартная папка проекта" />
               <button class="btn" id="cap-pick">Выбрать папку…</button>
             </div>
+            <div class="muted" style="font-size:11px">Старт записи создаёт внутри папку с датой и временем по МСК.</div>
           </div>
           <div class="field"><label>Сетевой адаптер</label>
             <select id="cap-adapter"><option value="">Все адаптеры</option></select>
@@ -33,6 +34,10 @@ export function renderCapture(): PageResult {
         logEl.textContent += "\n" + s;
         logEl.scrollTop = logEl.scrollHeight;
       };
+      const dirInput = root.querySelector<HTMLInputElement>("#cap-dir")!;
+      void defaultCaptureDir().then((dir) => {
+        if (!dirInput.value) dirInput.value = dir;
+      });
       void devices().then((list) => {
         const sel = root.querySelector<HTMLSelectElement>("#cap-adapter")!;
         sel.innerHTML = `<option value="">Все адаптеры</option>` +

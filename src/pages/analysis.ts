@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, recordings, table } from "../api";
+import { chat, recordings, saveTable, table } from "../api";
 import type { PageResult, Recording, TableData } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc } from "../util";
@@ -173,8 +173,9 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
   list.innerHTML = `<div class="head"><span class="t">Таблицы · ${rec.tables.length}</span></div>` +
     rec.tables.map((t) => `<div class="row ${t === s.tableFile ? "on" : ""}" data-table="${esc(t)}">
       <div class="l1">${esc(t)}</div><div class="l2"><span>CSV из потока</span></div></div>`).join("");
-  if (!s.grid) s.grid = await table(rec.name, s.tableFile);
+  if (!s.grid) s.grid = await table(rec.path, s.tableFile);
   const g = s.grid;
+  const save = () => saveTable(rec.path, s.tableFile!, g.header, g.rows);
   const drawInsp = () => {
     insp.innerHTML = `
       <h3>Таблица</h3>
@@ -187,13 +188,23 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
         </div>` : ""}`;
   };
   pane.innerHTML = `<div class="card" style="margin:0"><div data-gridbox="tables"></div>
-    <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>клик по строке: подробности справа</span></div></div>`;
-  mountGrid(pane, "tables", g.header, g.rows, (i) => { s.row = i; drawInsp(); }, s.row ?? -1);
+    <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>строка: подробности справа</span></div></div>`;
+  mountGrid(pane, "tables", g.header, g.rows, {
+    selected: s.row ?? -1,
+    onSelect: (i) => { s.row = i; drawInsp(); },
+    onEditCell: async () => { await save(); },
+    onDeleteRow: async (i) => {
+      g.rows.splice(i, 1);
+      s.row = undefined;
+      await save();
+      await drawTables(s, rec, list, pane, insp);
+    },
+  });
   drawInsp();
 }
 
 async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
-  if (!s.chatRows) s.chatRows = await chat(rec.name);
+  if (!s.chatRows) s.chatRows = await chat(rec.path);
   const c = s.chatRows;
   const channels = [...new Set(c.rows.map((r) => r[2]).filter(Boolean))];
   list.innerHTML = `<div class="head"><span class="t">Каналы</span></div>
@@ -209,7 +220,10 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
   pane.innerHTML = `
     <div class="card" style="margin:0"><div class="hd"><span class="t">Чат</span><span class="right"><span class="chip">${rows.length}</span></span></div>
       <div data-gridbox="chat"></div></div>`;
-  mountGrid(pane, "chat", c.header, rows, (i) => { s.row = i; drawInsp(); }, s.row ?? -1);
+  mountGrid(pane, "chat", c.header, rows, {
+    selected: s.row ?? -1,
+    onSelect: (i) => { s.row = i; drawInsp(); },
+  });
   drawInsp();
 }
 

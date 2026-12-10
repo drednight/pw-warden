@@ -1,11 +1,10 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
-import { characters, guilds, playerLines } from "../api";
+import { characters, deleteCharacter, deleteGuild, guilds, myClan, playerLines, saveCharacter, saveGuild } from "../api";
 import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc } from "../util";
 
 const CARD_TABS = ["Личность", "Предметы", "Чат"] as const;
-const MY_KEY = "pw:my-character";
 
 const CLASS_COLOR: Record<string, string> = {
   Воин: "#f87171", Маг: "#a78bfa", Шаман: "#fb923c", Друид: "#4ade80",
@@ -20,7 +19,6 @@ interface State {
   sel: number;
   card: number;
   focus: boolean;
-  myId: number;
 }
 
 export async function renderBase(): Promise<PageResult> {
@@ -28,7 +26,6 @@ export async function renderBase(): Promise<PageResult> {
   const icons = await loadGuildIcons();
   const classIcons = await loadJson<Record<string, string>>("/class_icons.json", {});
   const byId = new Map(chars.map((c) => [c.id, c]));
-  const saved = Number(localStorage.getItem(MY_KEY) ?? "");
   return {
     html: `
       <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений</span></div>
@@ -39,10 +36,7 @@ export async function renderBase(): Promise<PageResult> {
         <aside class="inspector" id="b-insp"></aside>
       </div>`,
     mount: (root) => {
-      const state: State = {
-        tab: "chars", sel: 0, card: 0, focus: false,
-        myId: Number.isFinite(saved) && byId.has(saved) ? saved : (chars.find((c) => c.guild_id)?.id ?? chars[0]?.id ?? 0),
-      };
+      const state: State = { tab: "chars", sel: 0, card: 0, focus: false };
       const chats = new Map<number, TableData>();
       const insp = () => root.querySelector<HTMLElement>("#b-insp")!;
       const drawInspector = async () => {
@@ -51,13 +45,12 @@ export async function renderBase(): Promise<PageResult> {
           const c = chars[state.sel];
           if (!c) { el.innerHTML = ""; return; }
           if (state.card === 2 && !chats.has(c.id)) chats.set(c.id, await playerLines(c.nick));
-          el.innerHTML = cardHtml(c, state.card, chats.get(c.id), classIcons);
+          el.innerHTML = cardHtml(c, state.card, chats.get(c.id), classIcons, icons);
         } else if (state.tab === "guilds") {
           const g = guildList[state.sel];
           el.innerHTML = g ? guildCard(g, icons, byId) : "";
         } else {
-          const me = byId.get(state.myId);
-          el.innerHTML = me ? myClanCard(me, chars, icons) : `<div class="muted">Выберите персонажа.</div>`;
+          el.innerHTML = `<h3>Мой клан</h3><div class="muted" style="font-size:12px">Список клана из последней записи (clan.csv).</div>`;
         }
       };
       const draw = async () => {
@@ -69,37 +62,67 @@ export async function renderBase(): Promise<PageResult> {
         if (state.tab === "chars") {
           pane.innerHTML = `<div data-gridbox="base-chars"></div>`;
           mountGrid(pane, "base-chars",
-            ["ID", "Ник", "Класс", "Клан", "ID клана", "Уровень", "Должность"],
-            chars.map((x) => [String(x.id), x.nick, x.cls, x.guild, String(x.guild_id || ""), x.level, x.post]),
-            (i) => { state.sel = i; state.card = 0; void drawInspector(); },
-            state.sel);
+            ["ID", "Ник", "Класс", "Уровень", "ID клана", "Иконка", "Название клана", "Должность"],
+            chars.map((x) => [String(x.id), x.nick, x.cls, x.level, String(x.guild_id || ""), iconCell(x.guild_id, icons), x.guild, x.post]),
+            {
+              selected: state.sel,
+              onSelect: (i) => { state.sel = i; state.card = 0; void drawInspector(); },
+              onEditCell: async (row, col, value) => {
+                const c = chars[row];
+                const field = ["", "nick", "cls", "level", "guild_id", "", "guild", "post"][col];
+                if (!c || !field) return;
+                if (field === "guild_id") c.guild_id = Number(value) || 0;
+                else (c as unknown as Record<string, string>)[field] = value;
+                await saveCharacter(c);
+              },
+              onDeleteRow: async (row) => {
+                const c = chars[row];
+                if (!c) return;
+                await deleteCharacter(c.id);
+                chars.splice(row, 1);
+                state.sel = Math.max(0, Math.min(state.sel, chars.length - 1));
+                await draw();
+              },
+            });
         } else if (state.tab === "guilds") {
           pane.innerHTML = `<div data-gridbox="base-guilds"></div>`;
           mountGrid(pane, "base-guilds",
-            ["ID", "Иконка клана", "Название", "Участников", "id Мастера", "Ник Мастера"],
+            ["ID", "Иконка", "Название", "Участников", "id Мастера", "Ник Мастера"],
             guildList.map((x) => [
               String(x.id),
               iconCell(x.id, icons),
               x.name, String(x.members), String(x.master),
               byId.get(x.master)?.nick ?? "",
             ]),
-            (i) => { state.sel = i; void drawInspector(); },
-            state.sel);
+            {
+              selected: state.sel,
+              onSelect: (i) => { state.sel = i; void drawInspector(); },
+              onEditCell: async (row, col, value) => {
+                const g = guildList[row];
+                if (!g) return;
+                if (col === 2) g.name = value;
+                if (col === 3) g.members = Number(value) || 0;
+                if (col === 4) g.master = Number(value) || 0;
+                if (col === 2 || col === 3 || col === 4) await saveGuild(g);
+              },
+              onDeleteRow: async (row) => {
+                const g = guildList[row];
+                if (!g) return;
+                await deleteGuild(g.id);
+                guildList.splice(row, 1);
+                state.sel = Math.max(0, Math.min(state.sel, guildList.length - 1));
+                await draw();
+              },
+            });
         } else {
-          const options = [...chars].sort((a, b) => a.nick.localeCompare(b.nick));
-          pane.innerHTML = `
-            <div class="toolbar"><label class="muted" style="font-size:12px">Мой персонаж:</label>
-              <select id="my-char">${options.map((c) => `<option value="${c.id}" ${c.id === state.myId ? "selected" : ""}>${esc(c.nick)} · ${esc(c.guild || "без клана")}</option>`).join("")}</select>
-              <span class="grow"></span><span class="chip">${[...new Set(chars.filter((c) => c.guild_id).map((c) => c.guild_id))].length} кланов в базе</span></div>
-            <div class="card" style="margin:0"><div class="hd"><span class="t">Участники клана</span></div>
-              <div class="gridwrap" style="max-height:520px"><table class="grid">
-                <thead><tr><th>ID</th><th>Ник</th><th>Класс</th><th>Должность</th></tr></thead>
-                <tbody>${membersHtml(byId.get(state.myId), chars)}</tbody></table></div></div>`;
-          pane.querySelector<HTMLSelectElement>("#my-char")?.addEventListener("change", (e) => {
-            state.myId = Number((e.target as HTMLSelectElement).value);
-            localStorage.setItem(MY_KEY, String(state.myId));
-            void draw(); void drawInspector();
-          });
+          const roster = await myClan().catch(() => ({ header: [], rows: [] }));
+          pane.innerHTML = roster.header.length
+            ? `<div class="card" style="margin:0"><div class="hd"><span class="t">Список клана</span><span class="right"><span class="chip">${roster.rows.length} строк</span></span></div>
+                 <div data-gridbox="my-clan"></div></div>`
+            : `<div class="empty"><b>Список клана не найден</b>В записях нет таблицы clan.csv.</div>`;
+          if (roster.header.length) {
+            mountGrid(pane, "my-clan", roster.header, roster.rows);
+          }
         }
         await drawInspector();
       };
@@ -132,12 +155,12 @@ function loadGuildIcons(): Promise<Record<string, string[]>> {
 }
 
 function iconCell(gid: number, icons: Record<string, string[]>): string {
-  const file = icons[String(gid)]?.[0];
+  const file = gid ? icons[String(gid)]?.[0] : undefined;
   return file ? `\u0001/guild_icons/${file}` : "";
 }
 
 function guildIcon(gid: number, icons: Record<string, string[]>): string {
-  const file = icons[String(gid)]?.[0];
+  const file = gid ? icons[String(gid)]?.[0] : undefined;
   return file ? `<img class="ico16" src="/guild_icons/${esc(file)}" alt="" />` : `<span class="tag none">нет</span>`;
 }
 
@@ -151,31 +174,29 @@ function classBadge(cls: string, icons: Record<string, string>): string {
   return `<span class="classbadge" style="background:${color}">${esc(letter)}</span>`;
 }
 
-function membersHtml(me: Character | undefined, chars: Character[]): string {
-  if (!me || !me.guild_id) return `<tr><td colspan="4" class="muted">У персонажа не определён клан.</td></tr>`;
-  return chars
-    .filter((c) => c.guild_id === me.guild_id)
-    .map((c) => `<tr><td class="id">${c.id}</td><td class="nick">${esc(c.nick)}</td><td>${esc(c.cls)}</td><td>${esc(c.post)}</td></tr>`)
-    .join("");
-}
-
-function clanLine(c: Character): string {
+function clanLine(c: Character, icons: Record<string, string[]>): string {
   if (!c.guild && !c.guild_id) return `<span class="tag none">клан не определён</span>`;
-  return `${esc(c.guild || "неизвестно")} <span class="muted">(${c.guild_id || "ID ?"})</span>`;
+  return `${guildIcon(c.guild_id, icons)} ${esc(c.guild || "неизвестно")} <span class="muted">(${c.guild_id || "ID ?"})</span>`;
 }
 
-function cardHtml(c: Character, tab: number, chat: TableData | undefined, classIcons: Record<string, string>): string {
+function cardHtml(
+  c: Character,
+  tab: number,
+  chat: TableData | undefined,
+  classIcons: Record<string, string>,
+  icons: Record<string, string[]>,
+): string {
   const panels = [
     `<div class="kv">
        <span class="k">ID</span><span class="v">${c.id}</span>
        <span class="k">Класс</span><span class="v">${esc(c.cls) || "—"}</span>
        <span class="k">Уровень</span><span class="v">${esc(c.level) || "—"}</span>
        <span class="k">ID клана</span><span class="v">${c.guild_id || "—"}</span>
-       <span class="k">Клан</span><span class="v">${esc(c.guild) || "—"}</span>
+       <span class="k">Клан</span><span class="v">${clanLine(c, icons)}</span>
        <span class="k">Должность</span><span class="v">${esc(c.post) || "—"}</span>
      </div>
      <div class="mini"><div class="t">Клан</div>
-       <div class="row"><span>Сейчас</span><b>${clanLine(c)}</b></div>
+       <div class="row"><span>Сейчас</span><b>${esc(c.guild || "неизвестно")}${c.guild_id ? " (" + c.guild_id + ")" : ""}</b></div>
        ${c.clan_history.length > 1 ? `<div class="row"><span>Были</span><b>${c.clan_history.filter((g) => g !== `${c.guild} (${c.guild_id})`).map(esc).join(", ")}</b></div>` : ""}
        ${c.prev_nicks.length ? `<div class="row"><span>Бывшие ники</span><b>${c.prev_nicks.map(esc).join(", ")}</b></div>` : ""}
      </div>`,
@@ -203,15 +224,4 @@ function guildCard(g: Guild, icons: Record<string, string[]>, byId: Map<number, 
       <span class="k">Мастер</span><span class="v">${esc(byId.get(g.master)?.nick ?? String(g.master))} (${g.master})</span></div>
     <div class="mini"><div class="t">Иконки</div><div class="row"><span>Атлас</span><b>iconlist_guild.dds</b></div>
       <div class="row"><span>Кадры</span><b>${variant || "нет"}</b></div></div>`;
-}
-
-function myClanCard(me: Character, chars: Character[], icons: Record<string, string[]>): string {
-  const members = chars.filter((c) => me.guild_id && c.guild_id === me.guild_id);
-  return `
-    <h3>Мой клан</h3>
-    <div class="insp-hd"><div class="badge-icon">${me.guild_id ? guildIcon(me.guild_id, icons) : "◈"}</div>
-      <div><div class="nm">${esc(me.guild || "без клана")}</div><div class="sub">ID ${me.guild_id || "—"} · ${members.length} известно</div></div></div>
-    <div class="kv"><span class="k">Персонаж</span><span class="v">${esc(me.nick)} (${me.id})</span>
-      <span class="k">Класс</span><span class="v">${esc(me.cls) || "—"}</span>
-      <span class="k">Должность</span><span class="v">${esc(me.post) || "—"}</span></div>`;
 }
