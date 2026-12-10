@@ -575,22 +575,34 @@ fn read_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
         .map_err(|e| format!("не удалось прочитать {}: {e}", path.display()))?;
     let text = text.trim_start_matches('\u{feff}');
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let header: Vec<String> = lines
-        .next()
-        .ok_or_else(|| format!("пустой файл: {}", path.display()))?
-        .split(';')
-        .map(clean)
-        .collect();
-    let rows = lines.map(|l| l.split(';').map(clean).collect()).collect();
+    let header: Vec<String> =
+        parse_csv_line(lines.next().ok_or_else(|| format!("пустой файл: {}", path.display()))?);
+    let rows = lines.map(parse_csv_line).collect();
     Ok((header, rows))
 }
 
-/// Снять кавычки и лишние пробелы у значения CSV.
-fn clean(s: &str) -> String {
-    let s = s.trim();
-    let s = s.strip_prefix('"').unwrap_or(s);
-    let s = s.strip_suffix('"').unwrap_or(s);
-    s.replace("\"\"", "\"")
+/// Разобрать строку CSV с кавычками и разделителем «;».
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
 }
 
 /// Значение CSV: кавычки, если внутри есть разделитель.
@@ -1113,4 +1125,36 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска PW Warden");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_epoch() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
+    }
+
+    #[test]
+    fn msk_stamp_has_date_and_time() {
+        let s = msk_stamp();
+        assert_eq!(s.len(), 16, "{s}");
+        assert!(s.contains(' '));
+    }
+
+    #[test]
+    fn csv_round_trip_keeps_semicolons() {
+        let dir = std::env::temp_dir().join("pw-warden-csv-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv");
+        let header = vec!["id".to_string(), "Текст".to_string()];
+        let rows = vec![vec!["1".to_string(), "a;b \"c\"".to_string()]];
+        write_csv(&path, &header, &rows).unwrap();
+        let (h, r) = read_csv(&path).unwrap();
+        assert_eq!(h, header);
+        assert_eq!(r, rows);
+    }
 }
