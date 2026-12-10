@@ -26,6 +26,7 @@ interface State {
 export async function renderBase(): Promise<PageResult> {
   const [chars, guildList] = await Promise.all([characters(), guilds()]);
   const icons = await loadGuildIcons();
+  const classIcons = await loadJson<Record<string, string>>("/class_icons.json", {});
   const byId = new Map(chars.map((c) => [c.id, c]));
   const saved = Number(localStorage.getItem(MY_KEY) ?? "");
   return {
@@ -50,7 +51,7 @@ export async function renderBase(): Promise<PageResult> {
           const c = chars[state.sel];
           if (!c) { el.innerHTML = ""; return; }
           if (state.card === 2 && !chats.has(c.id)) chats.set(c.id, await playerLines(c.nick));
-          el.innerHTML = cardHtml(c, state.card, chats.get(c.id));
+          el.innerHTML = cardHtml(c, state.card, chats.get(c.id), classIcons);
         } else if (state.tab === "guilds") {
           const g = guildList[state.sel];
           el.innerHTML = g ? guildCard(g, icons, byId) : "";
@@ -115,14 +116,19 @@ export async function renderBase(): Promise<PageResult> {
   };
 }
 
-/** Манифест иконок гильдий из public/. */
-async function loadGuildIcons(): Promise<Record<string, string[]>> {
+/** Прочитать JSON из public/ (при отсутствии - запасное значение). */
+async function loadJson<T>(url: string, fallback: T): Promise<T> {
   try {
-    const r = await fetch("/guild_icons.json");
-    return r.ok ? await r.json() : {};
+    const r = await fetch(url);
+    return r.ok ? ((await r.json()) as T) : fallback;
   } catch {
-    return {};
+    return fallback;
   }
+}
+
+/** Манифест иконок гильдий из public/. */
+function loadGuildIcons(): Promise<Record<string, string[]>> {
+  return loadJson("/guild_icons.json", {});
 }
 
 function iconCell(gid: number, icons: Record<string, string[]>): string {
@@ -135,7 +141,11 @@ function guildIcon(gid: number, icons: Record<string, string[]>): string {
   return file ? `<img class="ico16" src="/guild_icons/${esc(file)}" alt="" />` : `<span class="tag none">нет</span>`;
 }
 
-function classBadge(cls: string): string {
+function classBadge(cls: string, icons: Record<string, string>): string {
+  const file = icons[cls];
+  if (file) {
+    return `<img class="classicon" src="/class_icons/${esc(file)}" alt="${esc(cls)}" title="${esc(cls)}" />`;
+  }
   const color = CLASS_COLOR[cls] ?? "#94a3b8";
   const letter = (cls || "?").slice(0, 1).toUpperCase();
   return `<span class="classbadge" style="background:${color}">${esc(letter)}</span>`;
@@ -154,7 +164,7 @@ function clanLine(c: Character): string {
   return `${esc(c.guild || "неизвестно")} <span class="muted">(${c.guild_id || "ID ?"})</span>`;
 }
 
-function cardHtml(c: Character, tab: number, chat: TableData | undefined): string {
+function cardHtml(c: Character, tab: number, chat: TableData | undefined, classIcons: Record<string, string>): string {
   const panels = [
     `<div class="kv">
        <span class="k">ID</span><span class="v">${c.id}</span>
@@ -176,7 +186,7 @@ function cardHtml(c: Character, tab: number, chat: TableData | undefined): strin
   ];
   return `
     <h3>Карточка персонажа</h3>
-    <div class="insp-hd">${classBadge(c.cls)}<div><div class="nm">${esc(c.nick)}</div>
+    <div class="insp-hd">${classBadge(c.cls, classIcons)}<div><div class="nm">${esc(c.nick)}</div>
       <div class="sub">ID ${c.id} · ${c.guild_id ? esc(c.guild) + " (" + c.guild_id + ")" : "без клана"}</div></div></div>
     <div class="tabs">${CARD_TABS.map((t, i) => `<button data-card="${i}" class="${i === tab ? "on" : ""}">${t}</button>`).join("")}</div>
     <div class="cardpanel">${panels[tab] ?? ""}</div>`;
