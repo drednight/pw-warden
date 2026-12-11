@@ -31,7 +31,11 @@ interface State {
   grid?: TableData;
   chatRows?: TableData;
   tableMergeAll?: boolean;
+  tablePick?: string[];
+  tablePickOpen?: boolean;
   chatMergeAll?: boolean;
+  chatPick?: string[];
+  chatPickOpen?: boolean;
   channel: string;
   row?: number;
   focus: boolean;
@@ -410,7 +414,42 @@ export async function renderAnalysis(): Promise<PageResult> {
           return;
         }
         if (t.closest("[data-table-merge]")) {
-          state.tableMergeAll = !state.tableMergeAll;
+          if (!state.tableMergeAll) {
+            state.tableMergeAll = true;
+            state.tablePick = mergeCandidates(state, "table").map((r) => r.path);
+          } else {
+            state.tableMergeAll = false;
+            state.tablePick = undefined;
+          }
+          state.tablePickOpen = false;
+          state.grid = undefined;
+          state.tableFile = undefined;
+          state.row = undefined;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-table-pick-open]")) {
+          state.tablePickOpen = !state.tablePickOpen;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-table-pick-all]")) {
+          state.tablePick = mergeCandidates(state, "table").map((r) => r.path);
+          state.grid = undefined;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-table-pick-none]")) {
+          state.tablePick = [];
+          void draw();
+          return;
+        }
+        if (t.closest("[data-table-pick-apply]")) {
+          if (!state.tablePick?.length) {
+            alert("Выберите хотя бы одну запись");
+            return;
+          }
+          state.tablePickOpen = false;
           state.grid = undefined;
           state.tableFile = undefined;
           state.row = undefined;
@@ -536,7 +575,42 @@ export async function renderAnalysis(): Promise<PageResult> {
           return;
         }
         if (t.closest("[data-chat-merge]")) {
-          state.chatMergeAll = !state.chatMergeAll;
+          if (!state.chatMergeAll) {
+            state.chatMergeAll = true;
+            state.chatPick = mergeCandidates(state, "chat").map((r) => r.path);
+          } else {
+            state.chatMergeAll = false;
+            state.chatPick = undefined;
+          }
+          state.chatPickOpen = false;
+          state.chatRows = undefined;
+          state.channel = "все";
+          state.row = undefined;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-chat-pick-open]")) {
+          state.chatPickOpen = !state.chatPickOpen;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-chat-pick-all]")) {
+          state.chatPick = mergeCandidates(state, "chat").map((r) => r.path);
+          state.chatRows = undefined;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-chat-pick-none]")) {
+          state.chatPick = [];
+          void draw();
+          return;
+        }
+        if (t.closest("[data-chat-pick-apply]")) {
+          if (!state.chatPick?.length) {
+            alert("Выберите хотя бы одну запись");
+            return;
+          }
+          state.chatPickOpen = false;
           state.chatRows = undefined;
           state.channel = "все";
           state.row = undefined;
@@ -557,6 +631,28 @@ export async function renderAnalysis(): Promise<PageResult> {
         }
       });
       root.addEventListener("change", (e) => {
+        const tableCb = (e.target as HTMLElement).closest<HTMLInputElement>(
+          "input[data-table-pick]",
+        );
+        if (tableCb) {
+          const all = mergeCandidates(state, "table").map((r) => r.path);
+          const set = new Set(state.tablePick ?? all);
+          if (tableCb.checked) set.add(tableCb.dataset.tablePick!);
+          else set.delete(tableCb.dataset.tablePick!);
+          state.tablePick = [...set];
+          return;
+        }
+        const chatCb = (e.target as HTMLElement).closest<HTMLInputElement>(
+          "input[data-chat-pick]",
+        );
+        if (chatCb) {
+          const all = mergeCandidates(state, "chat").map((r) => r.path);
+          const set = new Set(state.chatPick ?? all);
+          if (chatCb.checked) set.add(chatCb.dataset.chatPick!);
+          else set.delete(chatCb.dataset.chatPick!);
+          state.chatPick = [...set];
+          return;
+        }
         const cb = (e.target as HTMLElement).closest<HTMLInputElement>("input[data-pick]");
         if (!cb) return;
         const r = state.recs[Number(cb.dataset.pick)];
@@ -631,6 +727,45 @@ function recFilterButtons(s: State): string {
   const b = (id: "all" | "mine" | "incoming", label: string) =>
     `<button class="btn sm ${s.recFilter === id ? "pri" : ""}" data-recfilter="${id}">${label}</button>`;
   return b("all", "Все") + b("mine", "Мои") + b("incoming", "Чужие");
+}
+
+type MergeKind = "table" | "chat";
+
+function mergeCandidates(s: State, kind: MergeKind): Recording[] {
+  return s.recs.filter((r) => !r.excluded && (kind === "chat" ? r.has_chat : r.tables.length > 0));
+}
+
+function mergePicked(s: State, kind: MergeKind, all: Recording[]): Set<string> {
+  const pick = kind === "table" ? s.tablePick : s.chatPick;
+  return new Set(pick ?? all.map((r) => r.path));
+}
+
+function mergePool(s: State, kind: MergeKind): Recording[] {
+  const all = mergeCandidates(s, kind);
+  const pick = kind === "table" ? s.tablePick : s.chatPick;
+  if (!pick) return all;
+  return all.filter((r) => pick.includes(r.path));
+}
+
+function mergePickerHtml(kind: MergeKind, all: Recording[], picked: Set<string>): string {
+  const attr = kind === "table" ? "table" : "chat";
+  return `<div class="card" style="margin:0 0 8px">
+    <div class="hd"><span class="t">Записи для объединения · ${picked.size}</span><span class="right">
+      <button class="btn sm" data-${attr}-pick-all>Все</button>
+      <button class="btn sm pri" data-${attr}-pick-apply>Применить</button>
+    </span></div>
+    <div class="bd" style="max-height:190px;overflow:auto">
+      ${all
+        .map(
+          (r) => `<label style="display:flex;align-items:center;gap:8px;padding:3px 0;font-size:12px;cursor:pointer">
+            <input type="checkbox" data-${attr}-pick="${esc(r.path)}" ${picked.has(r.path) ? "checked" : ""} />
+            <span>${esc(r.name)}</span>
+            <span class="muted" style="margin-left:auto">${r.started ? mskTime(r.started) : ""}</span>
+          </label>`,
+        )
+        .join("")}
+    </div>
+  </div>`;
 }
 
 function recStatusText(r: Recording): string {
@@ -727,7 +862,9 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
 }
 
 async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
-  const pool = s.tableMergeAll ? s.recs.filter((r) => !r.excluded && r.tables.length) : [rec];
+  const allMerge = mergeCandidates(s, "table");
+  let pool = s.tableMergeAll ? mergePool(s, "table") : [rec];
+  if (s.tableMergeAll && !pool.length && allMerge.length) pool = allMerge;
   const names = s.tableMergeAll
     ? Array.from(new Set(pool.flatMap((r) => r.tables))).sort()
     : rec.tables;
@@ -739,8 +876,10 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
   }
   if (!s.tableFile || !names.includes(s.tableFile)) s.tableFile = names[0];
   const count = (name: string) => pool.filter((r) => r.tables.includes(name)).length;
+  const pickedCount = s.tablePick?.length ?? allMerge.length;
   list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Таблицы · ${names.length}</span>
-      <button class="btn sm ${s.tableMergeAll ? "pri" : ""}" data-table-merge title="Показать таблицу из всех записей">Все записи</button></div>` +
+      <button class="btn sm ${s.tableMergeAll ? "pri" : ""}" data-table-merge title="Показать таблицу из нескольких записей">Все записи</button>
+      ${s.tableMergeAll ? `<button class="btn sm ${s.tablePickOpen ? "pri" : ""}" data-table-pick-open title="Выбрать записи">Записи · ${pickedCount}</button>` : ""}</div>` +
     names.map((t) => `<div class="row ${t === s.tableFile ? "on" : ""}" data-table="${esc(t)}">
       <div class="l1">${esc(t)}</div><div class="l2"><span>${s.tableMergeAll ? `${count(t)} записей` : "CSV из потока"}</span></div></div>`).join("");
   if (!s.grid) {
@@ -793,7 +932,11 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
       : `<div class="muted" style="font-size:12px">Персонаж ${id} в базе не найден.</div>`;
     drawInsp();
   };
-  pane.innerHTML = `<div class="card" style="margin:0"><div data-gridbox="tables"></div>
+  const picker =
+    s.tableMergeAll && s.tablePickOpen
+      ? mergePickerHtml("table", allMerge, mergePicked(s, "table", allMerge))
+      : "";
+  pane.innerHTML = `${picker}<div class="card" style="margin:0"><div data-gridbox="tables"></div>
     <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>${s.tableMergeAll ? `объединено записей: ${pool.length}` : "строка: подробности справа"}</span></div></div>`;
   mountGrid(pane, "tables", g.header, g.rows, {
     selected: s.row ?? -1,
@@ -872,15 +1015,19 @@ async function drawNewInfo(
 }
 
 async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
-  const pool = s.chatMergeAll ? s.recs.filter((r) => !r.excluded) : [rec];
+  const allMerge = mergeCandidates(s, "chat");
+  let pool = s.chatMergeAll ? mergePool(s, "chat") : [rec];
+  if (s.chatMergeAll && !pool.length && allMerge.length) pool = allMerge;
   if (!s.chatRows) {
     s.chatRows = s.chatMergeAll ? await chatMany(pool.map((r) => r.path)) : await chat(rec.path);
   }
   const c = s.chatRows;
   await loadSmileys();
   const channels = [...new Set(c.rows.map((r) => r[2]).filter(Boolean))];
-  list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">${s.chatMergeAll ? "Чат · все записи" : "Каналы"}</span>
-      <button class="btn sm ${s.chatMergeAll ? "pri" : ""}" data-chat-merge title="Собрать чат из всех записей">Все записи</button></div>
+  const pickedCount = s.chatPick?.length ?? allMerge.length;
+  list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">${s.chatMergeAll ? "Чат · несколько записей" : "Каналы"}</span>
+      <button class="btn sm ${s.chatMergeAll ? "pri" : ""}" data-chat-merge title="Собрать чат из нескольких записей">Все записи</button>
+      ${s.chatMergeAll ? `<button class="btn sm ${s.chatPickOpen ? "pri" : ""}" data-chat-pick-open title="Выбрать записи">Записи · ${pickedCount}</button>` : ""}</div>
     <div class="row ${s.channel === "все" ? "on" : ""}" data-channel="все"><div class="l1">Все каналы</div></div>` +
     channels.map((ch) => `<div class="row ${s.channel === ch ? "on" : ""}" data-channel="${esc(ch)}">
       <div class="l1">Канал ${esc(ch)}</div><div class="l2"><span>${c.rows.filter((r) => r[2] === ch).length} сообщений</span></div></div>`).join("");
@@ -916,8 +1063,12 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
     drawInsp();
   };
   const editable = !s.chatMergeAll;
-  pane.innerHTML = `
-    <div class="card" style="margin:0"><div class="hd"><span class="t">Чат${s.chatMergeAll ? " · все записи" : ""}</span><span class="right"><span class="chip">${rows.length}</span></span></div>
+  const picker =
+    s.chatMergeAll && s.chatPickOpen
+      ? mergePickerHtml("chat", allMerge, mergePicked(s, "chat", allMerge))
+      : "";
+  pane.innerHTML = `${picker}
+    <div class="card" style="margin:0"><div class="hd"><span class="t">Чат${s.chatMergeAll ? " · несколько записей" : ""}</span><span class="right"><span class="chip">${rows.length}</span></span></div>
       <div data-gridbox="chat"></div></div>`;
   mountGrid(pane, "chat", c.header, rows, {
     selected: s.row ?? -1,
