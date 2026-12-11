@@ -33,6 +33,7 @@ interface State {
   tableMergeAll?: boolean;
   tablePick?: string[];
   tablePickOpen?: boolean;
+  tableEditTarget?: string;
   chatMergeAll?: boolean;
   chatPick?: string[];
   chatPickOpen?: boolean;
@@ -478,6 +479,7 @@ export async function renderAnalysis(): Promise<PageResult> {
           } else {
             state.tableMergeAll = false;
             state.tablePick = undefined;
+            state.tableEditTarget = undefined;
           }
           state.tablePickOpen = false;
           state.grid = undefined;
@@ -696,6 +698,13 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.newCompareWith = cmpSel.value;
           return;
         }
+        const editTarget = (e.target as HTMLElement).closest<HTMLSelectElement>(
+          "#table-edit-target",
+        );
+        if (editTarget) {
+          state.tableEditTarget = editTarget.value;
+          return;
+        }
         const tableCb = (e.target as HTMLElement).closest<HTMLInputElement>(
           "input[data-table-pick]",
         );
@@ -810,6 +819,12 @@ function mergePool(s: State, kind: MergeKind): Recording[] {
   const pick = kind === "table" ? s.tablePick : s.chatPick;
   if (!pick) return all;
   return all.filter((r) => pick.includes(r.path));
+}
+
+/** Колонка-ключ строки: ID, иначе первая. */
+function tableKeyIndex(header: string[]): number {
+  const i = header.findIndex((h) => h.trim().toLowerCase() === "id");
+  return i >= 0 ? i : 0;
 }
 
 function mergePickerHtml(kind: MergeKind, all: Recording[], picked: Set<string>): string {
@@ -940,6 +955,10 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
     return;
   }
   if (!s.tableFile || !names.includes(s.tableFile)) s.tableFile = names[0];
+  const able = pool.filter((r) => r.tables.includes(s.tableFile!));
+  if (s.tableMergeAll && (!s.tableEditTarget || !able.some((r) => r.path === s.tableEditTarget))) {
+    s.tableEditTarget = able[0]?.path ?? pool[0]?.path;
+  }
   const count = (name: string) => pool.filter((r) => r.tables.includes(name)).length;
   const pickedCount = s.tablePick?.length ?? allMerge.length;
   list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Таблицы · ${names.length}</span>
@@ -953,8 +972,44 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
       : await table(rec.path, s.tableFile);
   }
   const g = s.grid;
-  const editable = !s.tableMergeAll;
   const save = () => saveTable(rec.path, s.tableFile!, g.header, g.rows);
+  const saveMergedCell = async (ri: number, ci: number, value: string) => {
+    const targetPath = s.tableEditTarget;
+    if (!targetPath || !s.tableFile) return;
+    const colName = g.header[ci] ?? "";
+    let target: TableData;
+    try {
+      target = await table(targetPath, s.tableFile);
+    } catch {
+      target = { header: [...g.header], rows: [] };
+    }
+    const keyIdx = tableKeyIndex(g.header);
+    const key = g.rows[ri]?.[keyIdx] ?? "";
+    const tKeyIdx = tableKeyIndex(target.header);
+    let tRow = key ? target.rows.find((r) => (r[tKeyIdx] ?? "") === key) : undefined;
+    let tCol = target.header.indexOf(colName);
+    if (!tRow) {
+      tRow = target.header.map((h) => {
+        const gi = g.header.indexOf(h);
+        return gi >= 0 ? (g.rows[ri]?.[gi] ?? "") : "";
+      });
+      target.rows.push(tRow);
+      if (tCol < 0) {
+        target.header.push(colName);
+        target.rows.forEach((r) => r.push(""));
+        tCol = target.header.length - 1;
+      }
+      tRow[tCol] = value;
+    } else {
+      if (tCol < 0) {
+        target.header.push(colName);
+        target.rows.forEach((r) => r.push(""));
+        tCol = target.header.length - 1;
+      }
+      tRow[tCol] = value;
+    }
+    await saveTable(targetPath, s.tableFile, target.header, target.rows);
+  };
   let personaHtml = "";
   const drawInsp = () => {
     insp.innerHTML = `
@@ -1001,14 +1056,30 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
     s.tableMergeAll && s.tablePickOpen
       ? mergePickerHtml("table", allMerge, mergePicked(s, "table", allMerge))
       : "";
+  const targetSelect =
+    s.tableMergeAll && able.length
+      ? `<label class="muted" style="font-size:11px;display:flex;align-items:center;gap:6px">Правки в:
+          <select id="table-edit-target" style="max-width:220px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:3px 6px">
+            ${able
+              .map(
+                (r) =>
+                  `<option value="${esc(r.path)}"${r.path === s.tableEditTarget ? " selected" : ""}>${esc(r.name)}</option>`,
+              )
+              .join("")}
+          </select></label>`
+      : "";
   pane.innerHTML = `${picker}<div class="card" style="margin:0"><div data-gridbox="tables"></div>
-    <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>${s.tableMergeAll ? `объединено записей: ${pool.length}` : "строка: подробности справа"}</span></div></div>`;
+    <div class="foot"><span>${esc(s.tableFile ?? "")}</span>${targetSelect}<span class="grow"></span><span>${s.tableMergeAll ? `объединено записей: ${pool.length}` : "строка: подробности справа"}</span></div></div>`;
   mountGrid(pane, "tables", g.header, g.rows, {
     selected: s.row ?? -1,
     onSelect: (i) => { s.row = i; personaHtml = ""; drawInsp(); void loadPersona(i); },
-    ...(editable
-      ? {
-          onEditCell: async () => { await save(); },
+    onEditCell: async (ri, ci, value) => {
+      if (s.tableMergeAll) await saveMergedCell(ri, ci, value);
+      else await save();
+    },
+    ...(s.tableMergeAll
+      ? {}
+      : {
           onDeleteRow: async (i: number) => {
             g.rows.splice(i, 1);
             s.row = undefined;
@@ -1016,8 +1087,7 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
             await save();
             await drawTables(s, rec, list, pane, insp);
           },
-        }
-      : {}),
+        }),
   });
   drawInsp();
 }
