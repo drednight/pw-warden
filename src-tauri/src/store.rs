@@ -2732,6 +2732,12 @@ mod tests {
             ("damage", "SELECT count(*) FROM damage_hits"),
             ("observations", "SELECT count(*) FROM observations"),
             ("membership", "SELECT count(*) FROM guild_membership"),
+            ("membership_seen", "SELECT coalesce(sum(length(seen_at)),0) FROM guild_membership"),
+            ("classes", "SELECT count(*) FROM character_classes"),
+            ("class_seen", "SELECT coalesce(sum(length(first_seen)),0) FROM character_classes"),
+            ("names_first", "SELECT coalesce(sum(length(first_seen)),0) FROM character_names"),
+            ("names_last", "SELECT coalesce(sum(length(last_seen)),0) FROM character_names"),
+            ("started", "SELECT coalesce(sum(started_at),0) FROM sessions"),
             ("manual", "SELECT count(*) FROM manual_overrides"),
             ("hidden", "SELECT count(*) FROM hidden_entities"),
         ] {
