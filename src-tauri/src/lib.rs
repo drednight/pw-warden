@@ -1006,6 +1006,23 @@ fn is_admin() -> bool {
     pwcap::capture::is_admin()
 }
 
+/// Перезапустить приложение с запросом UAC.
+#[tauri::command]
+fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.display().to_string().replace('\'', "''");
+    let script = format!("$ErrorActionPreference='Stop'; Start-Process -FilePath '{exe}' -Verb RunAs");
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .status()
+        .map_err(|e| format!("не удалось запросить права администратора: {e}"))?;
+    if !status.success() {
+        return Err("запуск от имени администратора отменён".into());
+    }
+    app.exit(0);
+    Ok(())
+}
+
 /// Остановить запись, дождаться записи pcap и вернуть путь к файлу.
 fn stop_capture_inner(state: &CaptureState) -> Result<Option<String>, String> {
     let handle = {
@@ -2181,7 +2198,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, player_lines, devices, decode_pcap, reparse_recording, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

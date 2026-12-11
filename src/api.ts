@@ -157,6 +157,12 @@ export async function isAdmin(): Promise<boolean> {
   return inTauri() ? invoke<boolean>("is_admin") : false;
 }
 
+/** Перезапустить приложение с запросом UAC. */
+export async function restartAsAdmin(): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("restart_as_admin");
+}
+
 /** Выбрать папку проводником (только в приложении). */
 export async function pickFolder(start?: string): Promise<string | null> {
   if (!inTauri()) return null;

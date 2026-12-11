@@ -1,5 +1,5 @@
 /** «Захват»: папка сохранения, адаптер, старт и остановка записи. */
-import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, isAdmin, pickFolder, startCapture, stopCapture } from "../api";
+import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, isAdmin, pickFolder, restartAsAdmin, startCapture, stopCapture } from "../api";
 import type { PageResult } from "../types";
 
 export function renderCapture(): PageResult {
@@ -7,8 +7,8 @@ export function renderCapture(): PageResult {
     html: `
       <div class="title-row"><h1>Захват</h1><span class="sub">запись трафика порта 29000</span></div>
       <div class="alert" id="cap-admin" style="display:none">
-        <b>Нет прав администратора.</b> Захват трафика не запустится: закройте PW Warden и запустите
-        <b>PW-Warden.exe</b> правой кнопкой → «Запуск от имени администратора».
+        <b>Нет прав администратора.</b> Захват трафика не запустится.
+        <button class="btn sm pri" id="cap-admin-restart" style="margin-left:8px">Перезапустить от администратора</button>
       </div>
       <div class="card"><div class="hd"><span class="t">Начать запись</span><span class="right"><span class="chip ${inTauri() ? "good" : "warn"}"><span class="dot ${inTauri() ? "ok" : "warn"}"></span> ${inTauri() ? "приложение" : "браузер"}</span></span></div>
         <div class="bd">
@@ -85,6 +85,9 @@ export function renderCapture(): PageResult {
         void updateStatus();
       };
       void updateStatus();
+      root.querySelector<HTMLElement>("#cap-admin-restart")?.addEventListener("click", () => {
+        void restartAsAdmin().catch((e) => log("Не удалось перезапустить: " + String(e)));
+      });
       void isAdmin().then((admin) => {
         adminUser = admin;
         const start = root.querySelector<HTMLButtonElement>("#cap-start");
