@@ -590,31 +590,90 @@ fn table_many(sessions: Vec<String>, name: String) -> Result<TableData, String> 
     Ok(merge_table_data(items))
 }
 
+/// Строка объединённого чата с абсолютным временем и источником.
+struct ChatRow {
+    abs: f64,
+    /// Начало записи известно: только тогда время сравнимо между записями.
+    known: bool,
+    /// Полный путь записи: по нему отличаем источники с одинаковыми именами.
+    source: String,
+    /// Канал/тип/автор/текст для поиска дублей.
+    key: String,
+    values: Vec<String>,
+}
+
+/// Допуск на расхождение времени между записями: имена папок часто
+/// округлены до минуты, плюс возможен сдвиг часов у помощника.
+const CHAT_DEDUPE_SECS: f64 = 120.0;
+
+/// Убрать одинаковые реплики, попавшие в несколько записей.
+///
+/// Внутри одной записи повторы сохраняются: человек мог дважды написать
+/// «+++». Дублем считается только сообщение из другого источника с тем же
+/// каналом, типом, автором и текстом в пределах 120 секунд.
+fn dedupe_chat(mut rows: Vec<ChatRow>) -> Vec<ChatRow> {
+    rows.sort_by(|a, b| a.abs.partial_cmp(&b.abs).unwrap_or(std::cmp::Ordering::Equal));
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if !row.key.is_empty() {
+            groups.entry(row.key.clone()).or_default().push(i);
+        }
+    }
+    let mut used = vec![false; rows.len()];
+    for idxs in groups.values() {
+        for (pos, &i) in idxs.iter().enumerate() {
+            if used[i] || !rows[i].known {
+                continue;
+            }
+            for &j in idxs.iter().skip(pos + 1) {
+                if used[j] || !rows[j].known {
+                    continue;
+                }
+                if rows[j].abs - rows[i].abs > CHAT_DEDUPE_SECS {
+                    break;
+                }
+                if rows[j].source == rows[i].source {
+                    continue;
+                }
+                used[j] = true;
+                break;
+            }
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(i, row)| if used[i] { None } else { Some(row) })
+        .collect()
+}
+
 /// Чат нескольких записей.
 ///
 /// В конец каждой строки добавляется «Запись»; строки сортируются по началу
 /// записи плюс смещение из `чат_весь.csv`. Одинаковые реплики из разных
-/// записей не склеиваются: у них разные источники, и пользователь должен
-/// видеть, что запись пересекалась с другой.
+/// записей склеиваются, если совпали канал, тип, автор и текст и время
+/// отличается не больше чем на 120 секунд. Повторы внутри одной записи
+/// сохраняются.
 #[tauri::command]
 fn chat_many(sessions: Vec<String>) -> Result<TableData, String> {
-    let mut sources: Vec<(String, i64, TableData)> = Vec::new();
+    let mut sources: Vec<(String, String, i64, TableData)> = Vec::new();
     for session in &sessions {
         let dir = resolve_session(session)?;
         let path = with_override(&dir, Path::new("чат_весь.csv"));
         if !path.is_file() {
             continue;
         }
-        let name = dir
+        let dir_name = dir
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| session.clone());
-        let started = store::recording_started_at(&dir, &name);
+            .unwrap_or_default();
+        let label = recording_label(&dir);
+        let source = dir.display().to_string();
+        let started = store::recording_started_at(&dir, &dir_name);
         let (header, rows) = read_csv(&path)?;
-        sources.push((name, started, TableData { header, rows }));
+        sources.push((label, source, started, TableData { header, rows }));
     }
     let mut header: Vec<String> = Vec::new();
-    for (_, _, t) in &sources {
+    for (_, _, _, t) in &sources {
         for col in &t.header {
             if !header.iter().any(|x| x == col) {
                 header.push(col.clone());
@@ -622,8 +681,13 @@ fn chat_many(sessions: Vec<String>) -> Result<TableData, String> {
         }
     }
     header.push("Запись".into());
-    let mut out: Vec<(f64, Vec<String>)> = Vec::new();
-    for (name, started, t) in sources {
+    let channel_idx = header.iter().position(|h| h.eq_ignore_ascii_case("канал"));
+    let kind_idx = header.iter().position(|h| h.eq_ignore_ascii_case("тип"));
+    let author_idx = header.iter().position(|h| h.eq_ignore_ascii_case("id"));
+    let nick_idx = header.iter().position(|h| h.eq_ignore_ascii_case("автор"));
+    let text_idx = header.iter().position(|h| h.eq_ignore_ascii_case("текст"));
+    let mut out: Vec<ChatRow> = Vec::new();
+    for (label, source, started, t) in sources {
         let time_idx = t
             .header
             .iter()
@@ -647,14 +711,42 @@ fn chat_many(sessions: Vec<String>) -> Result<TableData, String> {
             } else {
                 offset
             };
-            values[header.len() - 1] = name.clone();
-            out.push((abs, values));
+            let key = match (channel_idx, text_idx) {
+                (Some(ch), Some(tx)) => {
+                    let author = author_idx
+                        .and_then(|i| values.get(i))
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| nick_idx.and_then(|i| values.get(i)))
+                        .cloned()
+                        .unwrap_or_default();
+                    let kind = kind_idx
+                        .and_then(|i| values.get(i))
+                        .cloned()
+                        .unwrap_or_default();
+                    format!(
+                        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                        values.get(ch).cloned().unwrap_or_default(),
+                        kind,
+                        author,
+                        values.get(tx).cloned().unwrap_or_default()
+                    )
+                }
+                _ => String::new(),
+            };
+            values[header.len() - 1] = label.clone();
+            out.push(ChatRow {
+                abs,
+                known: started > 0,
+                source: source.clone(),
+                key,
+                values,
+            });
         }
     }
-    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let out = dedupe_chat(out);
     Ok(TableData {
         header,
-        rows: out.into_iter().map(|(_, r)| r).collect(),
+        rows: out.into_iter().map(|r| r.values).collect(),
     })
 }
 
@@ -3386,6 +3478,43 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("не дала пакетов"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_dedupe_keeps_repeats_and_drops_other_sources() {
+        let row = |abs: f64, source: &str, known: bool, key: &str| ChatRow {
+            abs,
+            known,
+            source: source.into(),
+            key: key.into(),
+            values: vec![source.into()],
+        };
+        // A и B слышали одну реплику; у A был ещё повтор.
+        let out = dedupe_chat(vec![
+            row(1000.0, "a", true, "k"),
+            row(1010.0, "b", true, "k"),
+            row(1020.0, "a", true, "k"),
+        ]);
+        assert_eq!(out.len(), 2, "должен остаться повтор внутри A");
+        assert_eq!(out[0].source, "a");
+        assert_eq!(out[1].source, "a");
+
+        // Два повтора у B и один у A: остаётся максимум — два сообщения.
+        let out = dedupe_chat(vec![
+            row(1000.0, "a", true, "k"),
+            row(1010.0, "b", true, "k"),
+            row(1020.0, "b", true, "k"),
+        ]);
+        assert_eq!(out.len(), 2, "должен остаться один повтор B");
+        assert_eq!(out[0].source, "a");
+        assert_eq!(out[1].source, "b");
+
+        // Без известного начала записи время несравнимо: не склеиваем.
+        let out = dedupe_chat(vec![
+            row(1.0, "a", false, "k"),
+            row(2.0, "b", false, "k"),
+        ]);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
