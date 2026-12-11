@@ -26,5 +26,12 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Recorder check
+        run: cargo check --manifest-path recorder/src-tauri/Cargo.toml
+
       - name: Tauri build (no bundle)
         run: npx tauri build --no-bundle
+
+      - name: Recorder build (no bundle)
+        working-directory: recorder
+        run: node ../node_modules/@tauri-apps/cli/tauri.js build --no-bundle
