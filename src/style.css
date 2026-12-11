@@ -89,6 +89,8 @@ input, select { font: inherit; }
 .toolbar input[type=search]:focus { outline: none; border-color: var(--accent); }
 .gridwrap { overflow: auto; max-height: 460px; background: var(--grid-bg); position: relative; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .gridmore { display: flex; justify-content: center; padding: 6px 0; }
+.grid tbody tr.vspacer td { padding: 0; border: 0; background: transparent; }
+.grid.firstcol tbody tr.vspacer td:first-child { background: transparent; }
 .mchart { background: var(--grid-bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
 .mchart-title { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
 .mrows { display: flex; flex-direction: column; gap: 3px; }

@@ -250,9 +250,15 @@ export function mountGrid(
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
   // Порционная отрисовка: в DOM живёт не больше `limit` строк, остальные
-  // добавляются при прокрутке к низу. Так 30 000+ строк не тормозят окно.
+  // добавляются при прокрутке к низу. Для больших таблиц без переноса
+  // включается окно: рисуются только строки вокруг прокрутки, а высоту
+  // сохраняют строки-распорки. Так 30 000+ строк не тормозят окно.
   const LIMIT_STEP = 200;
+  const VIRTUAL_MIN = 600;
   let limit = LIMIT_STEP;
+  let rowH = 26;
+  let measured = false;
+  let scrollQueued = false;
 
   const rowHtml = (ri: number): string => {
     const r = rows[ri];
@@ -270,16 +276,55 @@ export function mountGrid(
     const tbody = box.querySelector<HTMLElement>(`tbody[data-tbody="${id}"]`);
     if (!tbody) return;
     const vis = visibleIndexes();
-    const shown = vis.slice(0, limit);
-    tbody.innerHTML = shown.map(rowHtml).join("");
+    const total = vis.length;
+    const wrap = box.querySelector<HTMLElement>(".gridwrap");
+    let status = "";
+    if (wrap && !prefs.wrap && total > VIRTUAL_MIN) {
+      // Оконная отрисовка: распорки сверху и снизу сохраняют высоту,
+      // в DOM живут только строки вокруг текущей прокрутки.
+      const headH = wrap.querySelector<HTMLElement>("thead")?.offsetHeight ?? 0;
+      const viewH = Math.max(wrap.clientHeight, 240);
+      const buffer = 20;
+      const start = Math.max(
+        0,
+        Math.min(
+          total - 1,
+          Math.floor(Math.max(0, wrap.scrollTop - headH) / rowH) - buffer,
+        ),
+      );
+      const end = Math.min(total, start + Math.ceil(viewH / rowH) + buffer * 2);
+      const top =
+        start > 0
+          ? `<tr class="vspacer"><td colspan="${header.length}" style="height:${start * rowH}px"></td></tr>`
+          : "";
+      const bottom =
+        end < total
+          ? `<tr class="vspacer"><td colspan="${header.length}" style="height:${(total - end) * rowH}px"></td></tr>`
+          : "";
+      tbody.innerHTML = top + vis.slice(start, end).map(rowHtml).join("") + bottom;
+      status = `окно ${start + 1}–${end} из ${total}`;
+      if (!measured) {
+        const first = tbody.querySelector<HTMLElement>("tr[data-row]");
+        const h = first?.getBoundingClientRect().height ?? 0;
+        measured = true;
+        if (h > 8 && Math.abs(h - rowH) > 1) {
+          rowH = h;
+          renderBody();
+          return;
+        }
+      }
+    } else {
+      const shown = vis.slice(0, total <= VIRTUAL_MIN ? total : limit);
+      tbody.innerHTML = shown.map(rowHtml).join("");
+      if (total > shown.length) {
+        status = `показано ${shown.length} из ${total} · прокрутите ниже`;
+      } else if (total > VIRTUAL_MIN) {
+        status = `показано ${shown.length} из ${total}`;
+      }
+    }
     const more = box.querySelector<HTMLElement>(`[data-morebox="${id}"]`);
     if (more) {
-      more.innerHTML =
-        vis.length > shown.length
-          ? `<span class="muted">показано ${shown.length} из ${vis.length} · прокрутите ниже</span>`
-          : vis.length > LIMIT_STEP
-            ? `<span class="muted">показано ${shown.length} из ${vis.length}</span>`
-            : "";
+      more.innerHTML = status ? `<span class="muted">${status}</span>` : "";
     }
     bindRows(tbody);
   };
@@ -291,13 +336,24 @@ export function mountGrid(
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
     if (act) act.value = action;
     bind();
+    measured = false;
     renderBody();
-    // Догружаем строки, когда пользователь прокрутил почти до конца.
     const wrap = box.querySelector<HTMLElement>(".gridwrap");
     if (wrap) {
       wrap.onscroll = () => {
+        const total = visibleIndexes().length;
+        if (!prefs.wrap && total > VIRTUAL_MIN) {
+          if (scrollQueued) return;
+          scrollQueued = true;
+          requestAnimationFrame(() => {
+            scrollQueued = false;
+            renderBody();
+          });
+          return;
+        }
+        // Таблицы с переносом строк догружаем порциями: высота строк разная.
         if (wrap.scrollTop + wrap.clientHeight < wrap.scrollHeight - 240) return;
-        if (limit >= visibleIndexes().length) return;
+        if (limit >= total) return;
         limit += LIMIT_STEP;
         renderBody();
       };
@@ -307,6 +363,7 @@ export function mountGrid(
   /** Пересчитать строки после общего поиска или фильтра колонки. */
   const applyFilters = () => {
     limit = LIMIT_STEP;
+    measured = false;
     renderBody();
     const wrap = box.querySelector<HTMLElement>(".gridwrap");
     if (wrap) wrap.scrollTop = 0;
