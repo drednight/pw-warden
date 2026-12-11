@@ -1,5 +1,6 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, decodeRunning, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime } from "../util";
@@ -53,11 +54,30 @@ interface State {
   recFilter: "all" | "mine" | "incoming";
   autoRefresh?: boolean;
   decoding?: boolean;
+  decodeText?: string;
   zone?: ZoneReport;
   zoneRec?: string;
 }
 
 let decodeUnlisten: (() => void)[] = [];
+
+/** Человеческая подпись этапа очереди разбора. */
+function decodeProgressText(p: DecodeProgress): string {
+  const stages: Record<string, string> = {
+    keys: "ключи",
+    decode: "расшифровка",
+    tables: "таблицы",
+    db: "база",
+  };
+  if (p.status === "start") return p.total ? `очередь: 0/${p.total}` : "новых записей нет";
+  if (p.status === "done") return `готово: ${p.done}/${p.total}`;
+  if (p.status === "cancelled") return `остановлено: ${p.done}/${p.total}`;
+  if (p.status === "error") {
+    const err = p.error ? `: ${p.error}` : "";
+    return `ошибка · ${p.name}${err}`;
+  }
+  return `${p.done}/${p.total} · ${p.name} · ${stages[p.status] ?? p.status}`;
+}
 
 export async function renderAnalysis(): Promise<PageResult> {
   decodeUnlisten.forEach((un) => un());
@@ -124,6 +144,7 @@ export async function renderAnalysis(): Promise<PageResult> {
           if (next && !state.decoding) {
             autoTried.add(next.path);
             state.decoding = true;
+            state.decodeText = "авто: подготовка…";
             void draw();
             void decodePending()
               .catch(() => undefined)
@@ -139,27 +160,23 @@ export async function renderAnalysis(): Promise<PageResult> {
           autoTimer = window.setTimeout(() => void autoTick(list), 10_000);
         }
       };
-      void decodeRunning().then((running) => {
-        if (running) {
-          state.decoding = true;
-          void draw();
+      void decodeProgress().then((p) => {
+        state.decoding = p.running;
+        if (p.running || p.total > 0) {
+          state.decodeText = decodeProgressText(p);
+          const el = document.getElementById("decode-status");
+          if (el) el.textContent = state.decodeText;
         }
+        if (p.running) void draw();
       });
       void onDecodeProgress((p) => {
+        state.decodeText = decodeProgressText(p);
         const el = document.getElementById("decode-status");
-        if (!el) return;
-        if (p.status === "start") {
-          el.textContent = p.total ? `0/${p.total}` : "новых записей нет";
-        } else if (p.status === "decode") {
-          el.textContent = `${p.done}/${p.total} · ${p.name}`;
-        } else if (p.status === "cancelled") {
-          el.textContent = `остановлено: ${p.done}/${p.total}`;
-        } else {
-          el.textContent = `готово: ${p.done}/${p.total}`;
-        }
+        if (el) el.textContent = state.decodeText;
       }).then((un) => decodeUnlisten.push(un));
       void onDecodeDone((msg) => {
         state.decoding = false;
+        state.decodeText = msg.split("\n")[0];
         void recordings()
           .then(async (fresh) => {
             state.recs.splice(0, state.recs.length, ...fresh);
@@ -207,9 +224,11 @@ export async function renderAnalysis(): Promise<PageResult> {
             return;
           }
           state.decoding = true;
+          state.decodeText = "подготовка…";
           void draw();
           void decodePending().catch((e) => {
             state.decoding = false;
+            state.decodeText = `ошибка: ${e}`;
             void draw();
             alert(String(e));
           });
@@ -235,8 +254,9 @@ export async function renderAnalysis(): Promise<PageResult> {
         if (t.closest("[data-cancel-decode]")) {
           void cancelDecode()
             .then(() => {
+              state.decodeText = "останавливаю…";
               const el = document.getElementById("decode-status");
-              if (el) el.textContent = "останавливаю…";
+              if (el) el.textContent = state.decodeText;
             })
             .catch((e) => alert(String(e)));
           return;
@@ -278,16 +298,16 @@ export async function renderAnalysis(): Promise<PageResult> {
         if (t.closest("[data-reparse]")) {
           const cur = state.recs[state.rec];
           if (!cur) return;
-          void reparseRecording(cur.path)
-            .then(async (msg) => {
-              const fresh = await recordings();
-              state.recs.splice(0, state.recs.length, ...fresh);
-              const i = state.recs.findIndex((r) => r.path === cur.path);
-              state.rec = i >= 0 ? i : 0;
-              await draw();
-              alert(msg);
-            })
-            .catch((e) => alert(String(e)));
+          state.decoding = true;
+          state.decodeText = `переразбор · ${cur.name}`;
+          void draw();
+          // Итог и обновление списка придут событием `decode-done`.
+          void reparseRecording(cur.path).catch((e) => {
+            state.decoding = false;
+            state.decodeText = `ошибка: ${e}`;
+            void draw();
+            alert(String(e));
+          });
           return;
         }
         if (t.closest("[data-exclude-rec]")) {
@@ -573,7 +593,7 @@ function recStatus(r: Recording): string {
 
 function recList(s: State): string {
   const vis = visibleRecs(s);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
@@ -598,7 +618,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   const vis = visibleRecs(s);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span>
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>

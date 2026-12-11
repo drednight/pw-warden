@@ -426,7 +426,12 @@ export interface DecodeProgress {
   done: number;
   total: number;
   name: string;
-  status: "start" | "decode" | "done" | "cancelled";
+  /** Этап: подготовка, ключи, расшифровка, таблицы, база, итог. */
+  status: "start" | "keys" | "decode" | "tables" | "db" | "done" | "cancelled" | "error";
+  /** Текст ошибки текущей записи. */
+  error?: string;
+  /** Идёт ли задача прямо сейчас. */
+  running?: boolean;
 }
 
 /** Прогресс фоновой расшифровки. Возвращает функцию отписки. */
@@ -451,6 +456,14 @@ export async function cancelDecode(): Promise<boolean> {
 export async function decodeRunning(): Promise<boolean> {
   if (!inTauri()) return false;
   return invoke<boolean>("decode_status");
+}
+
+/** Последний прогресс расшифровки: этап и запись. */
+export async function decodeProgress(): Promise<DecodeProgress> {
+  if (!inTauri()) {
+    return { done: 0, total: 0, name: "", status: "done", running: false };
+  }
+  return invoke<DecodeProgress>("decode_progress");
 }
 
 /** Распаковать присланный ZIP в папку «Присланные». */

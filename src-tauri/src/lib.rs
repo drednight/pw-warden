@@ -852,10 +852,13 @@ struct CaptureState(Mutex<Option<CaptureHandle>>);
 /// Своя база: один писатель, чтение через те же команды.
 struct DbState(Arc<Mutex<store::Db>>);
 
-/// Фоновая расшифровка: не больше одной задачи и флаг отмены.
+/// Фоновая расшифровка: не больше одной задачи, флаг отмены и последний
+/// прогресс. Прогресс хранится, чтобы вернувшаяся страница показала не только
+/// «идёт», но и текущий этап.
 struct DecodeState {
     running: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<DecodeProgress>>,
 }
 
 impl Default for DecodeState {
@@ -863,16 +866,34 @@ impl Default for DecodeState {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new(DecodeProgress::default())),
         }
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct DecodeProgress {
     done: usize,
     total: usize,
     name: String,
+    /// Этап: start, keys, decode, tables, db, done, cancelled, error.
     status: String,
+    /// Текст ошибки текущей записи, если этап завершился неудачно.
+    error: String,
+    /// Идёт ли задача прямо сейчас (для восстановления текста на странице).
+    running: bool,
+}
+
+/// Запомнить прогресс и отправить его в интерфейс.
+fn emit_decode_progress(
+    app: &tauri::AppHandle,
+    progress: &Arc<Mutex<DecodeProgress>>,
+    next: DecodeProgress,
+) {
+    if let Ok(mut cur) = progress.lock() {
+        *cur = next.clone();
+    }
+    let _ = app.emit("decode-progress", next);
 }
 
 /// Простая защита от второго экземпляра: занятый локальный порт.
@@ -1232,14 +1253,82 @@ fn decode_pcap(
 }
 
 /// Переразобрать запись: заново расшифровать pcap и обновить базу.
+///
+/// Работа идёт в фоне с тем же прогрессом, что и пакетная расшифровка:
+/// страница не блокируется, этапы видны в строке состояния.
 #[tauri::command]
-fn reparse_recording(state: tauri::State<DbState>, path: String) -> Result<String, String> {
+fn reparse_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<DbState>,
+    job: tauri::State<DecodeState>,
+    path: String,
+) -> Result<String, String> {
     let dir = PathBuf::from(&path);
     if !dir.is_dir() {
         return Err(format!("нет папки записи: {path}"));
     }
     let pcap = pcap_in(&dir).ok_or_else(|| format!("в папке нет pcap/pcapng: {path}"))?;
-    decode_to(Some(&state.0), pcap.display().to_string(), Some(path))
+    if job.running.swap(true, Ordering::SeqCst) {
+        return Err("расшифровка уже идёт".into());
+    }
+    job.cancel.store(false, Ordering::SeqCst);
+    let db = state.0.clone();
+    let running = job.running.clone();
+    let cancel = job.cancel.clone();
+    let progress = job.progress.clone();
+    let app2 = app.clone();
+    let name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "запись".to_string());
+    std::thread::spawn(move || {
+        let emit = |status: &str, done: usize| {
+            emit_decode_progress(
+                &app2,
+                &progress,
+                DecodeProgress {
+                    done,
+                    total: 1,
+                    name: name.clone(),
+                    status: status.into(),
+                    running: true,
+                    ..Default::default()
+                },
+            );
+        };
+        let summary = if cancel.load(Ordering::SeqCst) {
+            emit("cancelled", 0);
+            "переразбор отменён".to_string()
+        } else {
+            emit("keys", 0);
+            match decode_to_with_progress(
+                Some(db.as_ref()),
+                pcap.display().to_string(),
+                Some(dir.display().to_string()),
+                &|stage| emit(stage, 0),
+                Some(cancel.as_ref()),
+            ) {
+                Ok(msg) => {
+                    emit("done", 1);
+                    msg
+                }
+                Err(_) if cancel.load(Ordering::SeqCst) => {
+                    emit("cancelled", 0);
+                    "переразбор остановлен".to_string()
+                }
+                Err(e) => {
+                    emit("error", 0);
+                    format!("переразбор не выполнен: {e}")
+                }
+            }
+        };
+        if let Ok(mut cur) = progress.lock() {
+            cur.running = false;
+        }
+        let _ = app2.emit("decode-done", summary);
+        running.store(false, Ordering::SeqCst);
+    });
+    Ok("переразбор запущен".into())
 }
 
 /// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
@@ -1259,9 +1348,13 @@ fn decode_pending(
     let db = state.0.clone();
     let running = job.running.clone();
     let cancel = job.cancel.clone();
+    let progress = job.progress.clone();
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let summary = decode_pending_inner(&db, &app2, &cancel);
+        let summary = decode_pending_inner(&db, &app2, &cancel, &progress);
+        if let Ok(mut cur) = progress.lock() {
+            cur.running = false;
+        }
         let _ = app2.emit("decode-done", summary);
         running.store(false, Ordering::SeqCst);
     });
@@ -1272,6 +1365,7 @@ fn decode_pending_inner(
     db: &Arc<Mutex<store::Db>>,
     app: &tauri::AppHandle,
     cancel: &Arc<AtomicBool>,
+    progress: &Arc<Mutex<DecodeProgress>>,
 ) -> String {
     let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let mut skipped = 0usize;
@@ -1298,13 +1392,16 @@ fn decode_pending_inner(
     let total = jobs.len();
     let mut done = 0usize;
     let mut errors = Vec::new();
-    let _ = app.emit(
-        "decode-progress",
+    emit_decode_progress(
+        app,
+        progress,
         DecodeProgress {
             done: 0,
             total,
             name: String::new(),
             status: "start".into(),
+            running: true,
+            ..Default::default()
         },
     );
     let mut cancelled = false;
@@ -1313,31 +1410,60 @@ fn decode_pending_inner(
             cancelled = true;
             break;
         }
-        let _ = app.emit(
-            "decode-progress",
-            DecodeProgress {
-                done: i,
-                total,
-                name: name.clone(),
-                status: "decode".into(),
-            },
-        );
-        match decode_to(
+        let stage = |status: &str| {
+            emit_decode_progress(
+                app,
+                progress,
+                DecodeProgress {
+                    done: i,
+                    total,
+                    name: name.clone(),
+                    status: status.into(),
+                    running: true,
+                    ..Default::default()
+                },
+            );
+        };
+        stage("keys");
+        match decode_to_with_progress(
             Some(db.as_ref()),
             pcap.display().to_string(),
             Some(dir.display().to_string()),
+            &stage,
+            Some(cancel.as_ref()),
         ) {
             Ok(_) => done += 1,
-            Err(e) => errors.push(format!("{name}: {e}")),
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => {
+                emit_decode_progress(
+                    app,
+                    progress,
+                    DecodeProgress {
+                        done: i,
+                        total,
+                        name: name.clone(),
+                        status: "error".into(),
+                        error: e.clone(),
+                        running: true,
+                    },
+                );
+                errors.push(format!("{name}: {e}"));
+            }
         }
     }
-    let _ = app.emit(
-        "decode-progress",
+    emit_decode_progress(
+        app,
+        progress,
         DecodeProgress {
             done,
             total,
             name: String::new(),
             status: if cancelled { "cancelled" } else { "done" }.into(),
+            running: false,
+            ..Default::default()
         },
     );
     let mut msg = if cancelled {
@@ -1365,6 +1491,19 @@ fn cancel_decode(job: tauri::State<DecodeState>) -> bool {
 #[tauri::command]
 fn decode_status(job: tauri::State<DecodeState>) -> bool {
     job.running.load(Ordering::SeqCst)
+}
+
+/// Последний прогресс расшифровки: позволяет восстановить текст после
+/// переключения страницы.
+#[tauri::command]
+fn decode_progress(job: tauri::State<DecodeState>) -> DecodeProgress {
+    let mut p = job
+        .progress
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+    p.running = job.running.load(Ordering::SeqCst);
+    p
 }
 
 /// Распаковать присланный ZIP в `Данные\Записи\Присланные`.
@@ -1443,6 +1582,20 @@ fn decode_to(
     path: String,
     out_dir: Option<String>,
 ) -> Result<String, String> {
+    decode_to_with_progress(db, path, out_dir, &|_| {}, None)
+}
+
+/// Расшифровка с сообщением об этапе: ключи → расшифровка → таблицы → база.
+///
+/// `cancel` проверяется в цикле чтения pcap, поэтому «Стоп» останавливает и
+/// одну длинную запись, а не только очередь между записями.
+fn decode_to_with_progress<F: Fn(&str)>(
+    db: Option<&Mutex<store::Db>>,
+    path: String,
+    out_dir: Option<String>,
+    on_stage: &F,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
     let out = out_dir
         .map(PathBuf::from)
         .or_else(|| Path::new(&path).parent().map(|p| p.to_path_buf()))
@@ -1450,6 +1603,7 @@ fn decode_to(
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let streams = out.join("расшифровка");
     std::fs::create_dir_all(&streams).map_err(|e| e.to_string())?;
+    on_stage("keys");
     let keys = paths::keys_path();
     if let Some(parent) = keys.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1478,6 +1632,7 @@ fn decode_to(
             .collect::<Vec<_>>();
         let _ = merge_key_lines(&keys, lines);
     }
+    on_stage("decode");
     let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
     let mut engine = pwcap::Engine::new(Some(store), 29000);
     let packets = Arc::new(Mutex::new(0u64));
@@ -1493,6 +1648,10 @@ fn decode_to(
     let mut frames = 0u64;
     while let Some((ts, data)) = rd.next().map_err(|e| e.to_string())? {
         frames += 1;
+        if frames % 4096 == 0 && cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+            engine.close();
+            return Err("расшифровка отменена".into());
+        }
         if let Some(seg) = pwcap::net::parse_frame(&data, linktype, ts) {
             engine.feed_segment(&seg);
             engine.poll();
@@ -1513,8 +1672,10 @@ fn decode_to(
         ));
     }
     let times = times.lock().map(|t| t.clone()).unwrap_or_default();
+    on_stage("tables");
     let parsed = match parse::process(&out, &times) {
         Ok(report) => {
+            on_stage("db");
             if let Some(db) = db {
                 if let Ok(mut db) = db.lock() {
                     let _ = db.ingest_session(&out);
@@ -2471,7 +2632,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -2730,6 +2891,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("не дала пакетов"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_reports_stage_progress() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-stages-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcap = dir.join("запись.pcap");
+        let header = [
+            0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1,
+            0, 0, 0,
+        ];
+        std::fs::write(&pcap, header).unwrap();
+        let stages = Mutex::new(Vec::new());
+        let err = decode_to_with_progress(
+            None,
+            pcap.display().to_string(),
+            Some(dir.join("out").display().to_string()),
+            &|stage| stages.lock().unwrap().push(stage.to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("не дала пакетов"), "{err}");
+        assert_eq!(
+            stages.into_inner().unwrap(),
+            vec!["keys".to_string(), "decode".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
