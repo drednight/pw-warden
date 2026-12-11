@@ -382,6 +382,12 @@ export async function dbCompare(a: string, b: string): Promise<TableData> {
   return invoke<TableData>("db_compare", { a, b });
 }
 
+/** Что появилось в B относительно A и какие поля изменились. */
+export async function dbCompareNew(a: string, b: string): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_compare_new", { a, b });
+}
+
 export interface Settings {
   my_nick: string;
   auto_decode: boolean;

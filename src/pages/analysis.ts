@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -45,6 +45,7 @@ interface State {
   compareA?: number;
   compareB?: number;
   compareRows?: TableData;
+  compareNewRows?: TableData;
   myNick: string;
   gvg?: GvgReport;
   gvgRec?: string;
@@ -389,6 +390,7 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.diplomacyRows = undefined;
           state.damageRows = undefined;
           state.compareRows = undefined;
+          state.compareNewRows = undefined;
           void draw();
           return;
         }
@@ -1471,15 +1473,21 @@ async function drawCompare(
       <select id="cmp-a" style="flex:1;min-width:180px">${options}</select>
       <select id="cmp-b" style="flex:1;min-width:180px">${optionsB}</select>
       <button class="btn pri" id="cmp-go">Сравнить</button>
-    </div></div>
-    ${s.compareRows ? `<div data-gridbox="compare"></div>` : `<div class="empty">Выберите две записи и нажмите «Сравнить».</div>`}</div>`;
+    </div></div></div>
+    ${s.compareRows ? `<div class="card" style="margin:0"><div class="hd"><span class="t">Размеры таблиц</span></div><div data-gridbox="compare"></div></div>` : `<div class="empty">Выберите две записи и нажмите «Сравнить».</div>`}
+    ${s.compareNewRows ? `<div class="card" style="margin:0"><div class="hd"><span class="t">Что изменилось в B</span><span class="right"><span class="chip">${s.compareNewRows.rows.length}</span></span></div>${s.compareNewRows.rows.length ? `<div data-gridbox="compare-new"></div>` : `<div class="empty">Новых персонажей/гильдий и изменений полей нет.</div>`}</div>` : ""}`;
   const run = async () => {
     const a = s.recs[Number((pane.querySelector<HTMLSelectElement>("#cmp-a")!).value)];
     const b = s.recs[Number((pane.querySelector<HTMLSelectElement>("#cmp-b")!).value)];
     if (!a || !b) return;
     s.compareA = Number((pane.querySelector<HTMLSelectElement>("#cmp-a")!).value);
     s.compareB = Number((pane.querySelector<HTMLSelectElement>("#cmp-b")!).value);
-    s.compareRows = await dbCompare(a.path, b.path);
+    const [rows, newRows] = await Promise.all([
+      dbCompare(a.path, b.path),
+      dbCompareNew(a.path, b.path),
+    ]);
+    s.compareRows = rows;
+    s.compareNewRows = newRows;
     await drawView(root, s);
   };
   pane.querySelector("#cmp-go")?.addEventListener("click", () => void run());
@@ -1495,7 +1503,19 @@ async function drawCompare(
       },
     });
   }
-  insp.innerHTML = `<h3>Сравнение</h3><div class="muted" style="font-size:12px">Число строк в одинаковых таблицах двух записей.</div>`;
+  if (s.compareNewRows?.rows.length) {
+    mountGrid(pane, "compare-new", s.compareNewRows.header, s.compareNewRows.rows, {
+      onSelect: (i) => {
+        const r = s.compareNewRows?.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Изменение</h3><div class="kv">${s.compareNewRows!.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>`
+          : "";
+      },
+    });
+  }
+  insp.innerHTML = `<h3>Сравнение</h3><div class="muted" style="font-size:12px">«Размеры таблиц» — число строк. «Что изменилось в B» — новые персонажи/гильдии в B относительно A и различающиеся поля. Отсутствие объекта в A не считается удалением: запись A могла не содержать нужных пакетов.</div>`;
 }
 
 let smileyNames: Map<string, string> | undefined;

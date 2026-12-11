@@ -2557,6 +2557,286 @@ impl Db {
             .map_err(|e| e.to_string())?;
         Ok(path.display().to_string())
     }
+
+    /// Сравнить две записи по наблюдениям: что появилось в B и что изменилось.
+    ///
+    /// Отсутствие объекта в A не считается удалением: запись A могла просто не
+    /// содержать нужных пакетов. Поэтому показываются только новые объекты и
+    /// реально различающиеся значения.
+    pub fn compare_new(&self, a: &str, b: &str) -> Result<TableData, String> {
+        let sid = |path: &str| -> Result<i64, String> {
+            self.conn
+                .query_row(
+                    "SELECT id FROM sessions WHERE path=?1",
+                    params![path],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("запись не импортирована: {path}"))
+        };
+        let aid = sid(a)?;
+        let bid = sid(b)?;
+        let started: i64 = self
+            .conn
+            .query_row(
+                "SELECT started_at FROM sessions WHERE id=?1",
+                params![bid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(0);
+        let date = crate::msk_date(started);
+        let av = session_values(&self.conn, aid)?;
+        let bv = session_values(&self.conn, bid)?;
+        let header = vec![
+            "Раздел".into(),
+            "Тип".into(),
+            "ID".into(),
+            "Имя".into(),
+            "Поле".into(),
+            "Было".into(),
+            "Стало".into(),
+            "Дата".into(),
+        ];
+        let get = |values: &BTreeMap<(String, String, String), String>,
+                   entity: &str,
+                   key: &str,
+                   field: &str|
+         -> String {
+            values
+                .get(&(entity.to_string(), key.to_string(), field.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let keys = |values: &BTreeMap<(String, String, String), String>,
+                    entity: &str|
+         -> BTreeSet<String> {
+            values
+                .keys()
+                .filter(|(e, _, _)| e == entity)
+                .map(|(_, k, _)| k.clone())
+                .collect()
+        };
+        let char_nick = |id: &str| -> String {
+            id.parse::<i64>()
+                .ok()
+                .and_then(|id| {
+                    self.conn
+                        .query_row(
+                            "SELECT nickname FROM characters WHERE id=?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default()
+        };
+        let guild_name = |id: &str| -> String {
+            id.parse::<i64>()
+                .ok()
+                .and_then(|id| {
+                    self.conn
+                        .query_row(
+                            "SELECT name FROM guilds WHERE id=?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default()
+        };
+        let mut rows: Vec<Vec<String>> = Vec::new();
+
+        // Новые персонажи в B относительно A.
+        let b_chars = keys(&bv, "character");
+        let a_chars = keys(&av, "character");
+        for id in b_chars.difference(&a_chars) {
+            let nick = get(&bv, "character", id, "Никнейм");
+            let cls = get(&bv, "character", id, "Класс");
+            let level = get(&bv, "character", id, "Уровень");
+            let mut guild_id = get(&bv, "character", id, "Клан");
+            if guild_id.is_empty() {
+                guild_id = get(&bv, "character", id, "Гильдия");
+            }
+            let mut guild = if guild_id.is_empty() {
+                String::new()
+            } else {
+                guild_name(&guild_id)
+            };
+            if guild.is_empty() {
+                guild = get(&bv, "character", id, "Название клана");
+            }
+            if guild.is_empty() {
+                guild = guild_id.clone();
+            }
+            let post = get(&bv, "character", id, "Должность");
+            let merit = get(&bv, "character", id, "Доблесть");
+            let details = [
+                ("класс", cls),
+                ("уровень", level),
+                ("клан", guild),
+                ("должность", post),
+                ("доблесть", merit),
+            ]
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+            rows.push(vec![
+                "Персонаж".into(),
+                "новый".into(),
+                id.clone(),
+                nick,
+                "появился".into(),
+                "—".into(),
+                details,
+                date.clone(),
+            ]);
+        }
+
+        // Новые гильдии в B относительно A.
+        let b_guilds = keys(&bv, "guild");
+        let a_guilds = keys(&av, "guild");
+        for id in b_guilds.difference(&a_guilds) {
+            let name = get(&bv, "guild", id, "Название");
+            let members = get(&bv, "guild", id, "Участников");
+            let unity = get(&bv, "guild", id, "Рейтинг единства");
+            let rank = get(&bv, "guild", id, "Ранг");
+            let master = get(&bv, "guild", id, "Мастер");
+            let master_nick = char_nick(&master);
+            let details = [
+                ("участников", members),
+                ("единство", unity),
+                ("ранг", rank),
+                ("мастер", master_nick),
+            ]
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+            rows.push(vec![
+                "Гильдия".into(),
+                "новая".into(),
+                id.clone(),
+                name,
+                "появилась".into(),
+                "—".into(),
+                details,
+                date.clone(),
+            ]);
+        }
+
+        // Изменения полей, которые есть и в A, и в B.
+        const FIELDS: &[&str] = &[
+            "Никнейм",
+            "Класс",
+            "Уровень",
+            "Должность",
+            "Доблесть",
+            "Титул",
+            "Клан",
+            "Название клана",
+            "Гильдия",
+            "Название",
+            "Участников",
+            "Рейтинг единства",
+            "Ранг",
+            "Мастер",
+        ];
+        for ((entity, key, field), bval) in &bv {
+            if entity != "character" && entity != "guild" {
+                continue;
+            }
+            if !FIELDS.contains(&field.as_str()) {
+                continue;
+            }
+            let Some(aval) = av.get(&(entity.clone(), key.clone(), field.clone())) else {
+                continue;
+            };
+            if aval == bval {
+                continue;
+            }
+            let (label, name) = if entity == "character" {
+                let nick = char_nick(key);
+                let nick = if nick.is_empty() {
+                    get(&bv, "character", key, "Никнейм")
+                } else {
+                    nick
+                };
+                ("Персонаж", nick)
+            } else {
+                let name = guild_name(key);
+                let name = if name.is_empty() {
+                    get(&bv, "guild", key, "Название")
+                } else {
+                    name
+                };
+                ("Гильдия", name)
+            };
+            rows.push(vec![
+                label.into(),
+                "изменение".into(),
+                key.clone(),
+                name,
+                field.clone(),
+                change_value(&self.conn, entity, field, aval),
+                change_value(&self.conn, entity, field, bval),
+                date.clone(),
+            ]);
+        }
+        rows.sort_by(|x, y| {
+            let order = |v: &str| match v {
+                "Персонаж" => 0,
+                "Гильдия" => 1,
+                _ => 2,
+            };
+            order(&x[0])
+                .cmp(&order(&y[0]))
+                .then_with(|| x[2].cmp(&y[2]))
+                .then_with(|| x[4].cmp(&y[4]))
+        });
+        Ok(TableData { header, rows })
+    }
+}
+
+/// Последние значения наблюдений записи: (сущность, ключ, поле) → значение.
+fn session_values(
+    conn: &Connection,
+    session_id: i64,
+) -> Result<BTreeMap<(String, String, String), String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT entity,entity_key,field,value FROM observations
+             WHERE session_id=?1 AND id IN (
+               SELECT MAX(id) FROM observations WHERE session_id=?1
+               GROUP BY entity,entity_key,field
+             )",
+        )
+        .map_err(|e| e.to_string())?;
+    let it = stmt
+        .query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = BTreeMap::new();
+    for row in it {
+        let (entity, key, field, value) = row.map_err(|e| e.to_string())?;
+        out.insert((entity, key, field), value);
+    }
+    Ok(out)
 }
 
 fn read_report(dir: &Path) -> Option<Value> {
@@ -2787,6 +3067,70 @@ mod tests {
         db.rebuild_without_excluded().unwrap();
         let after = rebuild_fingerprint(&db);
         assert_eq!(before, after, "пересборка не идемпотентна");
+    }
+
+    #[test]
+    fn compare_new_finds_objects_and_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-cmp-{}-{}",
+            std::process::id(),
+            now_iso()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO sessions(id,path,started_at) VALUES
+                 (1,'/a',100),(2,'/b',1796577430)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO characters(id,nickname) VALUES(1,'Старый'),(2,'Новый')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute("INSERT INTO guilds(id,name) VALUES(5,'Клан')", [])
+            .unwrap();
+        let obs = |sid: i64, entity: &str, key: &str, field: &str, value: &str| {
+            db.conn
+                .execute(
+                    "INSERT INTO observations(session_id,parser,entity,entity_key,field,value)
+                     VALUES(?1,'test',?2,?3,?4,?5)",
+                    params![sid, entity, key, field, value],
+                )
+                .unwrap();
+        };
+        obs(1, "character", "1", "Никнейм", "Старый");
+        obs(1, "character", "1", "Доблесть", "10");
+        obs(2, "character", "1", "Никнейм", "Старый");
+        obs(2, "character", "1", "Доблесть", "20");
+        obs(2, "character", "2", "Никнейм", "Новый");
+        obs(2, "guild", "5", "Название", "Клан");
+
+        let t = db.compare_new("/a", "/b").unwrap();
+        assert_eq!(t.header.len(), 8);
+        assert!(
+            t.rows.iter().any(|r| r[0] == "Персонаж" && r[2] == "2"),
+            "нет нового персонажа: {:?}",
+            t.rows
+        );
+        assert!(
+            t.rows.iter().any(|r| r[0] == "Гильдия" && r[2] == "5"),
+            "нет новой гильдии: {:?}",
+            t.rows
+        );
+        assert!(
+            t.rows
+                .iter()
+                .any(|r| r[0] == "Персонаж" && r[2] == "1" && r[4] == "Доблесть" && r[5] == "10" && r[6] == "20"),
+            "нет изменения доблести: {:?}",
+            t.rows
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
