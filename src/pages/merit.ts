@@ -1,5 +1,5 @@
 /** «Доблесть»: недельная доблесть клана и месячное единство гильдий. */
-import { meritClan, meritUnity } from "../api";
+import { meritClan, meritUnity, rosterExport } from "../api";
 import { mountGrid } from "../components/grid";
 import type { MeritPoint, PageResult, UnityPoint } from "../types";
 import { esc, num } from "../util";
@@ -441,6 +441,7 @@ function drawRoster(
       (order.get(a[0]) ?? 9) - (order.get(b[0]) ?? 9) || a[2].localeCompare(b[2]),
   );
 
+  const header = ["Статус", "id", "Ник", "Доблесть было", "Доблесть стало", "Изменение"];
   const options = (current: string) =>
     weeks
       .map((w) => `<option value="${w}"${w === current ? " selected" : ""}>${weekLabel(w)}</option>`)
@@ -453,22 +454,30 @@ function drawRoster(
     <span class="chip ok-text">пришли: ${arrived}</span>
     <span class="chip warn-text">ушли: ${left}</span>
     <span class="chip">изменили доблесть: ${changed}</span>
+    <button class="btn sm" data-roster-export title="Выгрузить таблицу в CSV">⇩ CSV</button>
+    <span id="roster-export-status" class="muted" style="font-size:11px;word-break:break-all"></span>
   </div>`;
   controls.querySelector<HTMLSelectElement>("#roster-a")!.onchange = (e) =>
     onA((e.target as HTMLSelectElement).value);
   controls.querySelector<HTMLSelectElement>("#roster-b")!.onchange = (e) =>
     onB((e.target as HTMLSelectElement).value);
+  controls.querySelector<HTMLButtonElement>("[data-roster-export]")!.onclick = () => {
+    const out = controls.querySelector<HTMLElement>("#roster-export-status");
+    if (out) out.textContent = "выгружаю…";
+    const name = `состав_${weekA}_${weekB}.csv`;
+    void rosterExport(name, header, rows)
+      .then((path) => {
+        if (out) out.textContent = path ? `готово: ${path}` : "только в приложении";
+      })
+      .catch((e) => {
+        if (out) out.textContent = `ошибка: ${e}`;
+      });
+  };
 
   grid.innerHTML = `<div class="mchart"><div class="mchart-title">Состав клана: ${weekLabel(weekA)} → ${weekLabel(weekB)}</div>
       <div class="muted" style="font-size:11px">Показаны пришедшие, ушедшие и изменившие доблесть. Остальные не выводятся.</div></div>
     <div data-gridbox="merit-roster"></div>`;
-  mountGrid(
-    grid,
-    "merit-roster",
-    ["Статус", "id", "Ник", "Доблесть было", "Доблесть стало", "Изменение"],
-    rows,
-    { defaultWrap: true, noFilter: [1] },
-  );
+  mountGrid(grid, "merit-roster", header, rows, { defaultWrap: true, noFilter: [1] });
 }
 
 function drawUnity(

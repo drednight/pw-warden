@@ -94,6 +94,8 @@ pub struct Recording {
     error: String,
     /// Запись уже импортирована в базу.
     in_db: bool,
+    /// pcap ещё копируется: изменён меньше 3 секунд назад.
+    busy: bool,
 }
 
 #[derive(Serialize)]
@@ -345,7 +347,9 @@ fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> 
         let has_pcap = !pcap.is_empty();
         let has_keys = path.join("ключи.txt").is_file()
             || override_session_dir(&path).join("ключи.txt").is_file();
+        let busy = !pcap.is_empty() && pcap_check(Path::new(&pcap)) == PcapCheck::Busy;
         out.push(Recording {
+            busy,
             started: store::recording_started_at(&path, &dir_name),
             name,
             pcap,
@@ -815,6 +819,23 @@ fn merit_unity(state: tauri::State<DbState>) -> Result<Vec<UnityPoint>, String> 
         .map(|(id, name, ts, unity)| UnityPoint { id, name, ts, unity })
         .collect())
 }
+
+/// Выгрузить сравнение состава клана в CSV.
+#[tauri::command]
+fn roster_export(
+    name: String,
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> Result<String, String> {
+    safe_name(&name)?;
+    let dir = data_root().join("отчёты").join("Доблесть");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
+    let path = dir.join(&name);
+    write_csv(&path, &header, &rows)?;
+    Ok(path.display().to_string())
+}
+
 /// Гильдии из базы и всех записей, слитые по ID.
 #[tauri::command]
 fn guilds(state: tauri::State<DbState>) -> Result<Vec<Guild>, String> {
@@ -943,6 +964,7 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 has_keys,
                 error: recording_error(&path),
                 in_db: false,
+                busy: false,
             });
         }
     }
@@ -3005,7 +3027,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

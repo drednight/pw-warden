@@ -148,6 +148,16 @@ export async function meritUnity(): Promise<UnityPoint[]> {
   return invoke<UnityPoint[]>("merit_unity");
 }
 
+/** Выгрузить сравнение состава клана в `Данные\отчёты\Доблесть`. */
+export async function rosterExport(
+  name: string,
+  header: string[],
+  rows: string[][],
+): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("roster_export", { name, header, rows });
+}
+
 /** Что запись добавила к базе по сравнению с более ранними. */
 export async function newInfo(session: string): Promise<NewInfo> {
   if (!inTauri()) {

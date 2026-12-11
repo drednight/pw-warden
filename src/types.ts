@@ -25,6 +25,8 @@ export interface Recording {
   error?: string;
   /** Запись уже импортирована в базу. */
   in_db?: boolean;
+  /** pcap ещё копируется/пишется. */
+  busy?: boolean;
 }
 
 export interface TableData {

@@ -139,6 +139,7 @@ export async function renderAnalysis(): Promise<PageResult> {
             (r) =>
               r.incoming &&
               !r.decoded &&
+              !r.busy &&
               r.has_pcap &&
               r.has_keys !== false &&
               !autoTried.has(r.path),
@@ -633,6 +634,7 @@ function recFilterButtons(s: State): string {
 function recStatusText(r: Recording): string {
   if (r.excluded) return "не в базе";
   if (r.has_pcap === false) return "нет pcap";
+  if (r.busy && !r.decoded) return "копируется";
   if (r.in_db) return "в базе";
   if (r.decoded) return "расшифрована";
   return r.incoming ? "новая" : "исходная";
@@ -641,7 +643,7 @@ function recStatusText(r: Recording): string {
 function recStatus(r: Recording): string {
   const text = recStatusText(r);
   const cls = text === "в базе" || text === "расшифрована" ? "ok-text" : "warn-text";
-  const keys = r.incoming && !r.decoded && r.has_keys === false ? " · нет ключей" : "";
+  const keys = r.incoming && !r.decoded && !r.busy && r.has_keys === false ? " · нет ключей" : "";
   return `<span class="${cls}">${text}${keys}</span>`;
 }
 
