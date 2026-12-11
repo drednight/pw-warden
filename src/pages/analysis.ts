@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport } from "../api";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime } from "../util";
@@ -185,6 +185,23 @@ export async function renderAnalysis(): Promise<PageResult> {
             void draw();
             alert(String(e));
           });
+          return;
+        }
+        if (t.closest("[data-import-zip]")) {
+          void pickFiles(["zip"])
+            .then(async (files) => {
+              if (!files.length) return;
+              const dir = await importIncomingZip(files[0]);
+              const fresh = await recordings();
+              state.recs.splice(0, state.recs.length, ...fresh);
+              const i = fresh.findIndex((r) => r.path === dir);
+              state.rec = i >= 0 ? i : 0;
+              state.gvgPick = undefined;
+              dropGvgCaches(state);
+              await draw();
+              alert("ZIP распакован: " + dir);
+            })
+            .catch((e) => alert(String(e)));
           return;
         }
         if (t.closest("[data-cancel-decode]")) {
@@ -506,7 +523,7 @@ function recStatus(r: Recording): string {
 
 function recList(s: State): string {
   const vis = visibleRecs(s);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span></div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
@@ -531,7 +548,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   const vis = visibleRecs(s);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span>
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>

@@ -1349,6 +1349,76 @@ fn cancel_decode(job: tauri::State<DecodeState>) -> bool {
     job.running.load(Ordering::SeqCst)
 }
 
+/// Распаковать присланный ZIP в `Данные\Записи\Присланные`.
+///
+/// Проверяет каждый путь внутри архива, чтобы не выйти за папку назначения.
+/// shortcut: symlink-записи ZIP не проверяются отдельно — для записей друзей
+/// это не критично, при работе с недоверенными архивами нужен отдельный разбор.
+#[tauri::command]
+fn import_incoming_zip(path: String) -> Result<String, String> {
+    let zip = PathBuf::from(&path);
+    if !zip.is_file() {
+        return Err(format!("файл не найден: {path}"));
+    }
+    let root = paths::incoming_root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let stem = zip
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "присланная".to_string());
+    let quote = |s: &str| s.replace('\'', "''");
+    let script = r#"$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipPath='__ZIP__'
+$root='__ROOT__'
+$stem='__STEM__'
+$zip=[IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+  $entries=@($zip.Entries | Where-Object { $_.FullName -and $_.FullName -ne '/' })
+  if ($entries.Count -eq 0) { throw 'архив пуст' }
+  if (-not ($entries | Where-Object { $_.Name -match '\.pcap(ng)?$' })) { throw 'в архиве нет pcap/pcapng' }
+  $top=(($entries[0].FullName.Replace('\','/')) -split '/')[0]
+  $single=$true
+  foreach ($e in $entries) {
+    $fn=$e.FullName.Replace('\','/').TrimEnd('/')
+    if ($fn -ne $top -and $fn -notlike "$top/*") { $single=$false; break }
+  }
+  if ($single) { $dest=$root; $rec=Join-Path $root $top } else { $dest=Join-Path $root $stem; $rec=$dest }
+  $destFull=[IO.Path]::GetFullPath($dest)
+  $recFull=[IO.Path]::GetFullPath($rec)
+  if (-not $recFull.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) { throw 'небезопасное имя папки' }
+  foreach ($e in $entries) {
+    $t=[IO.Path]::GetFullPath((Join-Path $destFull $e.FullName))
+    if (-not $t.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) { throw "небезопасный путь: $($e.FullName)" }
+  }
+  if (Test-Path $rec) { throw "папка уже существует: $rec" }
+} finally { $zip.Dispose() }
+Expand-Archive -LiteralPath $zipPath -DestinationPath $dest -Force
+Write-Output $rec
+"#
+    .replace("__ZIP__", &quote(&zip.display().to_string()))
+    .replace("__ROOT__", &quote(&root.display().to_string()))
+    .replace("__STEM__", &quote(&stem));
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .output()
+        .map_err(|e| format!("не удалось запустить PowerShell: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "не удалось распаковать ZIP".into()
+        } else {
+            err
+        });
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if dir.is_empty() {
+        return Err("ZIP распакован, но папка записи не найдена".into());
+    }
+    Ok(dir)
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -2361,7 +2431,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

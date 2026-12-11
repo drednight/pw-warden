@@ -441,6 +441,12 @@ export async function cancelDecode(): Promise<boolean> {
   return invoke<boolean>("cancel_decode");
 }
 
+/** Распаковать присланный ZIP в папку «Присланные». */
+export async function importIncomingZip(path: string): Promise<string> {
+  if (!inTauri()) return "импорт ZIP доступен только в приложении PW Warden";
+  return invoke<string>("import_incoming_zip", { path });
+}
+
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */
 export async function stopCapture(): Promise<string | null> {
   if (!inTauri()) return null;
