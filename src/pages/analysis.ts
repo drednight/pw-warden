@@ -59,6 +59,9 @@ interface State {
   newInfoRec?: string;
   newTab?: string;
   newFilters?: Record<string, Record<number, string>>;
+  newCompareRows?: TableData;
+  newCompareKey?: string;
+  newCompareWith?: string;
   recFilter: "all" | "mine" | "incoming";
   autoRefresh?: boolean;
   decoding?: boolean;
@@ -408,6 +411,27 @@ export async function renderAnalysis(): Promise<PageResult> {
             });
           return;
         }
+        if (t.closest("[data-newinfo-compare]")) {
+          const cur = state.recs[state.rec];
+          const withPath = (
+            document.getElementById("newinfo-compare-with") as HTMLSelectElement | null
+          )?.value;
+          const out = document.getElementById("newinfo-compare-status");
+          if (!cur || !withPath) return;
+          state.newCompareWith = withPath;
+          if (out) out.textContent = "сравниваю…";
+          void dbCompareNew(cur.path, withPath)
+            .then((rows) => {
+              if (state.recs[state.rec]?.path !== cur.path) return;
+              state.newCompareRows = rows;
+              state.newCompareKey = `${cur.path}|${withPath}`;
+              void draw();
+            })
+            .catch((e) => {
+              if (out) out.textContent = `ошибка: ${e}`;
+            });
+          return;
+        }
         const nt = t.closest<HTMLElement>("[data-newtab]");
         if (nt) {
           state.newTab = nt.dataset.newtab;
@@ -441,6 +465,9 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.tableFile = undefined;
           state.row = undefined;
           state.newFilters = undefined;
+          state.newCompareRows = undefined;
+          state.newCompareKey = undefined;
+          state.newCompareWith = undefined;
           void draw();
           return;
         }
@@ -662,6 +689,13 @@ export async function renderAnalysis(): Promise<PageResult> {
         }
       });
       root.addEventListener("change", (e) => {
+        const cmpSel = (e.target as HTMLElement).closest<HTMLSelectElement>(
+          "#newinfo-compare-with",
+        );
+        if (cmpSel) {
+          state.newCompareWith = cmpSel.value;
+          return;
+        }
         const tableCb = (e.target as HTMLElement).closest<HTMLInputElement>(
           "input[data-table-pick]",
         );
@@ -1011,6 +1045,17 @@ async function drawNewInfo(
   ] as const;
   const current = sections.find((x) => x[0] === (s.newTab ?? "characters")) ?? sections[0];
   const data = current[2];
+  const others = s.recs.filter((x) => x.path !== rec.path);
+  if (!s.newCompareWith || !others.some((x) => x.path === s.newCompareWith)) {
+    s.newCompareWith = (s.recs[s.rec + 1] ?? others[0])?.path ?? "";
+  }
+  const other = others.find((x) => x.path === s.newCompareWith);
+  const cmpKey = `${rec.path}|${s.newCompareWith ?? ""}`;
+  const cmp = s.newCompareRows && s.newCompareKey === cmpKey ? s.newCompareRows : undefined;
+  const cmpCard = cmp
+    ? `<div class="card" style="margin-top:10px"><div class="hd"><span class="t">Изменения относительно ${esc(other?.name ?? "")}</span><span class="right"><span class="chip">${cmp.rows.length}</span></span></div>
+        ${cmp.rows.length ? `<div data-gridbox="newinfo-compare"></div>` : `<div class="empty">Новых объектов и изменений полей нет.</div>`}</div>`
+    : "";
   pane.innerHTML = `
     <div class="tabs">${sections
       .map(
@@ -1018,7 +1063,7 @@ async function drawNewInfo(
           `<button data-newtab="${id}" class="${id === current[0] ? "on" : ""}">${title} · ${t.rows.length}</button>`,
       )
       .join("")}</div>
-    <div data-gridbox="newinfo"></div>`;
+    <div data-gridbox="newinfo"></div>${cmpCard}`;
   if (data.rows.length) {
     mountGrid(pane, `newinfo-${current[0]}`, data.header, data.rows, {
       defaultWrap: true,
@@ -1028,10 +1073,19 @@ async function drawNewInfo(
       },
     });
   } else {
-    pane.querySelector<HTMLElement>("[data-gridbox]")!.innerHTML =
+    pane.querySelector<HTMLElement>('[data-gridbox="newinfo"]')!.innerHTML =
       `<div class="empty"><b>Новой информации нет</b>В этой записи не появилось новых объектов или значений.</div>`;
   }
+  if (cmp?.rows.length) {
+    mountGrid(pane, "newinfo-compare", cmp.header, cmp.rows, { defaultWrap: true });
+  }
   const started = r.started ?? rec.started ?? 0;
+  const options = others
+    .map(
+      (x) =>
+        `<option value="${esc(x.path)}"${x.path === s.newCompareWith ? " selected" : ""}>${esc(x.name)}</option>`,
+    )
+    .join("");
   insp.innerHTML = `
     <h3>Новая информация</h3>
     <div class="kv">
@@ -1046,6 +1100,13 @@ async function drawNewInfo(
     </div>
     <button class="btn" data-newinfo-export style="width:100%;margin-top:10px">⇩ Выгрузить все разделы</button>
     <div id="newinfo-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>
+    <div class="mini" style="margin-top:10px"><div class="t">Сравнить с записью</div>
+      ${others.length
+        ? `<select id="newinfo-compare-with" style="width:100%;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${options}</select>
+           <button class="btn" data-newinfo-compare style="width:100%;margin-top:6px">⇄ Сравнить</button>
+           <div id="newinfo-compare-status" class="muted" style="font-size:11px;margin-top:6px"></div>`
+        : `<div class="muted" style="font-size:12px">Других записей нет.</div>`}
+    </div>
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>`;
 }
 
