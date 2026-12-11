@@ -15,6 +15,9 @@ use crate::{Character, Guild, TableData};
 
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// Сколько автоматических бэкапов перед пересборкой хранить.
+const KEEP_AUTO_BACKUPS: usize = 20;
+
 pub struct Db {
     conn: Connection,
     path: PathBuf,
@@ -584,7 +587,7 @@ impl Db {
     /// остаются: они лежат в отдельных таблицах.
     pub fn rebuild_without_excluded(&mut self) -> Result<(), String> {
         // Бэкап до удаления: пересборка не должна быть точкой потери данных.
-        let backup = self.backup()?;
+        let backup = self.backup_auto()?;
         self.set_meta("last_rebuild_backup", &backup)?;
         self.clear_imported()?;
         let excluded = crate::paths::excluded_recordings();
@@ -2503,13 +2506,47 @@ impl Db {
     }
 
     pub fn backup(&self) -> Result<String, String> {
+        self.backup_with_prefix("")
+    }
+
+    /// Бэкап перед пересборкой. Старые автоматические бэкапы ротируются,
+    /// ручные (`pwwarden-<время>.db`) не трогаются.
+    fn backup_auto(&self) -> Result<String, String> {
+        let path = self.backup_with_prefix("auto-")?;
+        let dir = crate::paths::backups_dir();
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Ok(path);
+        };
+        let mut autos: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("pwwarden-auto-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        autos.sort_by_key(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(|t| (t, p.clone()))
+        });
+        let excess = autos.len().saturating_sub(KEEP_AUTO_BACKUPS);
+        for old in autos.into_iter().take(excess) {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(path)
+    }
+
+    fn backup_with_prefix(&self, prefix: &str) -> Result<String, String> {
         let dir = crate::paths::backups_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let stamp = now_iso();
-        let mut path = dir.join(format!("pwwarden-{stamp}.db"));
+        let mut path = dir.join(format!("pwwarden-{prefix}{stamp}.db"));
         let mut n = 1;
         while path.exists() {
-            path = dir.join(format!("pwwarden-{stamp}-{n}.db"));
+            path = dir.join(format!("pwwarden-{prefix}{stamp}-{n}.db"));
             n += 1;
         }
         self.conn
