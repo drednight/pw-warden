@@ -6,6 +6,7 @@
  * PWtool, чтобы вёрстку можно было проверять без запуска приложения.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { Character, Guild, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
@@ -413,6 +414,31 @@ export async function reparseRecording(path: string): Promise<string> {
 export async function decodePending(): Promise<string> {
   if (!inTauri()) return "расшифровка доступна только в приложении PW Warden";
   return invoke<string>("decode_pending");
+}
+
+export interface DecodeProgress {
+  done: number;
+  total: number;
+  name: string;
+  status: "start" | "decode" | "done" | "cancelled";
+}
+
+/** Прогресс фоновой расшифровки. Возвращает функцию отписки. */
+export async function onDecodeProgress(cb: (p: DecodeProgress) => void): Promise<() => void> {
+  if (!inTauri()) return () => {};
+  return listen<DecodeProgress>("decode-progress", (e) => cb(e.payload));
+}
+
+/** Итог фоновой расшифровки. Возвращает функцию отписки. */
+export async function onDecodeDone(cb: (msg: string) => void): Promise<() => void> {
+  if (!inTauri()) return () => {};
+  return listen<string>("decode-done", (e) => cb(e.payload));
+}
+
+/** Остановить фоновую расшифровку после текущей записи. */
+export async function cancelDecode(): Promise<boolean> {
+  if (!inTauri()) return false;
+  return invoke<boolean>("cancel_decode");
 }
 
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */

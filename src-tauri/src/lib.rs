@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 mod gvg;
 mod zone;
@@ -824,7 +824,30 @@ struct CaptureStatus {
 struct CaptureState(Mutex<Option<CaptureHandle>>);
 
 /// Своя база: один писатель, чтение через те же команды.
-struct DbState(Mutex<store::Db>);
+struct DbState(Arc<Mutex<store::Db>>);
+
+/// Фоновая расшифровка: не больше одной задачи и флаг отмены.
+struct DecodeState {
+    running: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Default for DecodeState {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct DecodeProgress {
+    done: usize,
+    total: usize,
+    name: String,
+    status: String,
+}
 
 /// Простая защита от второго экземпляра: занятый локальный порт.
 struct SingleInstance(#[allow(dead_code)] std::net::TcpListener);
@@ -1194,11 +1217,38 @@ fn reparse_recording(state: tauri::State<DbState>, path: String) -> Result<Strin
 }
 
 /// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
+///
+/// Работа идёт в фоне: команда сразу возвращает управление, прогресс
+/// приходит событиями `decode-progress`, итог — `decode-done`.
 #[tauri::command]
-fn decode_pending(state: tauri::State<DbState>) -> Result<String, String> {
-    let mut done = 0usize;
+fn decode_pending(
+    app: tauri::AppHandle,
+    state: tauri::State<DbState>,
+    job: tauri::State<DecodeState>,
+) -> Result<String, String> {
+    if job.running.swap(true, Ordering::SeqCst) {
+        return Err("расшифровка уже идёт".into());
+    }
+    job.cancel.store(false, Ordering::SeqCst);
+    let db = state.0.clone();
+    let running = job.running.clone();
+    let cancel = job.cancel.clone();
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let summary = decode_pending_inner(&db, &app2, &cancel);
+        let _ = app2.emit("decode-done", summary);
+        running.store(false, Ordering::SeqCst);
+    });
+    Ok("расшифровка запущена".into())
+}
+
+fn decode_pending_inner(
+    db: &Arc<Mutex<store::Db>>,
+    app: &tauri::AppHandle,
+    cancel: &Arc<AtomicBool>,
+) -> String {
+    let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let mut skipped = 0usize;
-    let mut errors = Vec::new();
     for root in paths::recording_roots() {
         let Ok(rd) = std::fs::read_dir(&root) else {
             continue;
@@ -1216,24 +1266,73 @@ fn decode_pending(state: tauri::State<DbState>) -> Result<String, String> {
                 skipped += 1;
                 continue;
             }
-            match decode_to(
-                Some(&state.0),
-                pcap.display().to_string(),
-                Some(dir.display().to_string()),
-            ) {
-                Ok(_) => done += 1,
-                Err(e) => errors.push(format!("{name}: {e}")),
-            }
+            jobs.push((dir, pcap, name));
         }
     }
-    let mut msg = format!("расшифровано новых: {done}; уже было: {skipped}");
+    let total = jobs.len();
+    let mut done = 0usize;
+    let mut errors = Vec::new();
+    let _ = app.emit(
+        "decode-progress",
+        DecodeProgress {
+            done: 0,
+            total,
+            name: String::new(),
+            status: "start".into(),
+        },
+    );
+    let mut cancelled = false;
+    for (i, (dir, pcap, name)) in jobs.into_iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        let _ = app.emit(
+            "decode-progress",
+            DecodeProgress {
+                done: i,
+                total,
+                name: name.clone(),
+                status: "decode".into(),
+            },
+        );
+        match decode_to(
+            Some(db.as_ref()),
+            pcap.display().to_string(),
+            Some(dir.display().to_string()),
+        ) {
+            Ok(_) => done += 1,
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    let _ = app.emit(
+        "decode-progress",
+        DecodeProgress {
+            done,
+            total,
+            name: String::new(),
+            status: if cancelled { "cancelled" } else { "done" }.into(),
+        },
+    );
+    let mut msg = if cancelled {
+        format!("остановлено: расшифровано {done} из {total}")
+    } else {
+        format!("расшифровано новых: {done}; уже было: {skipped}")
+    };
     if !errors.is_empty() {
         msg.push_str(&format!("; ошибок: {}", errors.len()));
         for e in errors.iter().take(5) {
             msg.push_str(&format!("\n• {e}"));
         }
     }
-    Ok(msg)
+    msg
+}
+
+/// Попросить фоновую расшифровку остановиться после текущей записи.
+#[tauri::command]
+fn cancel_decode(job: tauri::State<DecodeState>) -> bool {
+    job.cancel.store(true, Ordering::SeqCst);
+    job.running.load(Ordering::SeqCst)
 }
 
 /// Общая часть расшифровки: используется командой и тестами.
@@ -2185,7 +2284,8 @@ pub fn run() {
             app.manage(SingleInstance(listener));
             let db = store::Db::open()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            app.manage(DbState(Mutex::new(db)));
+            app.manage(DbState(Arc::new(Mutex::new(db))));
+            app.manage(DecodeState::default());
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::TrayIconBuilder;
             let open = MenuItem::with_id(app, "open", "Открыть PW Warden", true, None::<&str>)?;
@@ -2247,7 +2347,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
