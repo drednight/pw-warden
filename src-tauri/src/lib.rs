@@ -86,6 +86,10 @@ pub struct Recording {
     excluded: bool,
     /// Запись лежит в папке присланных, а не в своих.
     incoming: bool,
+    /// В папке есть pcap/pcapng.
+    has_pcap: bool,
+    /// В папке есть `ключи.txt` (обычно у записей Recorder).
+    has_keys: bool,
 }
 
 #[derive(Serialize)]
@@ -223,6 +227,9 @@ fn recordings() -> Result<Vec<Recording>, String> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let has_pcap = !pcap.is_empty();
+            let has_keys = path.join("ключи.txt").is_file()
+                || override_session_dir(&path).join("ключи.txt").is_file();
             out.push(Recording {
                 started: store::recording_started_at(&path, &name),
                 name,
@@ -235,6 +242,8 @@ fn recordings() -> Result<Vec<Recording>, String> {
                 modified,
                 excluded: excluded.contains(&path.display().to_string()),
                 incoming: root != own,
+                has_pcap,
+                has_keys,
             });
         }
     }
@@ -573,12 +582,16 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let pcap = pcap_in(&path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let has_pcap = !pcap.is_empty();
+            let has_keys = path.join("ключи.txt").is_file()
+                || override_session_dir(&path).join("ключи.txt").is_file();
             out.push(Recording {
                 started: store::recording_started_at(&path, &name),
                 name,
-                pcap: pcap_in(&path)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
+                pcap,
                 path: path.display().to_string(),
                 size: dir_size(&path),
                 decoded,
@@ -587,6 +600,8 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 modified,
                 excluded: false,
                 incoming: root != own,
+                has_pcap,
+                has_keys,
             });
         }
     }
@@ -1164,7 +1179,8 @@ fn decode_to(
     // Готовая запись от PW Warden Recorder несёт ключи рядом с pcap:
     // подхватываем их, чтобы не импортировать вручную.
     let local_keys = out.join("ключи.txt");
-    if local_keys.is_file() {
+    let has_local_keys = local_keys.is_file();
+    if has_local_keys {
         let _ = import_keys(local_keys.display().to_string());
     }
     // Ключи из рукопожатия этой записи: без них серверный поток не читается.
@@ -1206,6 +1222,18 @@ fn decode_to(
     }
     engine.close();
     let n = packets.lock().map(|n| *n).unwrap_or(0);
+    let no_keys = derived_n == 0 && !has_local_keys;
+    if n == 0 {
+        let reason = if no_keys {
+            "рукопожатие не найдено: запись, вероятно, начата после входа, ключи не выведены"
+        } else {
+            "ключи есть, но пакетов порта 29000 в записи не найдено"
+        };
+        return Err(format!(
+            "расшифровка не дала пакетов: {reason}. Файлы: {}",
+            out.display()
+        ));
+    }
     let times = times.lock().map(|t| t.clone()).unwrap_or_default();
     let parsed = match parse::process(&out, &times) {
         Ok(report) => {
@@ -1218,10 +1246,16 @@ fn decode_to(
         }
         Err(e) => format!("; разбор не выполнен: {e}"),
     };
+    let key_note = if no_keys {
+        "; ключи из рукопожатия не найдены — возможно, запись начата после входа"
+    } else {
+        ""
+    };
     Ok(format!(
-        "расшифровано: {frames} кадров, {n} пакетов; ключей из pcap: {derived_n}; результат в {}{}",
+        "расшифровано: {frames} кадров, {n} пакетов; ключей из pcap: {derived_n}; результат в {}{}{}",
         out.display(),
-        parsed
+        parsed,
+        key_note
     ))
 }
 
@@ -2328,6 +2362,31 @@ mod tests {
             lines.rows.len()
         );
         assert!(!recs.is_empty() && !chars.is_empty() && !g.is_empty());
+    }
+
+    #[test]
+    fn empty_pcap_is_an_error_not_decoded() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-empty-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcap = dir.join("запись.pcap");
+        // Заголовок pcap без единой записи.
+        let header = [
+            0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1,
+            0, 0, 0,
+        ];
+        std::fs::write(&pcap, header).unwrap();
+        let err = decode_to(
+            None,
+            pcap.display().to_string(),
+            Some(dir.join("out").display().to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("не дала пакетов"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -287,6 +287,15 @@ impl Db {
     }
 
     fn ensure_schema(&self) -> Result<(), String> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if version > SCHEMA_VERSION {
+            return Err(format!(
+                "база новее приложения: схема {version}, поддерживается {SCHEMA_VERSION}. Обновите PW Warden."
+            ));
+        }
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS meta (
@@ -574,22 +583,10 @@ impl Db {
     /// PWtool и все неисключённые записи. Ручные правки и скрытые строки
     /// остаются: они лежат в отдельных таблицах.
     pub fn rebuild_without_excluded(&mut self) -> Result<(), String> {
-        self.conn
-            .execute_batch(
-                "DELETE FROM observations;
-                 DELETE FROM chat_messages;
-                 DELETE FROM clan_members;
-                 DELETE FROM guild_membership;
-                 DELETE FROM guild_events;
-                 DELETE FROM diplomacy;
-                 DELETE FROM damage_hits;
-                 DELETE FROM character_names;
-                 DELETE FROM guild_names;
-                 DELETE FROM characters;
-                 DELETE FROM guilds;
-                 DELETE FROM sessions;",
-            )
-            .map_err(|e| e.to_string())?;
+        // Бэкап до удаления: пересборка не должна быть точкой потери данных.
+        let backup = self.backup()?;
+        self.set_meta("last_rebuild_backup", &backup)?;
+        self.clear_imported()?;
         let excluded = crate::paths::excluded_recordings();
         let mut dirs: Vec<PathBuf> = crate::paths::recording_roots()
             .into_iter()
@@ -620,6 +617,27 @@ impl Db {
         );
         self.synced = true;
         Ok(())
+    }
+
+    /// Удалить всё, что пришло из записей. Ручные правки и скрытые строки
+    /// лежат в отдельных таблицах и не затрагиваются.
+    fn clear_imported(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "DELETE FROM observations;
+                 DELETE FROM chat_messages;
+                 DELETE FROM clan_members;
+                 DELETE FROM guild_membership;
+                 DELETE FROM guild_events;
+                 DELETE FROM diplomacy;
+                 DELETE FROM damage_hits;
+                 DELETE FROM character_names;
+                 DELETE FROM guild_names;
+                 DELETE FROM characters;
+                 DELETE FROM guilds;
+                 DELETE FROM sessions;",
+            )
+            .map_err(|e| e.to_string())
     }
 
     /// Дозаполняет точное время старта у уже импортированных записей.
@@ -2487,7 +2505,13 @@ impl Db {
     pub fn backup(&self) -> Result<String, String> {
         let dir = crate::paths::backups_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("pwwarden-{}.db", now_iso()));
+        let stamp = now_iso();
+        let mut path = dir.join(format!("pwwarden-{stamp}.db"));
+        let mut n = 1;
+        while path.exists() {
+            path = dir.join(format!("pwwarden-{stamp}-{n}.db"));
+            n += 1;
+        }
         self.conn
             .execute("VACUUM INTO ?1", params![path.display().to_string()])
             .map_err(|e| e.to_string())?;
@@ -2670,5 +2694,44 @@ mod tests {
         assert!(s.characters > 0);
         assert!(s.guilds > 0);
         assert!(s.sessions > 0);
+    }
+
+    #[test]
+    fn clear_imported_keeps_manual_and_hidden() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-clear-{}-{}",
+            std::process::id(),
+            now_iso()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let db = Db::open_at(&path).unwrap();
+        db.conn
+            .execute("INSERT INTO characters(id,nickname) VALUES(1,'Тест')", [])
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO manual_overrides(entity,entity_id,field,value,updated_at)
+                 VALUES('character',1,'nickname','Правка','')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO hidden_entities(entity,entity_id,excluded_at)
+                 VALUES('character',1,'')",
+                [],
+            )
+            .unwrap();
+
+        db.clear_imported().unwrap();
+
+        let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM characters"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM manual_overrides"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM hidden_entities"), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

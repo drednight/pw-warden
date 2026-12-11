@@ -202,7 +202,7 @@ pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
             for dragon in &event.dragons {
                 if let Some(existing) = dragons
                     .iter_mut()
-                    .find(|d| d.name == dragon.name && d.start == dragon.start)
+                    .find(|d| d.name == dragon.name && starts_close(&d.start, &dragon.start))
                 {
                     merge_dragon(existing, dragon);
                 } else {
@@ -241,7 +241,31 @@ pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
     })
 }
 
+/// Секунды от начала суток для строки `ЧЧ:ММ:СС`.
+fn time_secs(s: &str) -> Option<i64> {
+    let mut parts = s.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let sec: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// Драконы одного события считаются одним, если начало отличается не больше
+/// чем на минуту. Если время не разобралось, сравниваем строки точно.
+fn starts_close(a: &str, b: &str) -> bool {
+    match (time_secs(a), time_secs(b)) {
+        (Some(x), Some(y)) => (x - y).abs() <= 60,
+        _ => a == b,
+    }
+}
+
 fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
+    if !src.start.is_empty() && (dst.start.is_empty() || src.start < dst.start) {
+        dst.start = src.start.clone();
+    }
     dst.total = dst.total.max(src.total);
     dst.duration = dst.duration.max(src.duration);
     dst.pos = dst.pos.max(src.pos);
@@ -2144,4 +2168,18 @@ fn export_report(r: &GvgReport, out_dir: &Path) -> Result<Vec<PathBuf>, String> 
     files.push(p);
 
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragon_starts_match_within_minute() {
+        assert!(starts_close("10:00:00", "10:00:59"));
+        assert!(starts_close("10:01:00", "10:00:01"));
+        assert!(!starts_close("10:00:00", "10:01:02"));
+        assert!(!starts_close("мусор", "10:00:00"));
+        assert!(starts_close("мусор", "мусор"));
+    }
 }

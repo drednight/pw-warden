@@ -99,6 +99,19 @@ export async function renderAnalysis(): Promise<PageResult> {
           void draw();
           return;
         }
+        if (t.closest("[data-reload-recs]")) {
+          void recordings()
+            .then(async (fresh) => {
+              state.recs.splice(0, state.recs.length, ...fresh);
+              const vis = visibleRecs(state);
+              if (!vis.some((x) => x.i === state.rec) && vis.length) state.rec = vis[0].i;
+              state.gvgPick = undefined;
+              dropGvgCaches(state);
+              await draw();
+            })
+            .catch((e) => alert(String(e)));
+          return;
+        }
         const rf = t.closest<HTMLElement>("[data-recfilter]");
         if (rf) {
           state.recFilter = rf.dataset.recfilter as State["recFilter"];
@@ -365,12 +378,26 @@ function recFilterButtons(s: State): string {
   return b("all", "Все") + b("mine", "Мои") + b("incoming", "Чужие");
 }
 
+function recStatusText(r: Recording): string {
+  if (r.excluded) return "не в базе";
+  if (r.has_pcap === false) return "нет pcap";
+  if (r.decoded) return "расшифрована";
+  return r.incoming ? "новая" : "исходная";
+}
+
+function recStatus(r: Recording): string {
+  const text = recStatusText(r);
+  const cls = text === "расшифрована" ? "ok-text" : "warn-text";
+  const keys = r.incoming && !r.decoded && r.has_keys === false ? " · нет ключей" : "";
+  return `<span class="${cls}">${text}${keys}</span>`;
+}
+
 function recList(s: State): string {
   const vis = visibleRecs(s);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}</div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button></div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
-      <div class="l2"><span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span><span>${bytes(r.size)}</span></div>
+      <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
     </div>`).join("");
 }
@@ -391,7 +418,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   const vis = visibleRecs(s);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>
@@ -401,7 +428,7 @@ function recListPick(s: State, picked: Set<string>): string {
     </div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1"><input type="checkbox" data-pick="${i}" ${picked.has(r.path) ? "checked" : ""} /> ${esc(r.name)}</div>
-      <div class="l2"><span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span><span>${bytes(r.size)}</span></div>
+      <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
     </div>`).join("");
 }
@@ -410,7 +437,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
   list.innerHTML = recList(s);
   pane.innerHTML = `
     <div class="tiles">
-      <div class="tile ${rec.excluded ? "w" : "g"}"><div class="k">Состояние</div><div class="v ${rec.excluded ? "warn-text" : rec.decoded ? "ok-text" : "warn-text"}">${rec.excluded ? "не в базе" : rec.decoded ? "расшифровано" : "исходная"}</div><div class="s">${rec.excluded ? "разбор только локальный" : rec.decoded ? "0 байт потерь" : "ключ не найден"}</div></div>
+      <div class="tile ${rec.excluded || !rec.decoded ? "w" : "g"}"><div class="k">Состояние</div><div class="v ${rec.excluded || !rec.decoded ? "warn-text" : "ok-text"}">${esc(recStatusText(rec))}</div><div class="s">${rec.excluded ? "разбор только локальный" : rec.decoded ? "потоки непустые" : rec.has_pcap === false ? "папка без pcap" : "ключ не найден"}</div></div>
       <div class="tile t"><div class="k">Таблиц</div><div class="v">${rec.tables.length}</div><div class="s">в записи</div></div>
       <div class="tile w"><div class="k">Чат</div><div class="v">${rec.has_chat ? "есть" : "нет"}</div><div class="s">чат_весь.csv</div></div>
       <div class="tile"><div class="k">Размер</div><div class="v">${bytes(rec.size)}</div><div class="s">папка записи</div></div>

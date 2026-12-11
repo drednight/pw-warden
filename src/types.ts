@@ -17,6 +17,10 @@ export interface Recording {
   excluded?: boolean;
   /** Запись из папки присланных. */
   incoming?: boolean;
+  /** В папке есть pcap/pcapng. */
+  has_pcap?: boolean;
+  /** В папке есть ключи.txt. */
+  has_keys?: boolean;
 }
 
 export interface TableData {
