@@ -994,6 +994,19 @@ function gvgDragonHtml(d: GvgDragon): string {
     .map(([cls, e]) => `${esc(cls)} ${e.players} · ${kk(e.damage)}`)
     .join(" · ");
   const classLine = classes ? `<div class="gvg-classes">Классы: ${classes}</div>` : "";
+  const byGuild = new Map<string, { players: number; damage: number }>();
+  for (const p of d.all_players ?? d.top_players) {
+    if (!p.clan) continue;
+    const e = byGuild.get(p.clan) ?? { players: 0, damage: 0 };
+    e.players += 1;
+    e.damage += p.damage;
+    byGuild.set(p.clan, e);
+  }
+  const guilds = [...byGuild.entries()]
+    .sort((a, b) => b[1].players - a[1].players || b[1].damage - a[1].damage)
+    .map(([name, e]) => `<span style="color:${gvgColor(name)}">${esc(name)}</span> ${e.players} · ${kk(e.damage)}`)
+    .join(" · ");
+  const guildLine = guilds ? `<div class="gvg-guilds">Гильдии: ${guilds}</div>` : "";
   return `
     <div class="gvg-dragon">
       <div class="gvg-dhead">
@@ -1005,6 +1018,7 @@ function gvgDragonHtml(d: GvgDragon): string {
       <div class="gvg-stats">${chips}</div>
       ${gods}
       ${classLine}
+      ${guildLine}
       <div class="gvg-cols">
         <div>
           <div class="gvg-colhead">Игроки · все</div>

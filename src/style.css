@@ -256,6 +256,8 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .gvg-gods::before { content: "✦ "; color: var(--accent); }
 .gvg-classes { font-size: 11px; color: var(--text); margin: -4px 0 8px; }
 .gvg-classes::before { content: "⚔ "; color: var(--accent); }
+.gvg-guilds { font-size: 11px; color: var(--text); margin: -4px 0 8px; }
+.gvg-guilds::before { content: "⛨ "; color: var(--accent); }
 .gvg-killer { margin-top: 8px; font-size: 11px; color: var(--faint); }
 .gvg-sum-wrap { display: flex; flex-direction: column; gap: 8px; }
 .gvg-sum-legend { font-size: 11px; color: var(--faint); }

@@ -1741,6 +1741,42 @@ pub fn html(r: &GvgReport) -> String {
                 .collect::<Vec<_>>()
                 .join("; ");
             info.push(format!("Кланы: {clans_txt}."));
+            let mut cls: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+            let mut gld: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+            for p in &d.all_players {
+                if !p.class.is_empty() {
+                    let e = cls.entry(p.class.clone()).or_default();
+                    e.0 += 1;
+                    e.1 += p.damage;
+                }
+                if !p.clan.is_empty() {
+                    let e = gld.entry(p.clan.clone()).or_default();
+                    e.0 += 1;
+                    e.1 += p.damage;
+                }
+            }
+            let mut cls: Vec<_> = cls.into_iter().collect();
+            cls.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| b.1 .1.cmp(&a.1 .1)));
+            if !cls.is_empty() {
+                info.push(format!(
+                    "Классы: {}.",
+                    cls.iter()
+                        .map(|(k, v)| format!("{k} {} · {}", v.0, kk(v.1)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
+            let mut gld: Vec<_> = gld.into_iter().collect();
+            gld.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| b.1 .1.cmp(&a.1 .1)));
+            if !gld.is_empty() {
+                info.push(format!(
+                    "Гильдии: {}.",
+                    gld.iter()
+                        .map(|(k, v)| format!("{k} {} · {}", v.0, kk(v.1)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
             info.push(format!("Было использовано богов: {gods_txt}."));
             h.push_str("<div class=\"info\"><ul>");
             for line in &info {
