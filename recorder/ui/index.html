@@ -123,6 +123,7 @@
     let lastFolder = "";
     let timer = null;
     let saveTimer = null;
+    let warnedNoHs = false;
 
     const fmtBytes = (n) => {
       if (n < 1024) return n + " Б";
@@ -154,6 +155,7 @@
       $("state").textContent = on ? (nick ? "Идёт запись · " + nick : "Идёт запись") : "Готово к записи";
       if (!on) $("nums").textContent = "—";
       if (on) {
+        warnedNoHs = false;
         $("lamp-hs").className = "";
         $("lamp-keys").className = "";
         $("hs-text").textContent = "нет";
@@ -176,6 +178,10 @@
           $("lamp-keys").className = s.keys > 0 ? "ok" : "";
           $("hs-text").textContent = s.handshakes > 0 ? "поймано" : "нет";
           $("keys-count").textContent = String(s.keys);
+          if (!warnedNoHs && s.seconds >= 45 && s.handshakes === 0) {
+            warnedNoHs = true;
+            show("Рукопожатие не поймано за 45 секунд. Если вы уже вошли в игру, остановите запись и начните её заново до входа — иначе ключи не выведутся.", "warn");
+          }
         } else if (running) {
           setRunning(false);
         }

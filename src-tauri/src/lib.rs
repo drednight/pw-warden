@@ -1159,6 +1159,17 @@ fn decode_pcap(
     decode_to(Some(&state.0), path, out_dir)
 }
 
+/// Переразобрать запись: заново расшифровать pcap и обновить базу.
+#[tauri::command]
+fn reparse_recording(state: tauri::State<DbState>, path: String) -> Result<String, String> {
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!("нет папки записи: {path}"));
+    }
+    let pcap = pcap_in(&dir).ok_or_else(|| format!("в папке нет pcap/pcapng: {path}"))?;
+    decode_to(Some(&state.0), pcap.display().to_string(), Some(path))
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -2170,7 +2181,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, player_lines, devices, decode_pcap, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, player_lines, devices, decode_pcap, reparse_recording, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

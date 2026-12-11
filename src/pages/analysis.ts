@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport } from "../api";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime } from "../util";
@@ -131,6 +131,21 @@ export async function renderAnalysis(): Promise<PageResult> {
         if (t.closest("[data-open-rec]")) {
           const cur = state.recs[state.rec];
           if (cur) void openFolder(cur.path).catch((e) => alert(String(e)));
+          return;
+        }
+        if (t.closest("[data-reparse]")) {
+          const cur = state.recs[state.rec];
+          if (!cur) return;
+          void reparseRecording(cur.path)
+            .then(async (msg) => {
+              const fresh = await recordings();
+              state.recs.splice(0, state.recs.length, ...fresh);
+              const i = state.recs.findIndex((r) => r.path === cur.path);
+              state.rec = i >= 0 ? i : 0;
+              await draw();
+              alert(msg);
+            })
+            .catch((e) => alert(String(e)));
           return;
         }
         if (t.closest("[data-exclude-rec]")) {
@@ -450,7 +465,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
         <button class="btn" data-view="events">≡ События</button>
         <button class="btn" data-view="anomalies">! Стоит посмотреть</button>
       </div></div>
-    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
+    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-reparse title="Заново расшифровать pcap и обновить базу" ${rec.has_pcap === false ? "disabled" : ""}>Переразобрать</button><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
       <div class="bd"><div class="filelist">
         ${rec.tables.map((t) => `<div class="file"><span>▤</span><span class="nm">таблицы\\${esc(t)}</span><span class="sz">таблица</span></div>`).join("")}
         ${rec.has_chat ? `<div class="file"><span>▤</span><span class="nm">чат_весь.csv</span><span class="sz">чат</span></div>` : ""}

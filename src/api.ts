@@ -397,6 +397,12 @@ export async function decodePcap(path: string, outDir?: string): Promise<string>
   return invoke<string>("decode_pcap", { path, outDir: outDir ?? null });
 }
 
+/** Переразобрать запись: заново расшифровать pcap и обновить базу. */
+export async function reparseRecording(path: string): Promise<string> {
+  if (!inTauri()) return "переразбор доступен только в приложении PW Warden";
+  return invoke<string>("reparse_recording", { path });
+}
+
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */
 export async function stopCapture(): Promise<string | null> {
   if (!inTauri()) return null;
