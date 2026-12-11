@@ -249,13 +249,10 @@ export function mountGrid(
 
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
-  // Порционная отрисовка: в DOM живёт не больше `limit` строк, остальные
-  // добавляются при прокрутке к низу. Для больших таблиц без переноса
-  // включается окно: рисуются только строки вокруг прокрутки, а высоту
-  // сохраняют строки-распорки. Так 30 000+ строк не тормозят окно.
-  const LIMIT_STEP = 200;
+  // Оконная отрисовка: для больших таблиц рисуются только строки вокруг
+  // прокрутки, а высоту сохраняют строки-распорки. Высота строки оценивается
+  // по средней высоте отрисованного окна, поэтому работает и с переносом.
   const VIRTUAL_MIN = 600;
-  let limit = LIMIT_STEP;
   let rowH = 26;
   let measured = false;
   let scrollQueued = false;
@@ -279,7 +276,7 @@ export function mountGrid(
     const total = vis.length;
     const wrap = box.querySelector<HTMLElement>(".gridwrap");
     let status = "";
-    if (wrap && !prefs.wrap && total > VIRTUAL_MIN) {
+    if (wrap && total > VIRTUAL_MIN) {
       // Оконная отрисовка: распорки сверху и снизу сохраняют высоту,
       // в DOM живут только строки вокруг текущей прокрутки.
       const headH = wrap.querySelector<HTMLElement>("thead")?.offsetHeight ?? 0;
@@ -304,23 +301,25 @@ export function mountGrid(
       tbody.innerHTML = top + vis.slice(start, end).map(rowHtml).join("") + bottom;
       status = `окно ${start + 1}–${end} из ${total}`;
       if (!measured) {
-        const first = tbody.querySelector<HTMLElement>("tr[data-row]");
-        const h = first?.getBoundingClientRect().height ?? 0;
+        const dataRows = tbody.querySelectorAll<HTMLElement>("tr[data-row]");
         measured = true;
-        if (h > 8 && Math.abs(h - rowH) > 1) {
-          rowH = h;
-          renderBody();
-          return;
+        if (dataRows.length > 1) {
+          const first = dataRows[0].getBoundingClientRect();
+          const last = dataRows[dataRows.length - 1].getBoundingClientRect();
+          const avg = (last.bottom - first.top) / dataRows.length;
+          if (avg > 8 && Math.abs(avg - rowH) > 1) {
+            // Сохраняем первую видимую строку на месте при смене оценки.
+            const offset = wrap.scrollTop - start * rowH;
+            rowH = avg;
+            wrap.scrollTop = Math.max(0, start * rowH + offset);
+            renderBody();
+            return;
+          }
         }
       }
     } else {
-      const shown = vis.slice(0, total <= VIRTUAL_MIN ? total : limit);
-      tbody.innerHTML = shown.map(rowHtml).join("");
-      if (total > shown.length) {
-        status = `показано ${shown.length} из ${total} · прокрутите ниже`;
-      } else if (total > VIRTUAL_MIN) {
-        status = `показано ${shown.length} из ${total}`;
-      }
+      // Небольшая таблица: все строки сразу.
+      tbody.innerHTML = vis.map(rowHtml).join("");
     }
     const more = box.querySelector<HTMLElement>(`[data-morebox="${id}"]`);
     if (more) {
@@ -341,28 +340,19 @@ export function mountGrid(
     const wrap = box.querySelector<HTMLElement>(".gridwrap");
     if (wrap) {
       wrap.onscroll = () => {
-        const total = visibleIndexes().length;
-        if (!prefs.wrap && total > VIRTUAL_MIN) {
-          if (scrollQueued) return;
-          scrollQueued = true;
-          requestAnimationFrame(() => {
-            scrollQueued = false;
-            renderBody();
-          });
-          return;
-        }
-        // Таблицы с переносом строк догружаем порциями: высота строк разная.
-        if (wrap.scrollTop + wrap.clientHeight < wrap.scrollHeight - 240) return;
-        if (limit >= total) return;
-        limit += LIMIT_STEP;
-        renderBody();
+        if (visibleIndexes().length <= VIRTUAL_MIN) return;
+        if (scrollQueued) return;
+        scrollQueued = true;
+        requestAnimationFrame(() => {
+          scrollQueued = false;
+          renderBody();
+        });
       };
     }
   };
 
   /** Пересчитать строки после общего поиска или фильтра колонки. */
   const applyFilters = () => {
-    limit = LIMIT_STEP;
     measured = false;
     renderBody();
     const wrap = box.querySelector<HTMLElement>(".gridwrap");
