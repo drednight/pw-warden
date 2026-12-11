@@ -90,6 +90,7 @@
       <div class="row" style="margin-top:10px">
         <button class="btn sm" id="open-root">Открыть папку записей</button>
         <button class="btn sm" id="open-last" style="display:none">Открыть последнюю запись</button>
+        <button class="btn sm" id="zip-last" style="display:none">Собрать ZIP</button>
       </div>
       <div class="path" id="path"></div>
     </div>
@@ -204,6 +205,7 @@
       try {
         const folder = await invoke("start_capture", { nick });
         $("open-last").style.display = "none";
+        $("zip-last").style.display = "none";
         setRunning(true, folder, nick);
         show("Запись пошла. Теперь входите в игру.", "ok");
       } catch (e) {
@@ -224,6 +226,7 @@
         $("hs-text").textContent = r.keys > 0 ? "поймано" : "нет";
         $("keys-count").textContent = String(r.keys);
         $("open-last").style.display = "";
+        $("zip-last").style.display = "";
         if (r.keys > 0) {
           show("Готово. Ключей: " + r.keys + ". Отправьте папку целиком:\n" + r.folder, "ok");
         } else {
@@ -237,6 +240,18 @@
 
     $("open-root").addEventListener("click", () => invoke("open_folder", { path: null }).catch((e) => show(String(e))));
     $("open-last").addEventListener("click", () => invoke("open_folder", { path: lastFolder }).catch((e) => show(String(e))));
+    $("zip-last").addEventListener("click", async () => {
+      if (!lastFolder) return;
+      $("zip-last").disabled = true;
+      try {
+        const zip = await invoke("zip_recording", { path: lastFolder });
+        show("ZIP готов, его можно отправлять:\n" + zip, "ok");
+      } catch (e) {
+        show(String(e));
+      } finally {
+        $("zip-last").disabled = false;
+      }
+    });
 
     (async () => {
       try {

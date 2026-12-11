@@ -399,6 +399,37 @@ fn capture_status(state: State<CaptureState>) -> Result<Status, String> {
 }
 
 #[tauri::command]
+fn zip_recording(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let root = app_root(&app)?;
+    let dir = PathBuf::from(&path);
+    let root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let dir = std::fs::canonicalize(&dir).map_err(|e| format!("папка не найдена: {e}"))?;
+    if !dir.starts_with(&root) || !dir.is_dir() {
+        return Err("можно упаковывать только папки внутри записей Recorder".into());
+    }
+    let mut zip = dir.with_extension("zip");
+    let mut n = 1;
+    while zip.exists() {
+        zip = dir.with_extension(format!("{n}.zip"));
+        n += 1;
+    }
+    let ps = |p: &Path| p.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+        ps(&dir),
+        ps(&zip)
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .status()
+        .map_err(|e| format!("не удалось запустить PowerShell: {e}"))?;
+    if !status.success() {
+        return Err("не удалось собрать ZIP".into());
+    }
+    Ok(zip.display().to_string())
+}
+
+#[tauri::command]
 fn open_folder(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
     let dir = match path.filter(|p| !p.is_empty()) {
         Some(p) => PathBuf::from(p),
@@ -494,6 +525,7 @@ fn main() {
             start_capture,
             stop_capture,
             capture_status,
+            zip_recording,
             open_folder
         ])
         .run(tauri::generate_context!())
