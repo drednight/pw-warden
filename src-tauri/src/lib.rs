@@ -2788,6 +2788,52 @@ fn recover_key(dir: String) -> Result<String, String> {
     ))
 }
 
+/// Следить за `Данные\Записи\Присланные` и сообщать интерфейсу о новой папке.
+///
+/// Раньше список обновлялся только опросом раз в 10 секунд. Теперь watcher
+/// присылает событие сразу, а опрос остаётся запасным вариантом.
+fn start_incoming_watcher(app: tauri::AppHandle) {
+    std::thread::Builder::new()
+        .name("incoming-watch".into())
+        .spawn(move || {
+            use notify::Watcher;
+            let root = paths::incoming_root();
+            let _ = std::fs::create_dir_all(&root);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut watcher = match notify::recommended_watcher(
+                move |res: notify::Result<notify::Event>| {
+                    if let Ok(event) = res {
+                        let _ = tx.send(event);
+                    }
+                },
+            ) {
+                Ok(w) => w,
+                Err(_) => return,
+            };
+            if watcher
+                .watch(&root, notify::RecursiveMode::Recursive)
+                .is_err()
+            {
+                return;
+            }
+            // Склеиваем пачку событий при копировании папки: ждём тишину.
+            loop {
+                if rx.recv().is_err() {
+                    return;
+                }
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(700)) {
+                        Ok(_) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let _ = app.emit("incoming-changed", ());
+            }
+        })
+        .ok();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2796,6 +2842,7 @@ pub fn run() {
             // Свои папки и одноразовый перенос ключей/CSV из PWtool.
             let _ = paths::ensure_dirs();
             let _ = paths::migrate_legacy_once();
+            start_incoming_watcher(app.handle().clone());
             // Второй экземпляр не должен писать в ту же базу/записи.
             let listener = std::net::TcpListener::bind("127.0.0.1:47831").map_err(|_| {
                 std::io::Error::new(

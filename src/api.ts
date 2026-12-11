@@ -465,6 +465,12 @@ export async function onDecodeDone(cb: (msg: string) => void): Promise<() => voi
   return listen<string>("decode-done", (e) => cb(e.payload));
 }
 
+/** Новая папка в «Присланных»: watcher уже увидел изменение. */
+export async function onIncomingChanged(cb: () => void): Promise<() => void> {
+  if (!inTauri()) return () => {};
+  return listen("incoming-changed", () => cb());
+}
+
 /** Остановить фоновую расшифровку после текущей записи. */
 export async function cancelDecode(): Promise<boolean> {
   if (!inTauri()) return false;

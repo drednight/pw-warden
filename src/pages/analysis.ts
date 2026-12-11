@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -188,6 +188,15 @@ export async function renderAnalysis(): Promise<PageResult> {
             alert(msg);
           })
           .catch((e) => alert(String(e)));
+      }).then((un) => decodeUnlisten.push(un));
+      // Watcher «Присланных»: не ждём очередного опроса, а сразу проверяем
+      // новую папку. Опрос остаётся запасным вариантом.
+      void onIncomingChanged(() => {
+        if (!state.autoRefresh) return;
+        const list = root.querySelector<HTMLElement>("#an-list");
+        if (!list || !list.isConnected) return;
+        stopAuto();
+        void autoTick(list);
       }).then((un) => decodeUnlisten.push(un));
       root.addEventListener("click", (e) => {
         const t = e.target as HTMLElement;
