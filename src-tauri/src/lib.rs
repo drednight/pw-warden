@@ -203,6 +203,71 @@ fn pcap_in(dir: &Path) -> Option<PathBuf> {
     files.into_iter().next()
 }
 
+/// Все папки записей, включая один уровень вложенности:
+/// `Присланные\<ник>\<запись>`.
+///
+/// Папка-контейнер (ник) не считается записью, если внутри неё нет pcap,
+/// таблиц или расшифровки; записи внутри неё находятся отдельно.
+pub(crate) fn recording_folders() -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('_') {
+                continue;
+            }
+            if pcap_in(&path).is_some()
+                || path.join("таблицы").is_dir()
+                || recording_decoded(&path)
+            {
+                out.push(path);
+            } else {
+                // Папка-контейнер: ник или распакованный ZIP.
+                walk(&path, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in recording_roots() {
+        walk(&root, 0, &mut out);
+    }
+    out
+}
+
+/// Подпись записи для списка: `ник / дата-время`, если папка вложенная.
+pub(crate) fn recording_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let Some(parent) = path.parent() else {
+        return name;
+    };
+    if recording_roots().iter().any(|r| r == parent) {
+        return name;
+    }
+    let parent_name = parent
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if parent_name.is_empty() {
+        name
+    } else {
+        format!("{parent_name} / {name}")
+    }
+}
+
 /// Все записи в папке `Данные\Записи`, свежие сверху.
 #[tauri::command]
 fn recordings(state: tauri::State<DbState>) -> Result<Vec<Recording>, String> {
@@ -217,69 +282,61 @@ fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> 
     let mut out = Vec::new();
     let own = recordings_root();
     let excluded = paths::excluded_recordings();
-    for root in recording_roots() {
-        let Ok(rd) = std::fs::read_dir(&root) else {
+    for path in recording_folders() {
+        let root = recording_roots()
+            .into_iter()
+            .find(|r| path.starts_with(r))
+            .unwrap_or_else(|| own.clone());
+        let dir_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let name = recording_label(&path);
+        let pcap = pcap_in(&path).map(|p| p.display().to_string()).unwrap_or_default();
+        // В своих записях показываем и уже расшифрованные папки без pcap;
+        // в дополнительных — только то, что можно расшифровать.
+        if pcap.is_empty() && root != own {
             continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            if name.starts_with('_') {
-                continue;
-            }
-            let pcap = pcap_in(&path).map(|p| p.display().to_string()).unwrap_or_default();
-            // В своих записях показываем и уже расшифрованные папки без pcap;
-            // в дополнительных — только то, что можно расшифровать.
-            if pcap.is_empty() && root != own {
-                continue;
-            }
-            let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
-                .map(|rd| {
-                    rd.flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| n.ends_with(".csv"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            tables.sort();
-            let decoded = recording_decoded(&path);
-            let has_chat = path.join("чат_весь.csv").exists()
-                || override_session_dir(&path).join("чат_весь.csv").exists();
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let has_pcap = !pcap.is_empty();
-            let has_keys = path.join("ключи.txt").is_file()
-                || override_session_dir(&path).join("ключи.txt").is_file();
-            out.push(Recording {
-                started: store::recording_started_at(&path, &name),
-                name,
-                pcap,
-                path: path.display().to_string(),
-                size: dir_size(&path),
-                decoded,
-                tables,
-                has_chat,
-                modified,
-                excluded: excluded.contains(&path.display().to_string()),
-                incoming: root != own,
-                has_pcap,
-                has_keys,
-                error: recording_error(&path),
-                in_db: in_db.contains(&path.display().to_string()),
-            });
         }
+        let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".csv"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tables.sort();
+        let decoded = recording_decoded(&path);
+        let has_chat = path.join("чат_весь.csv").exists()
+            || override_session_dir(&path).join("чат_весь.csv").exists();
+        let modified = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let has_pcap = !pcap.is_empty();
+        let has_keys = path.join("ключи.txt").is_file()
+            || override_session_dir(&path).join("ключи.txt").is_file();
+        out.push(Recording {
+            started: store::recording_started_at(&path, &dir_name),
+            name,
+            pcap,
+            path: path.display().to_string(),
+            size: dir_size(&path),
+            decoded,
+            tables,
+            has_chat,
+            modified,
+            excluded: excluded.contains(&path.display().to_string()),
+            incoming: root != own,
+            has_pcap,
+            has_keys,
+            error: recording_error(&path),
+            in_db: in_db.contains(&path.display().to_string()),
+        });
     }
     // Свежие сверху: по точному началу записи, иначе по времени изменения
     // (mixed-форматы имён ДД-ММ-ГГГГ и ГГГГ-ММ-ДД нельзя сравнивать строкой).
@@ -1606,25 +1663,16 @@ fn decode_pending_inner(
 ) -> String {
     let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let mut skipped = 0usize;
-    for root in paths::recording_roots() {
-        let Ok(rd) = std::fs::read_dir(&root) else {
+    for dir in recording_folders() {
+        let Some(pcap) = pcap_in(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
-            let dir = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('_') || !dir.is_dir() {
-                continue;
-            }
-            let Some(pcap) = pcap_in(&dir) else {
-                continue;
-            };
-            if recording_decoded(&dir) {
-                skipped += 1;
-                continue;
-            }
-            jobs.push((dir, pcap, name));
+        if recording_decoded(&dir) {
+            skipped += 1;
+            continue;
         }
+        let name = recording_label(&dir);
+        jobs.push((dir, pcap, name));
     }
     let total = jobs.len();
     let mut done = 0usize;
@@ -3176,6 +3224,14 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("не дала пакетов"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_recording_label_keeps_person_folder() {
+        let nested = Path::new("C:\\Присланные\\Ник\\06-12-2026 20-17");
+        assert_eq!(recording_label(nested), "Ник / 06-12-2026 20-17");
+        let plain = recordings_root().join("06-12-2026 20-17");
+        assert_eq!(recording_label(&plain), "06-12-2026 20-17");
     }
 
     #[test]

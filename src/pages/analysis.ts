@@ -252,7 +252,14 @@ export async function renderAnalysis(): Promise<PageResult> {
               const dir = await importIncomingZip(files[0]);
               const fresh = await recordings();
               state.recs.splice(0, state.recs.length, ...fresh);
-              const i = fresh.findIndex((r) => r.path === dir);
+              // ZIP может содержать папку человека с записями внутри.
+              const base = dir.replace(/[\\/]+$/, "");
+              const i = fresh.findIndex(
+                (r) =>
+                  r.path === base ||
+                  r.path.startsWith(base + "\\") ||
+                  r.path.startsWith(base + "/"),
+              );
               state.rec = i >= 0 ? i : 0;
               state.gvgPick = undefined;
               dropGvgCaches(state);

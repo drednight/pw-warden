@@ -557,23 +557,10 @@ impl Db {
         }
         self.backfill_started_at()?;
         let excluded = crate::paths::excluded_recordings();
-        let mut dirs: Vec<PathBuf> = crate::paths::recording_roots()
+        let mut dirs: Vec<PathBuf> = crate::recording_folders()
             .into_iter()
-            .flat_map(|root| {
-                std::fs::read_dir(root)
-                    .map(|rd| {
-                        rd.flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                !p.file_name()
-                                    .map(|n| n.to_string_lossy().starts_with('_'))
-                                    .unwrap_or(false)
-                                    && p.join("таблицы").is_dir()
-                                    && !excluded.contains(&p.display().to_string())
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
+            .filter(|p| {
+                p.join("таблицы").is_dir() && !excluded.contains(&p.display().to_string())
             })
             .collect();
         dirs.sort_by_key(|p| session_sort_key(p));
@@ -600,23 +587,10 @@ impl Db {
         self.set_meta("last_rebuild_backup", &backup)?;
         self.clear_imported()?;
         let excluded = crate::paths::excluded_recordings();
-        let mut dirs: Vec<PathBuf> = crate::paths::recording_roots()
+        let mut dirs: Vec<PathBuf> = crate::recording_folders()
             .into_iter()
-            .flat_map(|root| {
-                std::fs::read_dir(root)
-                    .map(|rd| {
-                        rd.flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                !p.file_name()
-                                    .map(|n| n.to_string_lossy().starts_with('_'))
-                                    .unwrap_or(false)
-                                    && p.join("таблицы").is_dir()
-                                    && !excluded.contains(&p.display().to_string())
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
+            .filter(|p| {
+                p.join("таблицы").is_dir() && !excluded.contains(&p.display().to_string())
             })
             .collect();
         dirs.sort_by_key(|p| session_sort_key(p));
@@ -2601,56 +2575,40 @@ pub fn anomalies_report() -> Result<TableData, String> {
         "c2s %".into(),
     ];
     let mut rows: Vec<Vec<String>> = Vec::new();
-    for root in crate::paths::recording_roots() {
-        let Ok(rd) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let name = dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            if name.starts_with('_') {
-                continue;
-            }
-            let Some(v) = read_report(&dir) else {
-                if dir.join("запись.pcap").exists() {
-                    rows.push(vec![
-                        name,
-                        "—".into(),
-                        "—".into(),
-                        "—".into(),
-                        "—".into(),
-                        "нет разбора".into(),
-                    ]);
-                }
-                continue;
-            };
-            let pct = |part: &str| -> f64 {
-                let total = v[part]["total"].as_f64().unwrap_or(0.0);
-                let covered = v[part]["covered"].as_f64().unwrap_or(0.0);
-                if total > 0.0 { covered * 100.0 / total } else { 0.0 }
-            };
-            let s2c = pct("s2c");
-            let c2s = pct("c2s");
-            let lost = v["s2c"]["lost"].as_u64().unwrap_or(0);
-            let unknown = v["s2c"]["unknown"].as_u64().unwrap_or(0);
-            let gaps = v["gaps"].as_u64().unwrap_or(0);
-            if lost > 0 || gaps > 0 || s2c < 99.5 {
+    for dir in crate::recording_folders() {
+        let name = crate::recording_label(&dir);
+        let Some(v) = read_report(&dir) else {
+            if dir.join("запись.pcap").exists() {
                 rows.push(vec![
                     name,
-                    format!("{s2c:.1}"),
-                    lost.to_string(),
-                    unknown.to_string(),
-                    gaps.to_string(),
-                    format!("{c2s:.1}"),
+                    "—".into(),
+                    "—".into(),
+                    "—".into(),
+                    "—".into(),
+                    "нет разбора".into(),
                 ]);
             }
+            continue;
+        };
+        let pct = |part: &str| -> f64 {
+            let total = v[part]["total"].as_f64().unwrap_or(0.0);
+            let covered = v[part]["covered"].as_f64().unwrap_or(0.0);
+            if total > 0.0 { covered * 100.0 / total } else { 0.0 }
+        };
+        let s2c = pct("s2c");
+        let c2s = pct("c2s");
+        let lost = v["s2c"]["lost"].as_u64().unwrap_or(0);
+        let unknown = v["s2c"]["unknown"].as_u64().unwrap_or(0);
+        let gaps = v["gaps"].as_u64().unwrap_or(0);
+        if lost > 0 || gaps > 0 || s2c < 99.5 {
+            rows.push(vec![
+                name,
+                format!("{s2c:.1}"),
+                lost.to_string(),
+                unknown.to_string(),
+                gaps.to_string(),
+                format!("{c2s:.1}"),
+            ]);
         }
     }
     rows.sort_by(|a, b| {
