@@ -21,6 +21,8 @@ export interface Recording {
   has_pcap?: boolean;
   /** В папке есть ключи.txt. */
   has_keys?: boolean;
+  /** Ошибка последнего разбора, если была. */
+  error?: string;
 }
 
 export interface TableData {

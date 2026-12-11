@@ -511,6 +511,7 @@ function recList(s: State): string {
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
+      ${r.error ? `<div class="l2"><span class="warn-text" title="${esc(r.error)}">${esc(r.error.length > 90 ? r.error.slice(0, 90) + "…" : r.error)}</span></div>` : ""}
     </div>`).join("");
 }
 
@@ -542,6 +543,7 @@ function recListPick(s: State, picked: Set<string>): string {
       <div class="l1"><input type="checkbox" data-pick="${i}" ${picked.has(r.path) ? "checked" : ""} /> ${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
+      ${r.error ? `<div class="l2"><span class="warn-text" title="${esc(r.error)}">${esc(r.error.length > 90 ? r.error.slice(0, 90) + "…" : r.error)}</span></div>` : ""}
     </div>`).join("");
 }
 
@@ -575,6 +577,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
       <span class="k">Размер</span><span class="v">${bytes(rec.size)}</span>
       <span class="k">Расшифровка</span><span class="v">${rec.decoded ? "есть" : "нет"}</span>
       <span class="k">В базе</span><span class="v">${rec.excluded ? "нет" : "да"}</span>
+      ${rec.error ? `<span class="k">Ошибка</span><span class="v warn-text">${esc(rec.error)}</span>` : ""}
       <span class="k">Таблиц</span><span class="v">${rec.tables.length}</span></div>`;
 }
 

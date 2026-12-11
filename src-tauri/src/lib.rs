@@ -90,6 +90,8 @@ pub struct Recording {
     has_pcap: bool,
     /// В папке есть `ключи.txt` (обычно у записей Recorder).
     has_keys: bool,
+    /// Ошибка последнего разбора, если была.
+    error: String,
 }
 
 #[derive(Serialize)]
@@ -146,6 +148,16 @@ fn dir_size(path: &Path) -> u64 {
 /// Непустой файл: пустой `s2c.bin` после неудачной расшифровки не считается данными.
 fn has_data(path: &Path) -> bool {
     path.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Ошибка последнего разбора из `разбор.json` (пустая строка, если её нет).
+fn recording_error(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("разбор.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_default()
 }
 
 /// Есть ли у записи непустые потоки или собранные таблицы.
@@ -254,6 +266,7 @@ fn recordings() -> Result<Vec<Recording>, String> {
                 incoming: root != own,
                 has_pcap,
                 has_keys,
+                error: recording_error(&path),
             });
         }
     }
@@ -608,6 +621,7 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 incoming: root != own,
                 has_pcap,
                 has_keys,
+                error: recording_error(&path),
             });
         }
     }
@@ -2539,6 +2553,21 @@ mod tests {
             lines.rows.len()
         );
         assert!(!recs.is_empty() && !chars.is_empty() && !g.is_empty());
+    }
+
+    #[test]
+    fn recording_error_reads_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-report-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("разбор.json"), r#"{"error":"ключи не найдены"}"#).unwrap();
+        assert_eq!(recording_error(&dir), "ключи не найдены");
+        std::fs::write(dir.join("разбор.json"), r#"{"error":""}"#).unwrap();
+        assert_eq!(recording_error(&dir), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
