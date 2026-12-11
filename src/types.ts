@@ -23,6 +23,8 @@ export interface Recording {
   has_keys?: boolean;
   /** Ошибка последнего разбора, если была. */
   error?: string;
+  /** Запись уже импортирована в базу. */
+  in_db?: boolean;
 }
 
 export interface TableData {

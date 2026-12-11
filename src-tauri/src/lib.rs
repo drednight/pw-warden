@@ -92,6 +92,8 @@ pub struct Recording {
     has_keys: bool,
     /// Ошибка последнего разбора, если была.
     error: String,
+    /// Запись уже импортирована в базу.
+    in_db: bool,
 }
 
 #[derive(Serialize)]
@@ -203,7 +205,15 @@ fn pcap_in(dir: &Path) -> Option<PathBuf> {
 
 /// Все записи в папке `Данные\Записи`, свежие сверху.
 #[tauri::command]
-fn recordings() -> Result<Vec<Recording>, String> {
+fn recordings(state: tauri::State<DbState>) -> Result<Vec<Recording>, String> {
+    let in_db = match state.0.lock() {
+        Ok(db) => db.session_paths().unwrap_or_default(),
+        Err(_) => BTreeSet::new(),
+    };
+    recordings_inner(&in_db)
+}
+
+fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> {
     let mut out = Vec::new();
     let own = recordings_root();
     let excluded = paths::excluded_recordings();
@@ -267,6 +277,7 @@ fn recordings() -> Result<Vec<Recording>, String> {
                 has_pcap,
                 has_keys,
                 error: recording_error(&path),
+                in_db: in_db.contains(&path.display().to_string()),
             });
         }
     }
@@ -622,6 +633,7 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 has_pcap,
                 has_keys,
                 error: recording_error(&path),
+                in_db: false,
             });
         }
     }
@@ -661,7 +673,7 @@ fn default_capture_dir() -> String {
 /// Путь к clan.csv самой свежей записи, где он есть.
 #[allow(dead_code)]
 fn latest_clan_path() -> Option<PathBuf> {
-    for rec in recordings().ok()? {
+    for rec in recordings_inner(&BTreeSet::new()).ok()? {
         let path = Path::new(&rec.path).join("таблицы").join("clan.csv");
         if path.exists() {
             return Some(path);
@@ -2471,7 +2483,7 @@ mod tests {
         if std::env::var_os("PW_REAL").is_none() {
             return;
         }
-        let recs = recordings().unwrap();
+        let recs = recordings_inner(&BTreeSet::new()).unwrap();
         let mut db = store::Db::open().unwrap();
         let sync = db.ensure_synced().unwrap();
         let chars = db.characters().unwrap();

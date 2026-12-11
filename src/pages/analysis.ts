@@ -516,13 +516,14 @@ function recFilterButtons(s: State): string {
 function recStatusText(r: Recording): string {
   if (r.excluded) return "не в базе";
   if (r.has_pcap === false) return "нет pcap";
+  if (r.in_db) return "в базе";
   if (r.decoded) return "расшифрована";
   return r.incoming ? "новая" : "исходная";
 }
 
 function recStatus(r: Recording): string {
   const text = recStatusText(r);
-  const cls = text === "расшифрована" ? "ok-text" : "warn-text";
+  const cls = text === "в базе" || text === "расшифрована" ? "ok-text" : "warn-text";
   const keys = r.incoming && !r.decoded && r.has_keys === false ? " · нет ключей" : "";
   return `<span class="${cls}">${text}${keys}</span>`;
 }
@@ -599,7 +600,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
       <span class="k">Начало</span><span class="v">${rec.started ? mskTime(rec.started) + " МСК" : "неизвестно"}</span>
       <span class="k">Размер</span><span class="v">${bytes(rec.size)}</span>
       <span class="k">Расшифровка</span><span class="v">${rec.decoded ? "есть" : "нет"}</span>
-      <span class="k">В базе</span><span class="v">${rec.excluded ? "нет" : "да"}</span>
+      <span class="k">В базе</span><span class="v">${rec.in_db ? "да" : "нет"}</span>
       ${rec.error ? `<span class="k">Ошибка</span><span class="v warn-text">${esc(rec.error)}</span>` : ""}
       <span class="k">Таблиц</span><span class="v">${rec.tables.length}</span></div>`;
 }

@@ -1297,6 +1297,18 @@ impl Db {
         })
     }
 
+    /// Пути записей, которые уже есть в базе.
+    pub fn session_paths(&self) -> Result<BTreeSet<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM sessions")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
     pub fn characters(&self) -> Result<Vec<Character>, String> {        let hidden: BTreeSet<u32> = {
             let mut stmt = self
                 .conn
