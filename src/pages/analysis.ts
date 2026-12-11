@@ -585,9 +585,8 @@ async function drawNewInfo(
       .join("")}</div>
     <div data-gridbox="newinfo"></div>`;
   if (data.rows.length) {
-    mountGrid(pane, "newinfo", data.header, data.rows, {
+    mountGrid(pane, `newinfo-${current[0]}`, data.header, data.rows, {
       defaultWrap: true,
-      noFilter: data.header.map((_, i) => i),
     });
   } else {
     pane.querySelector<HTMLElement>("[data-gridbox]")!.innerHTML =
