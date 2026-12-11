@@ -441,6 +441,12 @@ export async function cancelDecode(): Promise<boolean> {
   return invoke<boolean>("cancel_decode");
 }
 
+/** Идёт ли фоновая расшифровка прямо сейчас. */
+export async function decodeRunning(): Promise<boolean> {
+  if (!inTauri()) return false;
+  return invoke<boolean>("decode_status");
+}
+
 /** Распаковать присланный ZIP в папку «Присланные». */
 export async function importIncomingZip(path: string): Promise<string> {
   if (!inTauri()) return "импорт ZIP доступен только в приложении PW Warden";
