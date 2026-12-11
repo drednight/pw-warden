@@ -40,7 +40,7 @@ export function renderSettings(): PageResult {
         </div>
       </div></div>
       <div class="card"><div class="hd"><span class="t">О программе</span></div><div class="bd muted">
-        PW Warden 0.1 · разбор сетевого обмена Perfect World, таблицы, гильдии и бои.
+        PW Warden ${__APP_VERSION__} · разбор сетевого обмена Perfect World, таблицы, гильдии и бои.
         Логика на Rust (Tauri), интерфейс на TypeScript.
       </div></div>`,
     mount: (root) => {
