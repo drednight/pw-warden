@@ -250,7 +250,7 @@ export function mountGrid(
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
   // Порционная отрисовка: в DOM живёт не больше `limit` строк, остальные
-  // добавляются кнопкой. Так 30 000+ строк не тормозят окно.
+  // добавляются при прокрутке к низу. Так 30 000+ строк не тормозят окно.
   const LIMIT_STEP = 200;
   let limit = LIMIT_STEP;
 
@@ -276,17 +276,10 @@ export function mountGrid(
     if (more) {
       more.innerHTML =
         vis.length > shown.length
-          ? `<button class="btn sm" data-more>Показать ещё · ${shown.length} из ${vis.length}</button>`
+          ? `<span class="muted">показано ${shown.length} из ${vis.length} · прокрутите ниже</span>`
           : vis.length > LIMIT_STEP
             ? `<span class="muted">показано ${shown.length} из ${vis.length}</span>`
             : "";
-      const btn = more.querySelector<HTMLElement>("[data-more]");
-      if (btn) {
-        btn.onclick = () => {
-          limit += LIMIT_STEP;
-          renderBody();
-        };
-      }
     }
     bindRows(tbody);
   };
@@ -299,12 +292,24 @@ export function mountGrid(
     if (act) act.value = action;
     bind();
     renderBody();
+    // Догружаем строки, когда пользователь прокрутил почти до конца.
+    const wrap = box.querySelector<HTMLElement>(".gridwrap");
+    if (wrap) {
+      wrap.onscroll = () => {
+        if (wrap.scrollTop + wrap.clientHeight < wrap.scrollHeight - 240) return;
+        if (limit >= visibleIndexes().length) return;
+        limit += LIMIT_STEP;
+        renderBody();
+      };
+    }
   };
 
   /** Пересчитать строки после общего поиска или фильтра колонки. */
   const applyFilters = () => {
     limit = LIMIT_STEP;
     renderBody();
+    const wrap = box.querySelector<HTMLElement>(".gridwrap");
+    if (wrap) wrap.scrollTop = 0;
   };
 
   /** События строк текущей порции. */
