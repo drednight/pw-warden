@@ -95,6 +95,12 @@ export async function recordings(): Promise<Recording[]> {
   return inTauri() ? invoke<Recording[]>("recordings") : DEMO_RECORDINGS;
 }
 
+/** Подробная проверка папки записи: pcap, ключи, разбор, база. */
+export async function recordingCheck(path: string): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("recording_check", { path });
+}
+
 /** Дополнительные папки, которые приложение просматривает вместе с Данные\Записи. */
 export async function recordingDirs(): Promise<string[]> {
   return inTauri() ? invoke<string[]>("recording_dirs") : [];

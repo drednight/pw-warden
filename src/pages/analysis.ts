@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -313,6 +313,35 @@ export async function renderAnalysis(): Promise<PageResult> {
         if (focus) {
           state.focus = !state.focus;
           void draw();
+          return;
+        }
+        if (t.closest("[data-check-rec]")) {
+          const cur = state.recs[state.rec];
+          const pane = root.querySelector<HTMLElement>("#an-pane");
+          if (!cur || !pane) return;
+          void recordingCheck(cur.path)
+            .then((t) => {
+              document.getElementById("rec-check")?.remove();
+              const card = document.createElement("div");
+              card.id = "rec-check";
+              card.className = "card";
+              card.style.margin = "0 0 8px";
+              card.innerHTML = `<div class="hd"><span class="t">Проверка папки</span><span class="right"><button class="btn sm" data-close-check>Закрыть</button></span></div>
+                <div class="bd"><table class="grid firstcol">
+                  <thead><tr>${t.header.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>
+                  <tbody>${t.rows
+                    .map(
+                      (r) =>
+                        `<tr>${r.map((c) => `<td title="${esc(c)}">${esc(c)}</td>`).join("")}</tr>`,
+                    )
+                    .join("")}</tbody>
+                </table></div>`;
+              pane.prepend(card);
+              card
+                .querySelector("[data-close-check]")
+                ?.addEventListener("click", () => card.remove());
+            })
+            .catch((e) => alert(String(e)));
           return;
         }
         if (t.closest("[data-open-rec]")) {
@@ -846,7 +875,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
         <button class="btn" data-view="events">≡ События</button>
         <button class="btn" data-view="anomalies">! Стоит посмотреть</button>
       </div></div>
-    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-reparse title="Заново расшифровать pcap и обновить базу" ${rec.has_pcap === false ? "disabled" : ""}>Переразобрать</button><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
+    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-check-rec title="Проверить pcap, ключи и прошлый разбор">Проверить</button><button class="btn sm" data-reparse title="Заново расшифровать pcap и обновить базу" ${rec.has_pcap === false ? "disabled" : ""}>Переразобрать</button><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
       <div class="bd"><div class="filelist">
         ${rec.tables.map((t) => `<div class="file"><span>▤</span><span class="nm">таблицы\\${esc(t)}</span><span class="sz">таблица</span></div>`).join("")}
         ${rec.has_chat ? `<div class="file"><span>▤</span><span class="nm">чат_весь.csv</span><span class="sz">чат</span></div>` : ""}

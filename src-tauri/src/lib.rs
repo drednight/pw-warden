@@ -180,7 +180,7 @@ fn recording_decoded(dir: &Path) -> bool {
 }
 
 /// Готов ли pcap к расшифровке: не пустой и не менялся последние 3 секунды.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PcapCheck {
     Ready,
     Busy,
@@ -377,6 +377,93 @@ fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> 
     });
     out.dedup_by(|a, b| a.path == b.path);
     Ok(out)
+}
+
+/// Подробная проверка папки записи: pcap, ключи, разбор и база.
+#[tauri::command]
+fn recording_check(state: tauri::State<DbState>, path: String) -> Result<TableData, String> {
+    let dir = resolve_session(&path)?;
+    let pcap = pcap_in(&dir);
+    let check = pcap.as_ref().map(|p| pcap_check(p));
+    let pcap_text = match (&pcap, check) {
+        (Some(p), Some(PcapCheck::Ready)) => {
+            let mb = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) as f64 / 1024.0 / 1024.0;
+            format!("готов · {mb:.1} МБ")
+        }
+        (Some(_), Some(PcapCheck::Busy)) => "ещё копируется".into(),
+        (Some(_), Some(PcapCheck::Empty)) => "пустой или недоступен".into(),
+        (Some(p), None) => p.display().to_string(),
+        (None, _) => "нет pcap/pcapng".into(),
+    };
+    let local_keys = dir.join("ключи.txt").is_file()
+        || override_session_dir(&dir).join("ключи.txt").is_file();
+    let global_keys = paths::keys_path()
+        .metadata()
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    let decoded = recording_decoded(&dir);
+    let tables = std::fs::read_dir(dir.join("таблицы"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".csv"))
+                .count()
+        })
+        .unwrap_or(0);
+    let chat = dir.join("чат_весь.csv").exists()
+        || override_session_dir(&dir).join("чат_весь.csv").exists();
+    let error = recording_error(&dir);
+    let in_db = {
+        let mut db = state.0.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        db.session_paths()?.contains(&dir.display().to_string())
+    };
+    let total = if pcap.is_none() {
+        "нет файла записи".to_string()
+    } else if check == Some(PcapCheck::Busy) {
+        "ещё копируется — подождать".to_string()
+    } else if check == Some(PcapCheck::Empty) {
+        "pcap пустой — разбор невозможен".to_string()
+    } else if !error.is_empty() {
+        format!("ошибка прошлого разбора: {error}")
+    } else if decoded {
+        "расшифрована".to_string()
+    } else {
+        "готова к расшифровке".to_string()
+    };
+    let rows = vec![
+        vec!["папка".into(), dir.display().to_string()],
+        vec!["pcap".into(), pcap_text],
+        vec![
+            "ключи.txt".into(),
+            if local_keys { "есть".into() } else { "нет".into() },
+        ],
+        vec![
+            "общие ключи".into(),
+            if global_keys { "есть".into() } else { "нет".into() },
+        ],
+        vec![
+            "расшифровка".into(),
+            if decoded { "есть".into() } else { "нет".into() },
+        ],
+        vec!["таблицы".into(), format!("{tables} CSV")],
+        vec![
+            "чат".into(),
+            if chat { "есть".into() } else { "нет".into() },
+        ],
+        vec![
+            "ошибка разбора".into(),
+            if error.is_empty() { "нет".into() } else { error },
+        ],
+        vec![
+            "в базе".into(),
+            if in_db { "да".into() } else { "нет".into() },
+        ],
+        vec!["итог".into(), total],
+    ];
+    Ok(TableData {
+        header: vec!["Проверка".into(), "Значение".into()],
+        rows,
+    })
 }
 
 /// Безопасное имя файла внутри папки: без переходов вверх по пути.
@@ -3039,7 +3126,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
