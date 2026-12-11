@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -30,6 +30,8 @@ interface State {
   tableFile?: string;
   grid?: TableData;
   chatRows?: TableData;
+  tableMergeAll?: boolean;
+  chatMergeAll?: boolean;
   channel: string;
   row?: number;
   focus: boolean;
@@ -388,6 +390,14 @@ export async function renderAnalysis(): Promise<PageResult> {
           void draw();
           return;
         }
+        if (t.closest("[data-table-merge]")) {
+          state.tableMergeAll = !state.tableMergeAll;
+          state.grid = undefined;
+          state.tableFile = undefined;
+          state.row = undefined;
+          void draw();
+          return;
+        }
         const tbl = t.closest<HTMLElement>("[data-table]");
         if (tbl) {
           state.tableFile = tbl.dataset.table;
@@ -504,6 +514,14 @@ export async function renderAnalysis(): Promise<PageResult> {
               const out = document.getElementById("gvg-history-status");
               if (out) out.textContent = "PDF не собран: " + String(e);
             });
+          return;
+        }
+        if (t.closest("[data-chat-merge]")) {
+          state.chatMergeAll = !state.chatMergeAll;
+          state.chatRows = undefined;
+          state.channel = "все";
+          state.row = undefined;
+          void draw();
           return;
         }
         const ch = t.closest<HTMLElement>("[data-channel]");
@@ -689,18 +707,29 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
 }
 
 async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
-  if (!rec.tables.length) {
+  const pool = s.tableMergeAll ? s.recs.filter((r) => !r.excluded && r.tables.length) : [rec];
+  const names = s.tableMergeAll
+    ? Array.from(new Set(pool.flatMap((r) => r.tables))).sort()
+    : rec.tables;
+  if (!names.length) {
     list.innerHTML = `<div class="head"><span class="t">Таблицы</span></div><div class="empty">таблиц нет</div>`;
     pane.innerHTML = `<div class="empty"><b>Таблицы не собраны</b>Разберите запись или откройте другую.</div>`;
     insp.innerHTML = "";
     return;
   }
-  if (!s.tableFile) s.tableFile = rec.tables[0];
-  list.innerHTML = `<div class="head"><span class="t">Таблицы · ${rec.tables.length}</span></div>` +
-    rec.tables.map((t) => `<div class="row ${t === s.tableFile ? "on" : ""}" data-table="${esc(t)}">
-      <div class="l1">${esc(t)}</div><div class="l2"><span>CSV из потока</span></div></div>`).join("");
-  if (!s.grid) s.grid = await table(rec.path, s.tableFile);
+  if (!s.tableFile || !names.includes(s.tableFile)) s.tableFile = names[0];
+  const count = (name: string) => pool.filter((r) => r.tables.includes(name)).length;
+  list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Таблицы · ${names.length}</span>
+      <button class="btn sm ${s.tableMergeAll ? "pri" : ""}" data-table-merge title="Показать таблицу из всех записей">Все записи</button></div>` +
+    names.map((t) => `<div class="row ${t === s.tableFile ? "on" : ""}" data-table="${esc(t)}">
+      <div class="l1">${esc(t)}</div><div class="l2"><span>${s.tableMergeAll ? `${count(t)} записей` : "CSV из потока"}</span></div></div>`).join("");
+  if (!s.grid) {
+    s.grid = s.tableMergeAll
+      ? await tableMany(pool.map((r) => r.path), s.tableFile)
+      : await table(rec.path, s.tableFile);
+  }
   const g = s.grid;
+  const editable = !s.tableMergeAll;
   const save = () => saveTable(rec.path, s.tableFile!, g.header, g.rows);
   let personaHtml = "";
   const drawInsp = () => {
@@ -708,7 +737,8 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
       <h3>Таблица</h3>
       <div class="kv"><span class="k">Файл</span><span class="v">${esc(s.tableFile ?? "")}</span>
         <span class="k">Строк</span><span class="v">${g.rows.length}</span>
-        <span class="k">Колонок</span><span class="v">${g.header.length}</span></div>
+        <span class="k">Колонок</span><span class="v">${g.header.length}</span>
+        <span class="k">Режим</span><span class="v">${s.tableMergeAll ? `все записи (${pool.length})` : "одна запись"}</span></div>
       ${s.row !== undefined && g.rows[s.row] ? `
         <div class="mini"><div class="t">Строка ${s.row + 1}</div>
           ${g.header.map((h, i) => `<div class="row"><span>${esc(h)}</span><b>${esc(g.rows[s.row!][i] ?? "")}</b></div>`).join("")}
@@ -744,18 +774,22 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
     drawInsp();
   };
   pane.innerHTML = `<div class="card" style="margin:0"><div data-gridbox="tables"></div>
-    <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>строка: подробности справа</span></div></div>`;
+    <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>${s.tableMergeAll ? `объединено записей: ${pool.length}` : "строка: подробности справа"}</span></div></div>`;
   mountGrid(pane, "tables", g.header, g.rows, {
     selected: s.row ?? -1,
     onSelect: (i) => { s.row = i; personaHtml = ""; drawInsp(); void loadPersona(i); },
-    onEditCell: async () => { await save(); },
-    onDeleteRow: async (i) => {
-      g.rows.splice(i, 1);
-      s.row = undefined;
-      personaHtml = "";
-      await save();
-      await drawTables(s, rec, list, pane, insp);
-    },
+    ...(editable
+      ? {
+          onEditCell: async () => { await save(); },
+          onDeleteRow: async (i: number) => {
+            g.rows.splice(i, 1);
+            s.row = undefined;
+            personaHtml = "";
+            await save();
+            await drawTables(s, rec, list, pane, insp);
+          },
+        }
+      : {}),
   });
   drawInsp();
 }
@@ -818,11 +852,15 @@ async function drawNewInfo(
 }
 
 async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
-  if (!s.chatRows) s.chatRows = await chat(rec.path);
+  const pool = s.chatMergeAll ? s.recs.filter((r) => !r.excluded) : [rec];
+  if (!s.chatRows) {
+    s.chatRows = s.chatMergeAll ? await chatMany(pool.map((r) => r.path)) : await chat(rec.path);
+  }
   const c = s.chatRows;
   await loadSmileys();
   const channels = [...new Set(c.rows.map((r) => r[2]).filter(Boolean))];
-  list.innerHTML = `<div class="head"><span class="t">Каналы</span></div>
+  list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">${s.chatMergeAll ? "Чат · все записи" : "Каналы"}</span>
+      <button class="btn sm ${s.chatMergeAll ? "pri" : ""}" data-chat-merge title="Собрать чат из всех записей">Все записи</button></div>
     <div class="row ${s.channel === "все" ? "on" : ""}" data-channel="все"><div class="l1">Все каналы</div></div>` +
     channels.map((ch) => `<div class="row ${s.channel === ch ? "on" : ""}" data-channel="${esc(ch)}">
       <div class="l1">Канал ${esc(ch)}</div><div class="l2"><span>${c.rows.filter((r) => r[2] === ch).length} сообщений</span></div></div>`).join("");
@@ -857,21 +895,26 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
       : `<div class="muted" style="font-size:12px">Автор ${id} в базе не найден.</div>`;
     drawInsp();
   };
+  const editable = !s.chatMergeAll;
   pane.innerHTML = `
-    <div class="card" style="margin:0"><div class="hd"><span class="t">Чат</span><span class="right"><span class="chip">${rows.length}</span></span></div>
+    <div class="card" style="margin:0"><div class="hd"><span class="t">Чат${s.chatMergeAll ? " · все записи" : ""}</span><span class="right"><span class="chip">${rows.length}</span></span></div>
       <div data-gridbox="chat"></div></div>`;
   mountGrid(pane, "chat", c.header, rows, {
     selected: s.row ?? -1,
     rowClass: (_i, r) =>
       s.myNick && (r[5] ?? "").toLowerCase() === s.myNick.toLowerCase() ? "mine" : "",
     onSelect: (i) => { s.row = i; chatPersona = ""; drawInsp(); void loadChatPersona(i); },
-    onEditCell: async () => { await saveChat(rec.path, c.header, c.rows); },
-    onDeleteRow: async (i) => {
-      c.rows.splice(indexes[i], 1);
-      s.row = undefined;
-      await saveChat(rec.path, c.header, c.rows);
-      await drawChat(s, rec, list, pane, insp);
-    },
+    ...(editable
+      ? {
+          onEditCell: async () => { await saveChat(rec.path, c.header, c.rows); },
+          onDeleteRow: async (i: number) => {
+            c.rows.splice(indexes[i], 1);
+            s.row = undefined;
+            await saveChat(rec.path, c.header, c.rows);
+            await drawChat(s, rec, list, pane, insp);
+          },
+        }
+      : {}),
   });
   drawInsp();
 }

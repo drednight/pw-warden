@@ -339,6 +339,152 @@ fn chat(session: String) -> Result<TableData, String> {
     Ok(TableData { header, rows })
 }
 
+/// Слить таблицы нескольких записей по первому столбцу (обычно ID).
+///
+/// Порядок записей задаёт приоритет: первая запись считается самой свежей,
+/// более старые только заполняют пустые ячейки. Так объединение не теряет
+/// известные значения и не перезаписывает новое старым.
+fn merge_table_data(items: Vec<TableData>) -> TableData {
+    let mut header: Vec<String> = Vec::new();
+    for t in &items {
+        for h in &t.header {
+            if !header.iter().any(|x| x == h) {
+                header.push(h.clone());
+            }
+        }
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+    for t in items {
+        // Сливаем по ID только там, где он действительно есть в заголовке.
+        // У событий и дипломатии ID нет: там склеиваем лишь полностью
+        // одинаковые строки, иначе разные события одного персонажа слиплись бы.
+        let key_idx = t
+            .header
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case("id"));
+        let map: Vec<Option<usize>> = header
+            .iter()
+            .map(|h| t.header.iter().position(|x| x == h))
+            .collect();
+        for r in t.rows {
+            let row = map
+                .iter()
+                .map(|i| match i {
+                    Some(i) => r.get(*i).map(|s| s.to_string()).unwrap_or_default(),
+                    None => String::new(),
+                })
+                .collect::<Vec<_>>();
+            let key = key_idx
+                .and_then(|i| r.get(i).cloned())
+                .unwrap_or_default();
+            if key.is_empty() {
+                if seen.insert(row.clone()) {
+                    rows.push(row);
+                }
+                continue;
+            }
+            if let Some(&ri) = index.get(&key) {
+                for (i, v) in row.iter().enumerate() {
+                    if rows[ri][i].is_empty() && !v.is_empty() {
+                        rows[ri][i] = v.clone();
+                    }
+                }
+                continue;
+            }
+            index.insert(key, rows.len());
+            rows.push(row);
+        }
+    }
+    TableData { header, rows }
+}
+
+/// Таблица с одним именем из нескольких записей (`entities.csv` и т.п.).
+#[tauri::command]
+fn table_many(sessions: Vec<String>, name: String) -> Result<TableData, String> {
+    safe_name(&name)?;
+    let mut items = Vec::new();
+    for session in &sessions {
+        let dir = resolve_session(session)?;
+        let path = with_override(&dir, &Path::new("таблицы").join(&name));
+        if !path.is_file() {
+            continue;
+        }
+        let (header, rows) = read_csv(&path)?;
+        items.push(TableData { header, rows });
+    }
+    Ok(merge_table_data(items))
+}
+
+/// Чат нескольких записей.
+///
+/// В конец каждой строки добавляется «Запись»; строки сортируются по началу
+/// записи плюс смещение из `чат_весь.csv`. Одинаковые реплики из разных
+/// записей не склеиваются: у них разные источники, и пользователь должен
+/// видеть, что запись пересекалась с другой.
+#[tauri::command]
+fn chat_many(sessions: Vec<String>) -> Result<TableData, String> {
+    let mut sources: Vec<(String, i64, TableData)> = Vec::new();
+    for session in &sessions {
+        let dir = resolve_session(session)?;
+        let path = with_override(&dir, Path::new("чат_весь.csv"));
+        if !path.is_file() {
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| session.clone());
+        let started = store::recording_started_at(&dir, &name);
+        let (header, rows) = read_csv(&path)?;
+        sources.push((name, started, TableData { header, rows }));
+    }
+    let mut header: Vec<String> = Vec::new();
+    for (_, _, t) in &sources {
+        for col in &t.header {
+            if !header.iter().any(|x| x == col) {
+                header.push(col.clone());
+            }
+        }
+    }
+    header.push("Запись".into());
+    let mut out: Vec<(f64, Vec<String>)> = Vec::new();
+    for (name, started, t) in sources {
+        let time_idx = t
+            .header
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case("время"))
+            .unwrap_or(0);
+        for r in t.rows {
+            let mut values = vec![String::new(); header.len()];
+            for (ci, col) in t.header.iter().enumerate() {
+                if let Some(dst) = header.iter().position(|x| x == col) {
+                    values[dst] = r.get(ci).cloned().unwrap_or_default();
+                }
+            }
+            let offset = r
+                .get(time_idx)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            // Если начало записи неизвестно, остаётся смещение: внутри одной
+            // записи порядок всё равно верный.
+            let abs = if started > 0 {
+                started as f64 + offset
+            } else {
+                offset
+            };
+            values[header.len() - 1] = name.clone();
+            out.push((abs, values));
+        }
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(TableData {
+        header,
+        rows: out.into_iter().map(|(_, r)| r).collect(),
+    })
+}
+
 /// Сохранить ручную правку таблицы записи (в `Данные\правки`).
 #[tauri::command]
 fn save_table(session: String, name: String, header: Vec<String>, rows: Vec<Vec<String>>) -> Result<(), String> {
@@ -2723,7 +2869,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -2983,6 +3129,75 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("не дала пакетов"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_tables_fills_gaps_without_overwriting() {
+        let fresh = TableData {
+            header: vec!["id".into(), "Ник".into(), "Клан".into()],
+            rows: vec![
+                vec!["1".into(), "Новый".into(), "".into()],
+                vec!["2".into(), "Второй".into(), "".into()],
+            ],
+        };
+        let old = TableData {
+            header: vec!["id".into(), "Ник".into(), "Клан".into(), "Уровень".into()],
+            rows: vec![
+                vec!["1".into(), "Старый".into(), "Клан".into(), "50".into()],
+                vec!["3".into(), "Третий".into(), "".into(), "40".into()],
+            ],
+        };
+        let merged = merge_table_data(vec![fresh, old]);
+        assert_eq!(
+            merged.header,
+            vec!["id", "Ник", "Клан", "Уровень"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(merged.rows.len(), 3);
+        assert_eq!(
+            merged.rows[0],
+            vec!["1", "Новый", "Клан", "50"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            merged.rows[1],
+            vec!["2", "Второй", "", ""]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            merged.rows[2],
+            vec!["3", "Третий", "", "40"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn merge_tables_uses_id_column_not_first() {
+        let fresh = TableData {
+            header: vec!["Сцена".into(), "ID".into(), "Название".into()],
+            rows: vec![vec!["1".into(), "6".into(), "Новое".into()]],
+        };
+        let old = TableData {
+            header: vec!["Сцена".into(), "ID".into(), "Название".into()],
+            rows: vec![
+                vec!["2".into(), "6".into(), "Старое".into()],
+                vec!["2".into(), "7".into(), "Другое".into()],
+            ],
+        };
+        let merged = merge_table_data(vec![fresh, old]);
+        assert_eq!(merged.rows.len(), 2);
+        // Сцена у свежей строки своя, название не перезаписано старым.
+        assert_eq!(merged.rows[0][0], "1");
+        assert_eq!(merged.rows[0][2], "Новое");
+        assert_eq!(merged.rows[1][1], "7");
     }
 
     #[test]

@@ -113,8 +113,19 @@ export async function table(session: string, name: string): Promise<TableData> {
   return invoke<TableData>("table", { session, name });
 }
 
+/** Таблица с одним именем, слитая из нескольких записей. */
+export async function tableMany(sessions: string[], name: string): Promise<TableData> {
+  if (!inTauri()) return name.startsWith("guilds") ? DEMO_GUILDS : DEMO_CLAN;
+  return invoke<TableData>("table_many", { sessions, name });
+}
+
 export async function chat(session: string): Promise<TableData> {
   return inTauri() ? invoke<TableData>("chat", { session }) : DEMO_CHAT;
+}
+
+/** Чат, слитый из нескольких записей, с колонкой «Запись». */
+export async function chatMany(sessions: string[]): Promise<TableData> {
+  return inTauri() ? invoke<TableData>("chat_many", { sessions }) : DEMO_CHAT;
 }
 
 export async function characters(): Promise<Character[]> {
