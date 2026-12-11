@@ -177,6 +177,31 @@ fn recording_decoded(dir: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// Готов ли pcap к расшифровке: не пустой и не менялся последние 3 секунды.
+#[derive(Debug, PartialEq, Eq)]
+enum PcapCheck {
+    Ready,
+    Busy,
+    Empty,
+}
+
+fn pcap_check(path: &Path) -> PcapCheck {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return PcapCheck::Empty;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return PcapCheck::Empty;
+    }
+    if let Ok(modified) = meta.modified() {
+        if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+            if age.as_secs() < 3 {
+                return PcapCheck::Busy;
+            }
+        }
+    }
+    PcapCheck::Ready
+}
+
 /// pcap/pcapng внутри папки записи: `запись.pcap`, иначе первый найденный.
 fn pcap_in(dir: &Path) -> Option<PathBuf> {
     let own = dir.join("запись.pcap");
@@ -1663,6 +1688,8 @@ fn decode_pending_inner(
 ) -> String {
     let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let mut skipped = 0usize;
+    let mut waiting = 0usize;
+    let mut errors = Vec::new();
     for dir in recording_folders() {
         let Some(pcap) = pcap_in(&dir) else {
             continue;
@@ -1672,11 +1699,21 @@ fn decode_pending_inner(
             continue;
         }
         let name = recording_label(&dir);
+        match pcap_check(&pcap) {
+            PcapCheck::Ready => {}
+            PcapCheck::Busy => {
+                waiting += 1;
+                continue;
+            }
+            PcapCheck::Empty => {
+                errors.push(format!("{name}: pcap пустой или недоступен"));
+                continue;
+            }
+        }
         jobs.push((dir, pcap, name));
     }
     let total = jobs.len();
     let mut done = 0usize;
-    let mut errors = Vec::new();
     emit_decode_progress(
         app,
         progress,
@@ -1754,7 +1791,11 @@ fn decode_pending_inner(
     let mut msg = if cancelled {
         format!("остановлено: расшифровано {done} из {total}")
     } else {
-        format!("расшифровано новых: {done}; уже было: {skipped}")
+        let mut msg = format!("расшифровано новых: {done}; уже было: {skipped}");
+        if waiting > 0 {
+            msg.push_str(&format!("; ещё копируются: {waiting}"));
+        }
+        msg
     };
     if !errors.is_empty() {
         msg.push_str(&format!("; ошибок: {}", errors.len()));
@@ -3223,6 +3264,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("не дала пакетов"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcap_check_rejects_empty_and_fresh_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-ready-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcap = dir.join("запись.pcap");
+        std::fs::write(&pcap, b"").unwrap();
+        assert_eq!(pcap_check(&pcap), PcapCheck::Empty);
+        std::fs::write(&pcap, b"data").unwrap();
+        assert_eq!(pcap_check(&pcap), PcapCheck::Busy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
