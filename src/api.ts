@@ -6,7 +6,7 @@
  * PWtool, чтобы вёрстку можно было проверять без запуска приложения.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { Character, Guild, GvgHistory, GvgReport, Recording, TableData, ZoneReport } from "./types";
+import type { Character, Guild, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -59,12 +59,27 @@ const DEMO_CHAT: TableData = {
 };
 
 const DEMO_CHARACTERS: Character[] = [
-  { id: 7584500, nick: "Angel_Fox", cls: "Друид", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "240", prev_nicks: [], clan_history: ["Eternals (1613)"] },
-  { id: 2082946116, nick: "Шaлyнишкa", cls: "Убийца", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "56", prev_nicks: [], clan_history: ["Eternals (1613)"] },
-  { id: 2072399923, nick: "Deplоre", cls: "Убийца", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "48", prev_nicks: [], clan_history: ["Eternals (1613)"] },
-  { id: 2081622497, nick: "Singulaг", cls: "Убийца", guild: "", guild_id: 0, level: "105", post: "", merit: "", prev_nicks: [], clan_history: [] },
-  { id: 2070239120, nick: "Somehalе", cls: "Жнец", guild: "Aura", guild_id: 93015, level: "105", post: "Рядовой", merit: "150", prev_nicks: ["Sоmehale"], clan_history: ["Aura (93015)"] },
-  { id: 13218705, nick: "oтБога", cls: "Шаман", guild: "Murr", guild_id: 6, level: "105", post: "Мастер", merit: "20", prev_nicks: [], clan_history: ["Murr (6)"] },
+  { id: 7584500, nick: "Angel_Fox", cls: "Друид", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "240", prev_nicks: [], class_history: ["Друид · 04.12.2026"], clan_history: ["Eternals (1613) · 04.12.2026"] },
+  { id: 2082946116, nick: "Шaлyнишкa", cls: "Убийца", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "56", prev_nicks: [], class_history: [], clan_history: ["Eternals (1613) · 06.12.2026"] },
+  { id: 2072399923, nick: "Deplоre", cls: "Убийца", guild: "Eternals", guild_id: 1613, level: "105", post: "Рядовой", merit: "48", prev_nicks: [], class_history: [], clan_history: ["Eternals (1613) · 07.12.2026"] },
+  { id: 2081622497, nick: "Singulaг", cls: "Убийца", guild: "", guild_id: 0, level: "105", post: "", merit: "", prev_nicks: [], class_history: [], clan_history: [] },
+  { id: 2070239120, nick: "Somehalе", cls: "Жнец", guild: "Aura", guild_id: 93015, level: "105", post: "Рядовой", merit: "150", prev_nicks: ["Sоmehale · 05.12.2026"], class_history: ["Убийца · 04.12.2026"], clan_history: ["Aura (93015) · 07.12.2026"] },
+  { id: 13218705, nick: "oтБога", cls: "Шаман", guild: "Murr", guild_id: 6, level: "105", post: "Мастер", merit: "20", prev_nicks: [], class_history: [], clan_history: ["Murr (6) · 09.12.2026"] },
+];
+
+const DEMO_MERIT: MeritPoint[] = [
+  { id: 4976, nick: "ТвояMамка", ts: 1796297029, merit: 191 },
+  { id: 4976, nick: "ТвояMамка", ts: 1796382806, merit: 210 },
+  { id: 4976, nick: "ТвояMамка", ts: 1796491057, merit: 228 },
+  { id: 31856, nick: "Рriorа", ts: 1796297029, merit: 64 },
+  { id: 31856, nick: "Рriorа", ts: 1796491057, merit: 80 },
+];
+
+const DEMO_UNITY: UnityPoint[] = [
+  { id: 1613, name: "Eternals", ts: 1796297029, unity: 29865 },
+  { id: 1613, name: "Eternals", ts: 1796491057, unity: 30120 },
+  { id: 93015, name: "Aura", ts: 1796297029, unity: 25406 },
+  { id: 93015, name: "Aura", ts: 1796491057, unity: 25510 },
 ];
 
 const DEMO_GUILD_LIST: Guild[] = [
@@ -77,6 +92,19 @@ const DEMO_GUILD_LIST: Guild[] = [
 
 export async function recordings(): Promise<Recording[]> {
   return inTauri() ? invoke<Recording[]>("recordings") : DEMO_RECORDINGS;
+}
+
+/** Дополнительные папки, которые приложение просматривает вместе с Данные\Записи. */
+export async function recordingDirs(): Promise<string[]> {
+  return inTauri() ? invoke<string[]>("recording_dirs") : [];
+}
+
+export async function addRecordingDir(dir: string): Promise<string[]> {
+  return invoke<string[]>("recording_dir_add", { dir });
+}
+
+export async function removeRecordingDir(dir: string): Promise<string[]> {
+  return invoke<string[]>("recording_dir_remove", { dir });
 }
 
 export async function table(session: string, name: string): Promise<TableData> {
@@ -96,10 +124,53 @@ export async function guilds(): Promise<Guild[]> {
   return inTauri() ? invoke<Guild[]>("guilds") : DEMO_GUILD_LIST;
 }
 
+/** Доблесть состава клана по записям. */
+export async function meritClan(): Promise<MeritPoint[]> {
+  if (!inTauri()) return DEMO_MERIT;
+  return invoke<MeritPoint[]>("merit_clan");
+}
+
+/** Рейтинг единства гильдий по записям. */
+export async function meritUnity(): Promise<UnityPoint[]> {
+  if (!inTauri()) return DEMO_UNITY;
+  return invoke<UnityPoint[]>("merit_unity");
+}
+
+/** Что запись добавила к базе по сравнению с более ранними. */
+export async function newInfo(session: string): Promise<NewInfo> {
+  if (!inTauri()) {
+    return {
+      characters: { header: [], rows: [] },
+      guilds: { header: [], rows: [] },
+      names: { header: [], rows: [] },
+      classes: { header: [], rows: [] },
+      clans: { header: [], rows: [] },
+      changes: { header: [], rows: [] },
+      note: "новая информация доступна только в приложении PW Warden",
+    };
+  }
+  return invoke<NewInfo>("new_info", { session });
+}
+
+/** Есть ли права администратора (нужны для записи трафика). */
+export async function isAdmin(): Promise<boolean> {
+  return inTauri() ? invoke<boolean>("is_admin") : false;
+}
+
 /** Выбрать папку проводником (только в приложении). */
 export async function pickFolder(start?: string): Promise<string | null> {
   if (!inTauri()) return null;
   return invoke<string | null>("pick_folder", { start: start ?? null });
+}
+
+/** Открыть папку записи в проводнике. */
+export async function openFolder(path: string): Promise<void> {
+  await invoke("open_folder", { path });
+}
+
+/** Учитывать запись в базе или исключить её. */
+export async function setRecordingExcluded(path: string, excluded: boolean): Promise<string> {
+  return invoke<string>("set_recording_excluded", { path, excluded });
 }
 
 /** Выбрать файлы проводником (только в приложении). */
@@ -112,6 +183,12 @@ export async function pickFiles(filters: string[]): Promise<string[]> {
 export async function importKeys(path: string): Promise<string> {
   if (!inTauri()) return "импорт ключей доступен только в приложении PW Warden";
   return invoke<string>("import_keys", { path });
+}
+
+/** Найти ключи во всех записях (или в указанной папке) по рукопожатию. */
+export async function deriveKeys(dir?: string): Promise<string> {
+  if (!inTauri()) return "поиск ключей доступен только в приложении PW Warden";
+  return invoke<string>("derive_keys", { dir: dir ?? null });
 }
 
 /** Одноразово перенести старые ключи и CSV-базу PWtool в «Данные». */
@@ -144,10 +221,22 @@ export async function gvgReport(session: string): Promise<GvgReport> {
   return invoke<GvgReport>("gvg_report", { session });
 }
 
+/** Отчёт ГВГ по выбранным записям без двойного счёта. */
+export async function gvgReportMany(sessions: string[]): Promise<GvgReport> {
+  if (!inTauri()) return { session: "объединённый", events: [], summary: { dragons: [], clans: [] }, note: "только в приложении" };
+  return invoke<GvgReport>("gvg_report_many", { sessions });
+}
+
 /** Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`. */
 export async function gvgExport(session: string): Promise<string[]> {
   if (!inTauri()) return [];
   return invoke<string[]>("gvg_export", { session });
+}
+
+/** Выгрузить объединённый разбор выбранных записей. */
+export async function gvgExportMany(sessions: string[]): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("gvg_export_many", { sessions });
 }
 
 /** Собрать PDF-разбор ГВГ (скрипт, при неудаче — HTML-резерв). */
@@ -183,6 +272,12 @@ export async function zoneReport(session: string): Promise<ZoneReport> {
 export async function gvgHistory(): Promise<GvgHistory> {
   if (!inTauri()) return { entries: [], summary: { dragons: [], clans: [] }, sessions: 0, dragons: 0, note: "история ГВГ доступна только в приложении PW Warden" };
   return invoke<GvgHistory>("gvg_history");
+}
+
+/** История ГВГ по выбранным записям без двойного счёта. */
+export async function gvgHistoryMany(sessions: string[]): Promise<GvgHistory> {
+  if (!inTauri()) return { entries: [], summary: { dragons: [], clans: [] }, sessions: 0, dragons: 0, note: "только в приложении" };
+  return invoke<GvgHistory>("gvg_history_many", { sessions });
 }
 
 /** Выгрузить историю ГВГ в CSV. */
@@ -314,11 +409,15 @@ export interface CaptureStatus {
   packets: number;
   bytes: number;
   seconds: number;
+  /** 1 — рукопожатие поймано, 0 — нет. */
+  handshakes: number;
+  /** Сколько ключей выведено из pcap. */
+  keys: number;
 }
 
 /** Текущее состояние записи. */
 export async function captureStatus(): Promise<CaptureStatus> {
-  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, seconds: 0 };
+  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, seconds: 0, handshakes: 0, keys: 0 };
   return invoke<CaptureStatus>("capture_status");
 }
 
@@ -333,7 +432,7 @@ export async function playerLines(nick: string): Promise<TableData> {
 
 /** Стандартная папка новых записей. */
 export async function defaultCaptureDir(): Promise<string> {
-  return inTauri() ? invoke<string>("default_capture_dir") : "C:\\Projects\\Клан-доблесть\\PW-Warden\\Запись";
+  return inTauri() ? invoke<string>("default_capture_dir") : "C:\\Projects\\Клан-доблесть\\PW-Warden\\Данные\\Записи\\Мои";
 }
 
 /** Удалить запись: папка уезжает в «_Удалённые» и возвращается вручную. */

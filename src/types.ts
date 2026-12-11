@@ -3,6 +3,8 @@
 export interface Recording {
   name: string;
   path: string;
+  /** Полный путь к pcap/pcapng (для сторонних папок имя может быть любым). */
+  pcap?: string;
   size: number;
   decoded: boolean;
   tables: string[];
@@ -11,6 +13,10 @@ export interface Recording {
   modified?: number;
   /** Точное начало записи (Unix-секунды); 0 — неизвестно. */
   started?: number;
+  /** Запись исключена из базы, но остаётся на диске. */
+  excluded?: boolean;
+  /** Запись из папки присланных. */
+  incoming?: boolean;
 }
 
 export interface TableData {
@@ -29,7 +35,9 @@ export interface Character {
   merit: string;
   /** Другие ники этого же ID, встреченные в записях. */
   prev_nicks: string[];
-  /** Гильдии, в которых персонаж встречался: «Название (ID)». */
+  /** Классы, в которых персонаж встречался, с датами. */
+  class_history: string[];
+  /** Гильдии, в которых персонаж встречался: «Название (ID) · дата». */
   clan_history: string[];
 }
 
@@ -40,6 +48,33 @@ export interface Guild {
   unity: number;
   rank: number;
   master: number;
+}
+
+/** Доблесть персонажа в записи. */
+export interface MeritPoint {
+  id: number;
+  nick: string;
+  ts: number;
+  merit: number;
+}
+
+/** Рейтинг единства гильдии в записи. */
+export interface UnityPoint {
+  id: number;
+  name: string;
+  ts: number;
+  unity: number;
+}
+
+/** Что новая запись добавила к базе. */
+export interface NewInfo {
+  characters: TableData;
+  guilds: TableData;
+  names: TableData;
+  classes: TableData;
+  clans: TableData;
+  changes: TableData;
+  note: string;
 }
 
 export interface PageResult {

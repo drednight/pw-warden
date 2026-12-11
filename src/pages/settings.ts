@@ -25,8 +25,9 @@ export function renderSettings(): PageResult {
       </div></div>
       <div class="card"><div class="hd"><span class="t">Пути и данные</span></div><div class="bd">
         <div class="kv">
-          <span class="k">Записи</span><span class="v">Запись</span>
-          <span class="k">Таблицы</span><span class="v">Запись\\&lt;дата&gt;\\таблицы</span>
+          <span class="k">Мои записи</span><span class="v">Данные\\Записи\\Мои</span>
+          <span class="k">Присланные</span><span class="v">Данные\\Записи\\Присланные</span>
+          <span class="k">Таблицы</span><span class="v">Данные\\Записи\\Мои\\&lt;дата&gt;\\таблицы</span>
           <span class="k">Ключи</span><span class="v">Данные\\ключи\\keys.txt</span>
           <span class="k">База</span><span class="v">Данные\\pwwarden.db</span>
           <span class="k">PWtool</span><span class="v">только импорт, чтение</span>

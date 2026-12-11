@@ -9,6 +9,8 @@ pub struct Settings {
     pub my_nick: String,
     /// Автоматически разбирать запись после остановки.
     pub auto_decode: bool,
+    /// Дополнительные папки с записями (например, старый PWtool).
+    pub recording_dirs: Vec<String>,
 }
 
 impl Settings {
@@ -45,6 +47,7 @@ mod tests {
         let s = Settings {
             my_nick: "Тест".into(),
             auto_decode: true,
+            recording_dirs: vec![r"C:\Записи".into()],
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();

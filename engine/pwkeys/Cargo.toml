@@ -1,0 +1,12 @@
+[package]
+name = "pwkeys"
+version = "0.1.0"
+edition = "2021"
+description = "Вывод ключей сессии PW из рукопожатия в pcap"
+
+[lib]
+name = "pwkeys"
+path = "src/lib.rs"
+
+[dependencies]
+pwcap = { package = "pw-capture", path = "../pwcap" }

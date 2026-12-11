@@ -480,6 +480,25 @@ fn parse_diplomacy(b: &[u8], p: &Pkt, out: &mut Table, guilds: &BTreeMap<u32, St
 
 // ─────────────────────────────── общий разбор ───────────────────────────────
 
+/// Карточки игроков 30504: ID персонажа и ID гильдии (хвост −4).
+fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table) {
+    if p.opcode != 30504 || b.len() < 8 {
+        return;
+    }
+    let Some(id) = be32(b, 4) else { return };
+    let Some(guild) = be32(b, b.len() - 4) else { return };
+    if id == 0 {
+        return;
+    }
+    let mut cells = Vec::new();
+    cells.push(cell_num(id as u64, id.to_string(), p.body + 4, 4));
+    cells.push(cell_num(guild as u64, guild.to_string(), p.body + b.len() - 4, 4));
+    out.rows.push(Row {
+        cells,
+        packet_offset: p.offset,
+    });
+}
+
 /// Извлечь все таблицы из плоского списка пакетов.
 pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
     let mut entities = Table::new(
@@ -515,6 +534,7 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
         "diplomacy",
         &["смещение", "номер", "вид", "значение", "гильдия"],
     );
+    let mut cards = Table::new("cards", &["id", "Гильдия"]);
 
     parse_all(
         s2c,
@@ -541,11 +561,15 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
             let body = &s2c[p.body..p.body + p.len];
             parse_diplomacy(body, p, &mut dip, &guild_names);
         }
+        if p.opcode == 30504 {
+            let body = &s2c[p.body..p.body + p.len];
+            parse_cards(body, p, &mut cards);
+        }
     }
     let role_clan = role_clan(&rf, &guild_names);
 
     vec![
-        entities, classes, clan, guilds, rf, role_clan, events, dip,
+        entities, classes, clan, guilds, rf, role_clan, events, dip, cards,
     ]
 }
 

@@ -1,5 +1,5 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
-import { characters, deleteCharacter, deleteGuild, guilds, hiddenEntities, myClan, observations, playerLines, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
+import { characters, deleteCharacter, deleteGuild, guilds, hiddenEntities, myClan, playerLines, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
 import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc } from "../util";
@@ -30,9 +30,8 @@ export async function renderBase(): Promise<PageResult> {
   const byId = new Map(chars.map((c) => [c.id, c]));
   return {
     html: `
-      <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений</span></div>
-      <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button><button data-btab="hidden">Скрытые</button>
-        <span style="flex:1"></span><button data-focus title="Скрыть карточку">⇔ во всю ширину</button></div>
+      <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений</span><span style="flex:1"></span><button data-focus title="Скрыть карточку">⇔ во всю ширину</button></div>
+      <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button><button data-btab="hidden">Скрытые</button></div>
       <div class="ws">
         <div class="pane" id="b-pane" style="flex:1;min-width:0"></div>
         <aside class="inspector" id="b-insp"></aside>
@@ -41,22 +40,6 @@ export async function renderBase(): Promise<PageResult> {
       const state: State = { tab: "chars", sel: 0, card: 0, focus: false, mineName: "", mineCount: 0 };
       const chats = new Map<number, TableData>();
       const insp = () => root.querySelector<HTMLElement>("#b-insp")!;
-      const bindProv = (el: HTMLElement) => {
-        el.querySelectorAll<HTMLElement>("[data-prov]").forEach((b) => {
-          b.onclick = async () => {
-            const [entity, key] = (b.dataset.prov ?? "").split(":");
-            const box = el.querySelector<HTMLElement>("[data-prov-box]");
-            if (!box || !entity || !key) return;
-            box.innerHTML = `<div class="muted" style="font-size:12px">читаю…</div>`;
-            const data = await observations(entity, key);
-            box.innerHTML = data.rows.length
-              ? `<div class="mini"><div class="t">Откуда значение</div><div class="scrolly" style="max-height:180px">
-                  ${data.rows.map((r) => `<div class="row"><span>${esc(r[1])}</span><b>${esc(r[2])}</b><span class="muted" style="font-size:10px">${esc(r[6])} · пакет ${esc(r[3])} · ${esc(r[4])}</span></div>`).join("")}
-                </div></div>`
-              : `<div class="muted" style="font-size:12px">Наблюдений нет.</div>`;
-          };
-        });
-      };
       const drawInspector = async () => {
         const el = insp();
         if (state.tab === "chars") {
@@ -64,11 +47,9 @@ export async function renderBase(): Promise<PageResult> {
           if (!c) { el.innerHTML = ""; return; }
           if (state.card === 2 && !chats.has(c.id)) chats.set(c.id, await playerLines(c.nick));
           el.innerHTML = cardHtml(c, state.card, chats.get(c.id), classIcons, icons);
-          bindProv(el);
         } else if (state.tab === "guilds") {
           const g = guildList[state.sel];
           el.innerHTML = g ? guildCard(g, icons, byId) : "";
-          bindProv(el);
         } else if (state.tab === "hidden") {
           el.innerHTML = `<h3>Скрытые строки</h3><div class="muted" style="font-size:12px">Строки, убранные из «Базы». Их можно вернуть кнопкой в списке.</div>`;
         } else {
@@ -89,11 +70,44 @@ export async function renderBase(): Promise<PageResult> {
         if (state.tab === "chars") {
           pane.innerHTML = `<div data-gridbox="base-chars"></div>`;
           mountGrid(pane, "base-chars",
-            ["ID", "Ник", "Класс", "Уровень", "ID клана", "Иконка", "Название клана", "Должность"],
-            chars.map((x) => [String(x.id), x.nick, x.cls, x.level, String(x.guild_id || ""), iconCell(x.guild_id, icons), x.guild, x.post]),
+            ["ID", "Ник", "Класс", "Уровень", "ID клана", "Иконка", "Название клана", "Должность", "Предыдущий ник", "Предыдущий класс", "Предыдущий клан"],
+            chars.map((x) => [String(x.id), x.nick, x.cls, x.level, String(x.guild_id || ""), iconCell(x.guild_id, icons), x.guild, x.post, x.prev_nicks.join("; "), x.class_history.join("; "), x.clan_history.join("; ")]),
             {
               selected: state.sel,
-              noEdit: [0, 5],
+              noEdit: [0, 5, 8, 9, 10],
+              noFilter: [8, 9, 10],
+              defaultWrap: true,
+              selectFilters: {
+                2: {
+                  options: [
+                    { label: "Все", value: "" },
+                    ...Object.keys(CLASS_COLOR).map((c) => ({ label: c, value: c })),
+                    { label: "Класс не определён", value: "__none" },
+                  ],
+                  match: (cell, v) => (v === "__none" ? !cell.trim() : cell === v),
+                },
+                5: {
+                  options: [
+                    { label: "Все", value: "" },
+                    { label: "Есть иконка", value: "__yes" },
+                    { label: "Нет иконки", value: "__no" },
+                  ],
+                  match: (cell, v) =>
+                    v === "__yes" ? cell.startsWith("\u0001") : v === "__no" ? !cell.startsWith("\u0001") : true,
+                },
+                7: {
+                  options: [
+                    { label: "Все", value: "" },
+                    { label: "Рядовой", value: "Рядовой" },
+                    { label: "Капитан", value: "Капитан" },
+                    { label: "Майор", value: "Майор" },
+                    { label: "Маршал", value: "Маршал" },
+                    { label: "Мастер", value: "Мастер" },
+                    { label: "Без должности", value: "__none" },
+                  ],
+                  match: (cell, v) => (v === "__none" ? !cell.trim() : cell === v),
+                },
+              },
               onSelect: (i) => { state.sel = i; state.card = 0; void drawInspector(); },
               onEditCell: async (row, col, value) => {
                 const c = chars[row];
@@ -125,6 +139,7 @@ export async function renderBase(): Promise<PageResult> {
             {
               selected: state.sel,
               noEdit: [0, 1],
+              defaultWrap: true,
               onSelect: (i) => { state.sel = i; void drawInspector(); },
               onEditCell: async (row, col, value) => {
                 const g = guildList[row];
@@ -180,6 +195,7 @@ export async function renderBase(): Promise<PageResult> {
             : `<div class="empty"><b>Список клана не найден</b>В записях нет таблицы clan.csv.</div>`;
           if (roster.header.length) {
             mountGrid(pane, "my-clan", roster.header, roster.rows, {
+              defaultWrap: true,
               onEditCell: async () => { await saveMyClan(roster.header, roster.rows); },
               onDeleteRow: async (i) => {
                 roster.rows.splice(i, 1);
@@ -260,13 +276,12 @@ function cardHtml(
        <span class="k">Клан</span><span class="v">${clanLine(c, icons)}</span>
        <span class="k">Должность</span><span class="v">${esc(c.post) || "—"}</span>
      </div>
-     <div class="mini"><div class="t">Клан</div>
-       <div class="row"><span>Сейчас</span><b>${esc(c.guild || "неизвестно")}${c.guild_id ? " (" + c.guild_id + ")" : ""}</b></div>
-       ${c.clan_history.length > 1 ? `<div class="row"><span>Были</span><b>${c.clan_history.filter((g) => g !== `${c.guild} (${c.guild_id})`).map(esc).join(", ")}</b></div>` : ""}
-       ${c.prev_nicks.length ? `<div class="row"><span>Бывшие ники</span><b>${c.prev_nicks.map(esc).join(", ")}</b></div>` : ""}
-     </div>
-      <button class="btn sm" data-prov="character:${c.id}" style="margin-top:8px">Откуда значение</button>
-      <div data-prov-box></div>`,
+     <div class="mini"><div class="t">История</div>
+       <div class="row"><span>Клан сейчас</span><b>${esc(c.guild || "неизвестно")}${c.guild_id ? " (" + c.guild_id + ")" : ""}</b></div>
+       ${c.clan_history.length ? `<div class="row"><span>Предыдущие кланы</span><b>${c.clan_history.map(esc).join("; ")}</b></div>` : ""}
+       ${c.class_history.length ? `<div class="row"><span>Предыдущие классы</span><b>${c.class_history.map(esc).join("; ")}</b></div>` : ""}
+       ${c.prev_nicks.length ? `<div class="row"><span>Предыдущие ники</span><b>${c.prev_nicks.map(esc).join("; ")}</b></div>` : ""}
+     </div>`,
     `<div class="empty" style="padding:18px"><b>Предметы</b><span class="muted" style="font-size:12px">Здесь появятся предметы персонажа, когда ядро будет отдавать инвентарь.</span></div>`,
     chat && chat.rows.length
       ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
@@ -296,7 +311,5 @@ function guildCard(g: Guild, icons: Record<string, string[]>, byId: Map<number, 
     <div class="mini"><div class="t">Иконки</div><div class="row"><span>Атлас</span><b>iconlist_guild.dds</b></div>
       <div class="row"><span>Кадры</span><b>${variant || "нет"}</b></div>
       ${gallery ? `<div class="row"><span>Варианты</span><span>${gallery}</span></div>` : ""}
-      <div class="row"><span>Какой выбирает клиент</span><b>не установлено</b></div></div>
-    <button class="btn sm" data-prov="guild:${g.id}" style="margin-top:8px">Откуда значение</button>
-    <div data-prov-box></div>`;
+      <div class="row"><span>Какой выбирает клиент</span><b>не установлено</b></div></div>`;
 }

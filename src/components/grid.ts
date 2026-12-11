@@ -13,6 +13,13 @@ interface Prefs {
   action?: Action;
 }
 
+/** Выпадающий фильтр по колонке. */
+export interface SelectFilter {
+  options: { label: string; value: string }[];
+  /** Своя проверка значения (по умолчанию точное совпадение). */
+  match?: (cell: string, value: string) => boolean;
+}
+
 /** Необязательные возможности таблицы. */
 export interface GridOptions {
   onSelect?: (index: number) => void;
@@ -21,6 +28,10 @@ export interface GridOptions {
   noFilter?: number[];
   /** Колонки, которые нельзя править вручную. */
   noEdit?: number[];
+  /** Фильтры-списки вместо текстового поля. */
+  selectFilters?: Record<number, SelectFilter>;
+  /** Включать перенос строк по умолчанию. */
+  defaultWrap?: boolean;
   onEditCell?: (row: number, col: number, value: string) => void | Promise<void>;
   onDeleteRow?: (row: number) => void | Promise<void>;
   /** CSS-класс строки (например, подсветка своих сообщений). */
@@ -31,14 +42,14 @@ type Action = "view" | "copy" | "edit" | "delete";
 
 const KEY = (id: string) => `pwgrid:${id}`;
 
-function loadPrefs(id: string): Prefs {
+function loadPrefs(id: string, defaultWrap = false): Prefs {
   try {
     const raw = localStorage.getItem(KEY(id));
-    if (raw) return { hidden: [], wrap: false, dense: false, widths: {}, ...JSON.parse(raw) };
+    if (raw) return { hidden: [], wrap: defaultWrap, dense: false, widths: {}, ...JSON.parse(raw) };
   } catch {
     /* повреждённые настройки просто сбрасываются */
   }
-  return { hidden: [], wrap: false, dense: false, widths: {} };
+  return { hidden: [], wrap: defaultWrap, dense: false, widths: {} };
 }
 
 function savePrefs(id: string, p: Prefs): void {
@@ -97,6 +108,7 @@ function tableHtml(
   selected: number,
   p: Prefs,
   noFilter: number[],
+  selectFilters: Record<number, SelectFilter>,
   rowClass?: (index: number, row: string[]) => string,
 ): string {
   const cls = ["grid", "firstcol", p.wrap ? "wrap" : "", p.dense ? "dense" : "", Object.keys(p.widths).length ? "sized" : ""]
@@ -122,7 +134,19 @@ function tableHtml(
           // Скрытая колонка убирает и ячейку фильтра, а колонка без фильтра
           // (ID) остаётся пустой: иначе вся строка фильтров съезжает влево.
           const skip = noFilter.includes(i) || isIdColumn(h);
-          return `<th class="${hidden ? "hid" : ""}">${hidden || skip ? "" : `<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`}</th>`;
+          const sel = selectFilters[i];
+          let control = "";
+          if (!hidden && !skip) {
+            control = sel
+              ? `<select data-filter="${i}">${sel.options
+                  .map(
+                    (o) =>
+                      `<option value="${esc(o.value)}"${(filters[i] ?? "") === o.value ? " selected" : ""}>${esc(o.label)}</option>`,
+                  )
+                  .join("")}</select>`
+              : `<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`;
+          }
+          return `<th class="${hidden ? "hid" : ""}">${control}</th>`;
         })
         .join("")}</tr>
     </thead>
@@ -168,8 +192,9 @@ export function mountGrid(
 ): void {
   const box = root.querySelector<HTMLElement>(`[data-gridbox="${id}"]`);
   if (!box) return;
-  const prefs = loadPrefs(id);
+  const prefs = loadPrefs(id, opts.defaultWrap);
   const noFilter = opts.noFilter ?? [];
+  const selectFilters = opts.selectFilters ?? {};
   let sel = opts.selected ?? -1;
   let query = "";
   let filters: Record<number, string> = {};
@@ -186,14 +211,20 @@ export function mountGrid(
         const r = rows[i];
         return (
           r.join(" ").toLowerCase().includes(query) &&
-          Object.entries(filters).every(([ci, v]) => !v || (r[Number(ci)] ?? "").toLowerCase().includes(v))
+          Object.entries(filters).every(([ci, v]) => {
+            if (!v) return true;
+            const cell = r[Number(ci)] ?? "";
+            const sel = selectFilters[Number(ci)];
+            if (!sel) return cell.toLowerCase().includes(v);
+            return sel.match ? sel.match(cell, v) : cell === v;
+          })
         );
       });
 
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
   const draw = () => {
-    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, rows, filters, sel, prefs, noFilter, opts.rowClass);
+    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, rows, filters, sel, prefs, noFilter, selectFilters, opts.rowClass);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
@@ -238,11 +269,15 @@ export function mountGrid(
         applyFilters();
       };
     }
-    box.querySelectorAll<HTMLInputElement>("[data-filter]").forEach((f) => {
-      f.oninput = () => {
-        filters[Number(f.dataset.filter)] = f.value.trim().toLowerCase();
+    box.querySelectorAll<HTMLElement>("[data-filter]").forEach((f) => {
+      const i = Number(f.dataset.filter);
+      const apply = () => {
+        const v = (f as HTMLInputElement | HTMLSelectElement).value;
+        filters[i] = selectFilters[i] ? v : v.trim().toLowerCase();
         applyFilters();
       };
+      if (f.tagName === "SELECT") (f as HTMLSelectElement).onchange = apply;
+      else (f as HTMLInputElement).oninput = apply;
     });
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
     if (act) act.onchange = () => {

@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 0.1";
+pub const PARSER_VERSION: &str = "pw-warden-parse 0.2";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -110,7 +110,13 @@ fn read_stream(dir: &Path, name: &str) -> Vec<u8> {
         }
     }
     let plain = dir.join(format!("{name}_plain.bin"));
-    std::fs::read(plain).unwrap_or_default()
+    if let Ok(data) = std::fs::read(&plain) {
+        if !data.is_empty() {
+            return data;
+        }
+    }
+    // Поток, восстановленный по ключу из keys.txt.
+    std::fs::read(dir.join(format!("{name}_восстановленный.bin"))).unwrap_or_default()
 }
 
 fn streams_dir(session_dir: &Path) -> PathBuf {
@@ -132,6 +138,7 @@ fn clear_old_tables(tables_dir: &Path) {
         "role_clan.csv",
         "guild_events.csv",
         "diplomacy.csv",
+        "cards.csv",
     ] {
         let _ = std::fs::remove_file(tables_dir.join(name));
         let _ = std::fs::remove_file(tables_dir.join(name.replace(".csv", ".provenance.jsonl")));

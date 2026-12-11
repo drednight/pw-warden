@@ -1,9 +1,10 @@
 //! Пути приложения: свои данные, свои записи и старый PWtool только для импорта.
 //!
-//! Основное правило: PW Warden пишет только в `Данные` и `Запись`.
+//! Основное правило: PW Warden пишет только в `Данные` (там же `Данные\Записи`).
 //! Папка PWtool (`legacy_root`) используется исключительно на чтение —
 //! для одноразового импорта старых записей, ключей и базы.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Корень проекта: папка, в которой лежат `src-tauri`, `src`, `engine`.
@@ -29,11 +30,16 @@ pub fn data_root() -> PathBuf {
 
 /// Своя папка записей трафика.
 ///
-/// `PW_RECORDINGS` переопределяет путь. По умолчанию — `Запись` в корне проекта.
+/// `PW_RECORDINGS` переопределяет путь. По умолчанию — `Данные\Записи\Мои`.
 pub fn recordings_root() -> PathBuf {
     std::env::var_os("PW_RECORDINGS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| app_root().join("Запись"))
+        .unwrap_or_else(|| data_root().join("Записи").join("Мои"))
+}
+
+/// Папка для записей, присланных другими игроками.
+pub fn incoming_root() -> PathBuf {
+    data_root().join("Записи").join("Присланные")
 }
 
 /// Старая папка PWtool. Ищется по нескольким местам, но только на чтение.
@@ -84,7 +90,14 @@ pub fn all_recording_roots() -> Vec<PathBuf> {
 /// Старые записи PWtool уже перенесены как pcap; их таблицы читаются через
 /// `all_recording_roots`, но в списке они не дублируются.
 pub fn recording_roots() -> Vec<PathBuf> {
-    vec![recordings_root()]
+    let mut roots = vec![recordings_root(), incoming_root()];
+    for dir in crate::settings::Settings::load().recording_dirs {
+        let p = PathBuf::from(dir);
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
 }
 
 /// Свой файл базы SQLite.
@@ -144,11 +157,45 @@ pub fn migration_dir() -> PathBuf {
     data_root().join("миграция")
 }
 
+/// Записи, исключённые из базы (но оставленные на диске).
+pub fn excluded_file() -> PathBuf {
+    settings_dir().join("исключённые_записи.txt")
+}
+
+pub fn excluded_recordings() -> BTreeSet<String> {
+    std::fs::read_to_string(excluded_file())
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Исключить запись из базы или вернуть её обратно.
+pub fn set_recording_excluded(path: &str, excluded: bool) -> Result<(), String> {
+    let mut paths = excluded_recordings();
+    if excluded {
+        paths.insert(path.to_string());
+    } else {
+        paths.remove(path);
+    }
+    let file = excluded_file();
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = paths.into_iter().collect::<Vec<_>>().join("\r\n");
+    std::fs::write(file, format!("{text}\r\n")).map_err(|e| e.to_string())
+}
+
 /// Создать основные папки приложения.
 pub fn ensure_dirs() -> std::io::Result<()> {
     for dir in [
         data_root(),
         recordings_root(),
+        incoming_root(),
         base_dir(),
         overrides_dir(),
         settings_dir(),
@@ -172,7 +219,7 @@ pub fn ensure_dirs() -> std::io::Result<()> {
 pub fn migrate_legacy_once() -> Vec<String> {
     let mut copied = Vec::new();
     let _ = ensure_dirs();
-    let Some(legacy) = legacy_root() else {
+    let Some(_legacy) = legacy_root() else {
         return copied;
     };
 
@@ -184,27 +231,6 @@ pub fn migrate_legacy_once() -> Vec<String> {
             }
             if std::fs::copy(&src, &key_dst).is_ok() {
                 copied.push(format!("{} -> {}", src.display(), key_dst.display()));
-            }
-        }
-    }
-
-    let legacy_base = legacy.join("База");
-    for name in [
-        "персонажи.csv",
-        "гильдии.csv",
-        "правки.csv",
-        "удалённые.csv",
-        "гильдии_правки.csv",
-        "гильдии_удалённые.csv",
-        "факты.csv",
-        "монстры.csv",
-    ] {
-        let src = legacy_base.join(name);
-        let dst = base_dir().join(name);
-        if src.is_file() && !dst.exists() {
-            let _ = std::fs::create_dir_all(base_dir());
-            if std::fs::copy(&src, &dst).is_ok() {
-                copied.push(format!("{} -> {}", src.display(), dst.display()));
             }
         }
     }
@@ -237,9 +263,8 @@ mod tests {
     }
 
     #[test]
-    fn default_data_is_not_inside_recordings() {
-        assert_ne!(data_root(), recordings_root());
+    fn default_recordings_inside_data() {
+        assert_eq!(recordings_root(), data_root().join("Записи").join("Мои"));
         assert!(data_root().ends_with("Данные"));
-        assert!(recordings_root().ends_with("Запись"));
     }
 }

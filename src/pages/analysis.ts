@@ -1,12 +1,13 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgHistory, gvgHistoryExport, gvgPdf, gvgPdfCheck, gvgReport, recordings, saveChat, saveTable, searchDb, settingsGet, table, zoneExport, zoneReport } from "../api";
-import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, Zone, ZoneReport } from "../types";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport } from "../api";
+import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime } from "../util";
 
 const VIEWS = [
   ["summary", "◈", "Сводка"],
   ["tables", "▦", "Таблицы"],
+  ["newinfo", "✚", "Новая информация"],
   ["chat", "✉", "Чат"],
   ["damage", "⚔", "Бой"],
   ["gvg", "♞", "Драконы ГВГ"],
@@ -24,6 +25,7 @@ interface State {
   view: ViewId;
   recs: Recording[];
   rec: number;
+  gvgPick?: string[];
   tableFile?: string;
   grid?: TableData;
   chatRows?: TableData;
@@ -44,6 +46,11 @@ interface State {
   gvg?: GvgReport;
   gvgRec?: string;
   gvgAll?: GvgHistory;
+  gvgAllKey?: string;
+  newInfo?: NewInfo;
+  newInfoRec?: string;
+  newTab?: string;
+  recFilter: "all" | "mine" | "incoming";
   zone?: ZoneReport;
   zoneRec?: string;
 }
@@ -53,18 +60,18 @@ export async function renderAnalysis(): Promise<PageResult> {
   const settings = await settingsGet();
   return {
     html: `
-      <div class="title-row"><h1>Разборы</h1><span class="sub">записи, таблицы, чат и отчёты</span></div>
+      <div class="title-row"><h1>Разборы</h1><span class="sub">записи, таблицы, чат и отчёты</span><span style="flex:1"></span><button data-focus title="Скрыть боковые панели">⇔ во всю ширину</button></div>
       <div class="tabs" id="an-tabs">${VIEWS.map(
         ([id, ic, title], i) =>
           `<button data-view="${id}" class="${i === 0 ? "on" : ""}">${ic} ${title}</button>`,
-      ).join("")}<span style="flex:1"></span><button data-focus title="Скрыть боковые панели">⇔ во всю ширину</button></div>
+      ).join("")}</div>
       <div class="ws">
         <aside class="list" id="an-list"></aside>
         <div class="pane" id="an-pane"></div>
         <aside class="inspector" id="an-insp"></aside>
       </div>`,
     mount: (root) => {
-      const state: State = { view: "summary", recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick };
+      const state: State = { view: "summary", recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick, recFilter: "all" };
       const draw = async () => {
         root.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => {
           b.classList.toggle("on", b.dataset.view === state.view);
@@ -73,9 +80,73 @@ export async function renderAnalysis(): Promise<PageResult> {
       };
       root.addEventListener("click", (e) => {
         const t = e.target as HTMLElement;
+        if (t.closest("input[data-pick]")) return;
+        const pickAll = t.closest<HTMLElement>("[data-pick-all]");
+        if (pickAll) {
+          state.gvgPick = visibleRecs(state).filter(({ r }) => !r.excluded).map(({ r }) => r.path);
+          dropGvgCaches(state);
+          void draw();
+          return;
+        }
+        if (t.closest("[data-pick-none]")) {
+          state.gvgPick = [];
+          dropGvgCaches(state);
+          void draw();
+          return;
+        }
+        if (t.closest("[data-pick-show]")) {
+          dropGvgCaches(state);
+          void draw();
+          return;
+        }
+        const rf = t.closest<HTMLElement>("[data-recfilter]");
+        if (rf) {
+          state.recFilter = rf.dataset.recfilter as State["recFilter"];
+          const vis = visibleRecs(state);
+          if (!vis.some((x) => x.i === state.rec) && vis.length) state.rec = vis[0].i;
+          state.gvgPick = undefined;
+          dropGvgCaches(state);
+          void draw();
+          return;
+        }
         const focus = t.closest<HTMLElement>("[data-focus]");
         if (focus) {
           state.focus = !state.focus;
+          void draw();
+          return;
+        }
+        if (t.closest("[data-open-rec]")) {
+          const cur = state.recs[state.rec];
+          if (cur) void openFolder(cur.path).catch((e) => alert(String(e)));
+          return;
+        }
+        if (t.closest("[data-exclude-rec]")) {
+          const cur = state.recs[state.rec];
+          if (!cur) return;
+          const want = !cur.excluded;
+          if (
+            want &&
+            !confirm(
+              "Убрать данные этой записи из Базы?\n\nЗапись останется на диске и в Разборах, но её персонажи, гильдии, чат и бои перестанут учитываться в базе.",
+            )
+          ) {
+            return;
+          }
+          void setRecordingExcluded(cur.path, want)
+            .then(async (msg) => {
+              const fresh = await recordings();
+              state.recs.splice(0, state.recs.length, ...fresh);
+              const i = state.recs.findIndex((r) => r.path === cur.path);
+              state.rec = i >= 0 ? i : 0;
+              await draw();
+              alert(msg);
+            })
+            .catch((e) => alert(String(e)));
+          return;
+        }
+        const nt = t.closest<HTMLElement>("[data-newtab]");
+        if (nt) {
+          state.newTab = nt.dataset.newtab;
           void draw();
           return;
         }
@@ -95,6 +166,11 @@ export async function renderAnalysis(): Promise<PageResult> {
         const rec = t.closest<HTMLElement>("[data-rec]");
         if (rec) {
           state.rec = Number(rec.dataset.rec);
+          if (state.view === "gvg") {
+            const cur = state.recs[state.rec];
+            state.gvgPick = cur ? [cur.path] : [];
+            dropGvgCaches(state);
+          }
           state.grid = undefined;
           state.chatRows = undefined;
           state.tableFile = undefined;
@@ -112,10 +188,12 @@ export async function renderAnalysis(): Promise<PageResult> {
         const exp = t.closest<HTMLElement>("[data-gvg-export]");
         if (exp) {
           const cur = state.recs[state.rec];
-          if (cur) {
+          const picked = gvgSelected(state, cur, false);
+          if (picked.length) {
             const box = document.getElementById("gvg-export-status");
             if (box) box.textContent = "сохраняю…";
-            void gvgExport(cur.path)
+            const job = picked.length > 1 ? gvgExportMany(picked) : gvgExport(picked[0]);
+            void job
               .then((files) => {
                 const out = document.getElementById("gvg-export-status");
                 if (!out) return;
@@ -175,12 +253,21 @@ export async function renderAnalysis(): Promise<PageResult> {
         }
         const ghx = t.closest<HTMLElement>("[data-gvg-history-export]");
         if (ghx) {
+          const cur = state.recs[state.rec];
+          const picked = gvgSelected(state, cur, true);
           const box = document.getElementById("gvg-history-status");
+          if (!picked.length) {
+            if (box) box.textContent = "выберите записи";
+            return;
+          }
           if (box) box.textContent = "сохраняю…";
-          void gvgHistoryExport()
-            .then((file) => {
+          void gvgExportMany(picked)
+            .then((files) => {
               const out = document.getElementById("gvg-history-status");
-              if (out) out.innerHTML = file ? `готово:<br><code>${esc(file)}</code>` : "нечего выгружать";
+              if (!out) return;
+              out.innerHTML = files.length
+                ? "готово:<br>" + files.map((f) => `<code>${esc(f)}</code>`).join("<br>")
+                : "нечего выгружать";
             })
             .catch((e) => {
               const out = document.getElementById("gvg-history-status");
@@ -201,6 +288,19 @@ export async function renderAnalysis(): Promise<PageResult> {
           void draw();
         }
       });
+      root.addEventListener("change", (e) => {
+        const cb = (e.target as HTMLElement).closest<HTMLInputElement>("input[data-pick]");
+        if (!cb) return;
+        const r = state.recs[Number(cb.dataset.pick)];
+        if (!r) return;
+        const set = new Set(state.gvgPick ?? []);
+        if (cb.checked) set.add(r.path);
+        else set.delete(r.path);
+        state.gvgPick = [...set];
+        dropGvgCaches(state);
+        const count = document.getElementById("pick-count");
+        if (count) count.textContent = String(set.size);
+      });
       void draw();
     },
   };
@@ -220,6 +320,8 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
   }
   if (s.view === "tables") {
     await drawTables(s, rec, list, pane, insp);
+  } else if (s.view === "newinfo") {
+    await drawNewInfo(s, rec, list, pane, insp);
   } else if (s.view === "chat") {
     await drawChat(s, rec, list, pane, insp);
   } else if (s.view === "damage") {
@@ -247,11 +349,59 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
   }
 }
 
+function visibleRecs(s: State): { r: Recording; i: number }[] {
+  return s.recs
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => {
+      if (s.recFilter === "mine") return !r.incoming;
+      if (s.recFilter === "incoming") return !!r.incoming;
+      return true;
+    });
+}
+
+function recFilterButtons(s: State): string {
+  const b = (id: "all" | "mine" | "incoming", label: string) =>
+    `<button class="btn sm ${s.recFilter === id ? "pri" : ""}" data-recfilter="${id}">${label}</button>`;
+  return b("all", "Все") + b("mine", "Мои") + b("incoming", "Чужие");
+}
+
 function recList(s: State): string {
-  return `<div class="head"><span class="t">Записи · ${s.recs.length}</span></div>` +
-    s.recs.map((r, i) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
+  const vis = visibleRecs(s);
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}</div>` +
+    vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
-      <div class="l2"><span class="${r.decoded ? "ok-text" : "warn-text"}">${r.decoded ? "расшифровано" : "исходная"}</span><span>${bytes(r.size)}</span></div>
+      <div class="l2"><span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span><span>${bytes(r.size)}</span></div>
+      ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
+    </div>`).join("");
+}
+
+function gvgSelected(s: State, rec: Recording | undefined, all: boolean): string[] {
+  if (s.gvgPick) return s.gvgPick;
+  if (all) return visibleRecs(s).filter(({ r }) => !r.excluded).map(({ r }) => r.path);
+  return rec ? [rec.path] : [];
+}
+
+function dropGvgCaches(s: State): void {
+  s.gvg = undefined;
+  s.gvgRec = undefined;
+  s.gvgAll = undefined;
+  s.gvgAllKey = undefined;
+}
+
+function recListPick(s: State, picked: Set<string>): string {
+  const vis = visibleRecs(s);
+  return `<div class="head" style="flex-wrap:wrap;gap:4px">
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}
+    </div>
+    <div class="head" style="flex-wrap:wrap;gap:4px">
+      <span class="chip" id="pick-count">${picked.size}</span>
+      <button class="btn sm" data-pick-all>Все</button>
+      <button class="btn sm" data-pick-none>Снять</button>
+      <button class="btn sm pri" data-pick-show>Показать</button>
+    </div>` +
+    vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
+      <div class="l1"><input type="checkbox" data-pick="${i}" ${picked.has(r.path) ? "checked" : ""} /> ${esc(r.name)}</div>
+      <div class="l2"><span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span><span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
     </div>`).join("");
 }
@@ -260,7 +410,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
   list.innerHTML = recList(s);
   pane.innerHTML = `
     <div class="tiles">
-      <div class="tile g"><div class="k">Состояние</div><div class="v ${rec.decoded ? "ok-text" : "warn-text"}">${rec.decoded ? "расшифровано" : "исходная"}</div><div class="s">${rec.decoded ? "0 байт потерь" : "ключ не найден"}</div></div>
+      <div class="tile ${rec.excluded ? "w" : "g"}"><div class="k">Состояние</div><div class="v ${rec.excluded ? "warn-text" : rec.decoded ? "ok-text" : "warn-text"}">${rec.excluded ? "не в базе" : rec.decoded ? "расшифровано" : "исходная"}</div><div class="s">${rec.excluded ? "разбор только локальный" : rec.decoded ? "0 байт потерь" : "ключ не найден"}</div></div>
       <div class="tile t"><div class="k">Таблиц</div><div class="v">${rec.tables.length}</div><div class="s">в записи</div></div>
       <div class="tile w"><div class="k">Чат</div><div class="v">${rec.has_chat ? "есть" : "нет"}</div><div class="s">чат_весь.csv</div></div>
       <div class="tile"><div class="k">Размер</div><div class="v">${bytes(rec.size)}</div><div class="s">папка записи</div></div>
@@ -273,7 +423,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
         <button class="btn" data-view="events">≡ События</button>
         <button class="btn" data-view="anomalies">! Стоит посмотреть</button>
       </div></div>
-    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
+    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
       <div class="bd"><div class="filelist">
         ${rec.tables.map((t) => `<div class="file"><span>▤</span><span class="nm">таблицы\\${esc(t)}</span><span class="sz">таблица</span></div>`).join("")}
         ${rec.has_chat ? `<div class="file"><span>▤</span><span class="nm">чат_весь.csv</span><span class="sz">чат</span></div>` : ""}
@@ -285,6 +435,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
       <span class="k">Начало</span><span class="v">${rec.started ? mskTime(rec.started) + " МСК" : "неизвестно"}</span>
       <span class="k">Размер</span><span class="v">${bytes(rec.size)}</span>
       <span class="k">Расшифровка</span><span class="v">${rec.decoded ? "есть" : "нет"}</span>
+      <span class="k">В базе</span><span class="v">${rec.excluded ? "нет" : "да"}</span>
       <span class="k">Таблиц</span><span class="v">${rec.tables.length}</span></div>`;
 }
 
@@ -358,6 +509,60 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
     },
   });
   drawInsp();
+}
+
+async function drawNewInfo(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.newInfo || s.newInfoRec !== rec.path) {
+    s.newInfo = await newInfo(rec.path);
+    s.newInfoRec = rec.path;
+  }
+  const r = s.newInfo;
+  const sections = [
+    ["characters", "Персонажи", r.characters],
+    ["guilds", "Гильдии", r.guilds],
+    ["names", "Ники", r.names],
+    ["classes", "Классы", r.classes],
+    ["clans", "Кланы", r.clans],
+    ["changes", "Изменения", r.changes],
+  ] as const;
+  const current = sections.find((x) => x[0] === (s.newTab ?? "characters")) ?? sections[0];
+  const data = current[2];
+  pane.innerHTML = `
+    <div class="tabs">${sections
+      .map(
+        ([id, title, t]) =>
+          `<button data-newtab="${id}" class="${id === current[0] ? "on" : ""}">${title} · ${t.rows.length}</button>`,
+      )
+      .join("")}</div>
+    <div data-gridbox="newinfo"></div>`;
+  if (data.rows.length) {
+    mountGrid(pane, "newinfo", data.header, data.rows, {
+      defaultWrap: true,
+      noFilter: data.header.map((_, i) => i),
+    });
+  } else {
+    pane.querySelector<HTMLElement>("[data-gridbox]")!.innerHTML =
+      `<div class="empty"><b>Новой информации нет</b>В этой записи не появилось новых объектов или значений.</div>`;
+  }
+  insp.innerHTML = `
+    <h3>Новая информация</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Персонажи</span><span class="v">${r.characters.rows.length}</span>
+      <span class="k">Гильдии</span><span class="v">${r.guilds.rows.length}</span>
+      <span class="k">Ники</span><span class="v">${r.names.rows.length}</span>
+      <span class="k">Классы</span><span class="v">${r.classes.rows.length}</span>
+      <span class="k">Кланы</span><span class="v">${r.clans.rows.length}</span>
+      <span class="k">Изменения</span><span class="v">${r.changes.rows.length}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>`;
 }
 
 async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
@@ -464,38 +669,49 @@ async function drawGvg(
   pane: HTMLElement,
   insp: HTMLElement,
 ): Promise<void> {
-  list.innerHTML = recList(s);
-  if (!s.gvg || s.gvgRec !== rec.path) {
-    s.gvg = await gvgReport(rec.path);
-    s.gvgRec = rec.path;
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick;
+  list.innerHTML = recListPick(s, new Set(picked));
+  if (!picked.length) {
+    pane.innerHTML = `<div class="empty"><b>Записи не выбраны</b>Отметьте записи слева и нажмите «Показать».</div>`;
+    insp.innerHTML = `<h3>Драконы ГВГ</h3><div class="muted" style="font-size:12px">Выберите одну или несколько записей.</div>`;
+    return;
+  }
+  const key = picked.join("|");
+  if (!s.gvg || s.gvgRec !== key) {
+    s.gvg = picked.length === 1 ? await gvgReport(picked[0]) : await gvgReportMany(picked);
+    s.gvgRec = key;
   }
   const r = s.gvg;
+  const singleRec = picked.length === 1 ? s.recs.find((x) => x.path === picked[0]) : undefined;
   const dragons = r.events.reduce((n, e) => n + e.dragons.length, 0);
   const players = r.summary.clans.reduce((n, c) => n + c.rows.length, 0);
   pane.innerHTML = dragons
     ? `<div class="gvg">${r.events.map(gvgEventHtml).join("")}${gvgSummaryHtml(r.summary)}</div>`
-    : `<div class="empty"><b>ГВГ в этой записи нет</b>Дракон определяется по потолочному урону 100 000 по одной цели. Если урон не разобран, проверьте экран «Бой».</div>`;
+    : `<div class="empty"><b>ГВГ в выбранных записях нет</b>Дракон определяется по потолочному урону 100 000 по одной цели. Если урон не разобран, проверьте экран «Бой».</div>`;
   insp.innerHTML = `
     <h3>Драконы ГВГ</h3>
     <div class="kv">
-      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Записей</span><span class="v">${picked.length}</span>
       <span class="k">Драконов</span><span class="v">${dragons}</span>
       <span class="k">Событий</span><span class="v">${r.events.length}</span>
       <span class="k">Игроков</span><span class="v">${players}</span>
     </div>
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
-    <div class="muted" style="font-size:12px;margin:10px 0 6px">Составы — только те, кто нанёс урон драконам; урон разложен по каждому дракону.</div>
+    <div class="muted" style="font-size:12px;margin:10px 0 6px">Составы — только те, кто нанёс урон драконам; урон разложен по каждому дракону. При нескольких записях у игрока берётся максимальный урон, без двойного счёта.</div>
     <button class="btn" data-gvg-export style="width:100%">⇩ Выгрузить CSV + Markdown</button>
-    <button class="btn" data-gvg-pdf style="width:100%;margin-top:6px">⇩ Собрать PDF-разбор</button>
+    ${picked.length === 1 ? `<button class="btn" data-gvg-pdf style="width:100%;margin-top:6px">⇩ Собрать PDF-разбор</button>` : ""}
     <div id="gvg-pdf-check" class="muted" style="font-size:11px;margin-top:4px"></div>
     <div id="gvg-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>
-    <div class="muted" style="font-size:11px;margin-top:8px">Папка: <code>Данные\\отчёты\\ГВГ\\${esc(rec.name)}</code></div>`;
-  void gvgPdfCheck().then((st) => {
-    const el = document.getElementById("gvg-pdf-check");
-    if (!el) return;
-    el.textContent = st.ready ? "PDF: точный скрипт готов" : "PDF: HTML-резерв — " + st.detail;
-    el.className = st.ready ? "ok-text" : "warn-text";
-  });
+    <div class="muted" style="font-size:11px;margin-top:8px">Папка: <code>Данные\\отчёты\\ГВГ\\${picked.length === 1 ? esc(singleRec?.name ?? "") : "объединённый"}</code></div>`;
+  if (picked.length === 1) {
+    void gvgPdfCheck().then((st) => {
+      const el = document.getElementById("gvg-pdf-check");
+      if (!el) return;
+      el.textContent = st.ready ? "PDF: точный скрипт готов" : "PDF: HTML-резерв — " + st.detail;
+      el.className = st.ready ? "ok-text" : "warn-text";
+    });
+  }
 }
 
 const GVG_COLORS: Record<string, string> = {
@@ -690,25 +906,35 @@ async function drawGvgAll(
   pane: HTMLElement,
   insp: HTMLElement,
 ): Promise<void> {
-  list.innerHTML = `<div class="head"><span class="t">Все ГВГ</span></div>
-    <div class="row on"><div class="l1">По всем записям</div>
-    <div class="l2"><span>${s.gvgAll ? `${s.gvgAll.entries.length} событий` : "загрузка…"}</span></div></div>`;
-  if (!s.gvgAll) s.gvgAll = await gvgHistory();
+  if (s.gvgPick === undefined) s.gvgPick = visibleRecs(s).filter(({ r }) => !r.excluded).map(({ r }) => r.path);
+  const picked = s.gvgPick;
+  list.innerHTML = recListPick(s, new Set(picked));
+  if (!picked.length) {
+    pane.innerHTML = `<div class="empty"><b>Записи не выбраны</b>Отметьте записи слева и нажмите «Показать».</div>`;
+    insp.innerHTML = `<h3>Всё ГВГ</h3><div class="muted" style="font-size:12px">Выберите одну или несколько записей.</div>`;
+    return;
+  }
+  const key = picked.join("|");
+  if (!s.gvgAll || s.gvgAllKey !== key) {
+    s.gvgAll = await gvgHistoryMany(picked);
+    s.gvgAllKey = key;
+  }
   const r = s.gvgAll;
   pane.innerHTML = r.entries.length
-    ? `<div class="gvg">${r.entries
-        .map((ev) => `<div class="gvg-session">▤ ${esc(ev.session_name)}</div>${gvgEventHtml(ev)}`)
+    ? `<div class="gvg"><div class="gvg-session">▤ ${esc(r.entries[0].session_name)}</div>${r.entries
+        .map((ev) => gvgEventHtml(ev))
         .join("")}${gvgSummaryHtml(r.summary)}</div>`
-    : `<div class="empty"><b>ГВГ пока нет</b>В базе нет записей с драконами.</div>`;
+    : `<div class="empty"><b>ГВГ пока нет</b>В выбранных записях нет драконов.</div>`;
   insp.innerHTML = `
     <h3>Всё ГВГ</h3>
     <div class="kv">
-      <span class="k">Записей с уроном</span><span class="v">${r.sessions}</span>
+      <span class="k">Выбрано записей</span><span class="v">${picked.length}</span>
       <span class="k">Событий</span><span class="v">${r.entries.length}</span>
       <span class="k">Драконов</span><span class="v">${r.dragons}</span>
     </div>
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
-    <button class="btn" data-gvg-history-export style="width:100%;margin-top:10px">⇩ Выгрузить историю CSV</button>
+    <div class="muted" style="font-size:12px;margin-top:6px">Одинаковые события и драконы сводятся; у игрока берётся максимальный урон, суммы не складываются.</div>
+    <button class="btn" data-gvg-history-export style="width:100%;margin-top:10px">⇩ Выгрузить выбранные CSV + Markdown</button>
     <div id="gvg-history-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>`;
 }
 

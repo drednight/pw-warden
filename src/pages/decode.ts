@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, deletedRecordings, importKeys, pickFiles, recordings, recoverKey, restoreRecording } from "../api";
+import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importKeys, addRecordingDir, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
@@ -8,8 +8,9 @@ export async function renderDecode(): Promise<PageResult> {
   return {
     html: `
       <div class="title-row"><h1>Расшифровка</h1><span class="sub">pcap / pcapng, ключи, восстановление</span></div>
-      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><span class="chip" id="rec-count">${recs.length}</span></span></div>
-        <div class="bd"><div class="filelist scrolly" id="rec-list"></div></div></div>
+      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm" id="add-dir">Добавить папку…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
+        <div class="bd"><div class="filelist scrolly" id="rec-list"></div>
+          <div class="filelist" id="dir-list" style="margin-top:8px"></div></div></div>
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
         <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></div>
       <div class="card"><div class="hd"><span class="t">Сторонние файлы и ключи</span></div><div class="bd">
@@ -44,8 +45,9 @@ export async function renderDecode(): Promise<PageResult> {
                 (r, i) => `<div class="file">
                   <span>▣</span><span class="nm">${esc(r.name)}</span>
                   <span class="sz">${bytes(r.size)}</span>
-                  <span class="${r.decoded ? "ok-text" : "warn-text"}" style="font-size:11px">${r.decoded ? "расшифровано" : "исходная"}</span>
-                  <button class="btn sm" data-decode="${i}">расшифровать</button>
+                  <span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}" style="font-size:11px">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span>
+                  ${r.pcap ? `<button class="btn sm" data-decode="${i}">расшифровать</button>` : ""}
+                  <button class="btn sm" data-open="${i}" title="Открыть папку записи">папка</button>
                   <button class="btn sm danger" data-del="${i}">удалить</button>
                 </div>`,
               )
@@ -59,12 +61,20 @@ export async function renderDecode(): Promise<PageResult> {
             if (!r) return;
             log("расшифровка " + r.name);
             try {
-              log(await decodePcap(r.path + "\\запись.pcap", r.path));
-              r.decoded = true;
+              log(await decodePcap(r.pcap || r.path + "\\запись.pcap", r.path));
+              const fresh = (await recordings()).find((x) => x.path === r.path);
+              if (fresh) Object.assign(r, fresh);
               drawRecs();
             } catch (e) {
               log(String(e));
             }
+          };
+        });
+        listEl.querySelectorAll<HTMLElement>("[data-open]").forEach((b) => {
+          b.onclick = () => {
+            const r = recs[Number(b.dataset.open)];
+            if (!r) return;
+            void openFolder(r.path).catch((e) => log(String(e)));
           };
         });
         listEl.querySelectorAll<HTMLElement>("[data-del]").forEach((b) => {
@@ -85,6 +95,60 @@ export async function renderDecode(): Promise<PageResult> {
         });
       };
       const ext: string[] = [];
+      let dirs: string[] = [];
+      const drawDirs = () => {
+        const el = root.querySelector<HTMLElement>("#dir-list");
+        if (!el) return;
+        el.innerHTML = dirs
+          .map(
+            (d, i) => `<div class="file"><span>📁</span><span class="nm" title="${esc(d)}">${esc(d)}</span>
+              <span class="sz">доп. папка</span>
+              <button class="btn sm" data-rmdir="${i}">убрать</button></div>`,
+          )
+          .join("");
+        el.querySelectorAll<HTMLElement>("[data-rmdir]").forEach((b) => {
+          b.onclick = async () => {
+            const dir = dirs[Number(b.dataset.rmdir)];
+            if (!dir) return;
+            try {
+              dirs = await removeRecordingDir(dir);
+              log("папка убрана: " + dir);
+              recs.splice(0, recs.length, ...(await recordings()));
+              drawRecs();
+              drawDirs();
+            } catch (e) {
+              log(String(e));
+            }
+          };
+        });
+      };
+      root.querySelector("#derive-keys")?.addEventListener("click", async () => {
+        log("ищу ключи в записях…");
+        try {
+          log(await deriveKeys());
+          recs.splice(0, recs.length, ...(await recordings()));
+          drawRecs();
+        } catch (e) {
+          log(String(e));
+        }
+      });
+      root.querySelector("#add-dir")?.addEventListener("click", async () => {
+        const dir = await pickFolder();
+        if (!dir) return;
+        try {
+          dirs = await addRecordingDir(dir);
+          log("папка записей: " + dir);
+          recs.splice(0, recs.length, ...(await recordings()));
+          drawRecs();
+          drawDirs();
+        } catch (e) {
+          log(String(e));
+        }
+      });
+      void recordingDirs().then((list) => {
+        dirs = list;
+        drawDirs();
+      });
       let trash: Recording[] = [];
       const drawTrash = () => {
         const list = root.querySelector<HTMLElement>("#trash-list");

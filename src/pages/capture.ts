@@ -1,11 +1,15 @@
 /** «Захват»: папка сохранения, адаптер, старт и остановка записи. */
-import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, pickFolder, startCapture, stopCapture } from "../api";
+import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, isAdmin, pickFolder, startCapture, stopCapture } from "../api";
 import type { PageResult } from "../types";
 
 export function renderCapture(): PageResult {
   return {
     html: `
       <div class="title-row"><h1>Захват</h1><span class="sub">запись трафика порта 29000</span></div>
+      <div class="alert" id="cap-admin" style="display:none">
+        <b>Нет прав администратора.</b> Захват трафика не запустится: закройте PW Warden и запустите
+        <b>PW-Warden.exe</b> правой кнопкой → «Запуск от имени администратора».
+      </div>
       <div class="card"><div class="hd"><span class="t">Начать запись</span><span class="right"><span class="chip ${inTauri() ? "good" : "warn"}"><span class="dot ${inTauri() ? "ok" : "warn"}"></span> ${inTauri() ? "приложение" : "браузер"}</span></span></div>
         <div class="bd">
           <div class="field"><label>Куда сохранить</label>
@@ -20,10 +24,14 @@ export function renderCapture(): PageResult {
           </div>
           <div class="field"><label>Порт игры</label><input value="29000" disabled /></div>
           <div style="display:flex;gap:8px">
-            <button class="btn pri" id="cap-start">● Начать запись</button>
+            <button class="btn pri" id="cap-start" disabled title="Сначала запустите PW Warden от имени администратора">● Начать запись</button>
             <button class="btn" id="cap-stop">■ Остановить</button>
           </div>
           <div class="muted" id="cap-status" style="font-size:12px;margin-top:8px">запись не идёт</div>
+          <div class="row" id="cap-lamps" style="display:flex;gap:14px;margin-top:6px;font-size:12px">
+            <span class="muted"><span class="dot" id="lamp-hs"></span> рукопожатие: <b id="cap-hs">нет</b></span>
+            <span class="muted"><span class="dot" id="lamp-keys"></span> ключи: <b id="cap-keys">0</b></span>
+          </div>
         </div>
       </div>
       <div class="card"><div class="hd"><span class="t">Живой лог</span></div>
@@ -37,6 +45,7 @@ export function renderCapture(): PageResult {
       };
       const statusEl = root.querySelector<HTMLElement>("#cap-status")!;
       let timer: number | undefined;
+      let adminUser = false;
       const updateStatus = async () => {
         if (!root.isConnected) {
           if (timer) window.clearInterval(timer);
@@ -45,6 +54,10 @@ export function renderCapture(): PageResult {
         }
         try {
           const st = await captureStatus();
+          const hs = root.querySelector<HTMLElement>("#lamp-hs");
+          const kl = root.querySelector<HTMLElement>("#lamp-keys");
+          const hsText = root.querySelector<HTMLElement>("#cap-hs");
+          const keysText = root.querySelector<HTMLElement>("#cap-keys");
           if (st.running) {
             statusEl.textContent = `● запись: ${st.packets} пакетов · ${(st.bytes / 1024 / 1024).toFixed(1)} МБ · ${Math.floor(st.seconds)} с`;
             statusEl.className = "ok-text";
@@ -52,6 +65,11 @@ export function renderCapture(): PageResult {
             statusEl.textContent = "запись не идёт";
             statusEl.className = "muted";
           }
+          const caught = st.running && st.handshakes > 0;
+          if (hs) hs.className = "dot " + (caught ? "ok" : "bad");
+          if (kl) kl.className = "dot " + (st.keys > 0 ? "ok" : "bad");
+          if (hsText) hsText.textContent = caught ? "поймано" : "нет";
+          if (keysText) keysText.textContent = String(st.keys);
         } catch (e) {
           statusEl.textContent = String(e);
         }
@@ -67,6 +85,19 @@ export function renderCapture(): PageResult {
         void updateStatus();
       };
       void updateStatus();
+      void isAdmin().then((admin) => {
+        adminUser = admin;
+        const start = root.querySelector<HTMLButtonElement>("#cap-start");
+        if (!start) return;
+        if (admin) {
+          start.disabled = false;
+          start.title = "";
+        } else {
+          root.querySelector<HTMLElement>("#cap-admin")!.style.display = "";
+          start.disabled = true;
+          start.title = "Нужны права администратора";
+        }
+      });
       const dirInput = root.querySelector<HTMLInputElement>("#cap-dir")!;
       void defaultCaptureDir().then((dir) => {
         if (!dirInput.value) dirInput.value = dir;
@@ -83,6 +114,10 @@ export function renderCapture(): PageResult {
         else if (!inTauri()) log("выбор папки доступен только в приложении PW Warden");
       });
       root.querySelector("#cap-start")?.addEventListener("click", async () => {
+        if (!adminUser) {
+          log("Запись недоступна: запустите PW Warden от имени администратора.");
+          return;
+        }
         const dir = root.querySelector<HTMLInputElement>("#cap-dir")!.value;
         const sel = root.querySelector<HTMLSelectElement>("#cap-adapter")!;
         try {

@@ -20,3 +20,4 @@ rfd = "0.18"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # Собственный движок захвата и расшифровки (исходники лежат в engine/pwcap).
 pwcap = { package = "pw-capture", path = "../engine/pwcap" }
+pwkeys = { path = "../engine/pwkeys" }

@@ -1,0 +1,350 @@
+/** «Доблесть»: недельная доблесть клана и месячное единство гильдий. */
+import { meritClan, meritUnity } from "../api";
+import { mountGrid } from "../components/grid";
+import type { MeritPoint, PageResult, UnityPoint } from "../types";
+
+const DAY_MS = 86_400_000;
+const WEEKDAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
+const MONTHS = [
+  "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+  "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+];
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const msk = (ts: number) => new Date((ts + 3 * 3600) * 1000);
+const dayKey = (d: Date) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+const monthKey = (d: Date) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
+/** Единство обновляется в понедельник после 03:00 МСК: месяц считаем по UTC. */
+const unityMonthKey = (ts: number) => monthKey(new Date(ts * 1000));
+
+function weekStartOf(ts: number): string {
+  const d = msk(ts);
+  const shift = (d.getUTCDay() + 6) % 7;
+  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - shift * DAY_MS;
+  return dayKey(new Date(monday));
+}
+
+interface WeekDay {
+  key: string;
+  label: string;
+}
+
+function weekDays(start: string): WeekDay[] {
+  const [y, m, d] = start.split("-").map(Number);
+  const base = Date.UTC(y, m - 1, d);
+  return WEEKDAYS.map((name, i) => {
+    const date = new Date(base + i * DAY_MS);
+    return {
+      key: dayKey(date),
+      label: `${name} ${pad(date.getUTCDate())}.${pad(date.getUTCMonth() + 1)}`,
+    };
+  });
+}
+
+function weekLabel(start: string): string {
+  const days = weekDays(start);
+  const first = start.slice(8, 10) + "." + start.slice(5, 7);
+  const last = days[6].key.slice(8, 10) + "." + days[6].key.slice(5, 7);
+  return `${first}-${last}`;
+}
+
+/** Неделя единства: граница — понедельник 03:00 МСК, это 00:00 UTC. */
+function unityWeekLabel(ts: number): string {
+  const d = new Date(ts * 1000);
+  const shift = (d.getUTCDay() + 6) % 7;
+  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - shift * DAY_MS;
+  const start = new Date(monday);
+  const end = new Date(monday + 6 * DAY_MS);
+  const fmt = (x: Date) => `${pad(x.getUTCDate())}.${pad(x.getUTCMonth() + 1)}`;
+  return `${fmt(start)}-${fmt(end)}`;
+}
+
+function monthLabel(key: string): string {
+  const [y, m] = key.split("-").map(Number);
+  return `${MONTHS[m - 1]} ${y}`;
+}
+
+function delta(v: number): string {
+  return v > 0 ? `+${v}` : String(v);
+}
+
+function iconCell(gid: number, icons: Record<string, string[]>): string {
+  const file = gid ? icons[String(gid)]?.[0] : undefined;
+  return file ? `\u0001/guild_icons/${file}` : "";
+}
+
+function loadIcons(): Promise<Record<string, string[]>> {
+  return fetch("/guild_icons.json")
+    .then((r) => (r.ok ? (r.json() as Promise<Record<string, string[]>>) : {}))
+    .catch(() => ({}));
+}
+
+interface ClanRow {
+  id: number;
+  nick: string;
+  raw: (number | undefined)[];
+  cells: string[];
+  total: number;
+}
+
+interface UnityRow {
+  id: number;
+  name: string;
+  cells: string[];
+  total: number;
+}
+
+export async function renderMerit(): Promise<PageResult> {
+  const [clan, unity, icons] = await Promise.all([meritClan(), meritUnity(), loadIcons()]);
+
+  return {
+    html: `
+      <div class="title-row"><h1>Доблесть</h1><span class="sub">недельная доблесть клана и месячное единство</span></div>
+      <div class="tabs" id="merit-tabs">
+        <button data-mtab="clan" class="on">Мой клан</button>
+        <button data-mtab="unity">Единство</button>
+      </div>
+      <div id="merit-controls" style="margin-bottom:8px"></div>
+      <div id="merit-grid"></div>`,
+    mount: (root) => {
+      let tab: "clan" | "unity" = "clan";
+      let week = "";
+      let month = "";
+      let sortKey = "total";
+      let sortDir = "desc";
+      let filterDay = 0;
+
+      const weeks = Array.from(new Set(clan.map((p) => weekStartOf(p.ts)))).sort().reverse();
+      const months = Array.from(new Set(unity.map((p) => unityMonthKey(p.ts)))).sort();
+      week = weeks[0] ?? "";
+      month = months[months.length - 1] ?? "";
+
+      const draw = () => {
+        root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((b) => {
+          b.classList.toggle("on", b.dataset.mtab === tab);
+        });
+        const controls = root.querySelector<HTMLElement>("#merit-controls")!;
+        const grid = root.querySelector<HTMLElement>("#merit-grid")!;
+        if (tab === "clan") {
+          drawClan(
+            controls,
+            grid,
+            weeks,
+            week,
+            clan,
+            sortKey,
+            sortDir,
+            filterDay,
+            (w) => { week = w; draw(); },
+            (v) => { sortKey = v; draw(); },
+            (v) => { sortDir = v; draw(); },
+            (v) => { filterDay = v; draw(); },
+          );
+        } else {
+          drawUnity(controls, grid, months, month, unity, icons, (m) => { month = m; draw(); });
+        }
+      };
+
+      root.addEventListener("click", (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>("[data-mtab]");
+        if (!b) return;
+        tab = b.dataset.mtab as "clan" | "unity";
+        draw();
+      });
+
+      draw();
+    },
+  };
+}
+
+function drawClan(
+  controls: HTMLElement,
+  grid: HTMLElement,
+  weeks: string[],
+  week: string,
+  points: MeritPoint[],
+  sortKey: string,
+  sortDir: string,
+  filterDay: number,
+  onWeek: (w: string) => void,
+  onSortKey: (v: string) => void,
+  onSortDir: (v: string) => void,
+  onFilterDay: (v: number) => void,
+): void {
+  if (!weeks.length) {
+    controls.innerHTML = "";
+    grid.innerHTML = `<div class="empty"><b>Нет данных о доблести</b>Нужны записи с составом клана (clan.csv).</div>`;
+    return;
+  }
+  const days = weekDays(week);
+  const dayIndex = new Map(days.map((d, i) => [d.key, i]));
+  const chars = new Map<number, { nick: string; days: Map<number, { ts: number; merit: number }> }>();
+  for (const p of points) {
+    if (weekStartOf(p.ts) !== week) continue;
+    const di = dayIndex.get(dayKey(msk(p.ts)));
+    if (di === undefined) continue;
+    const c = chars.get(p.id) ?? { nick: p.nick, days: new Map() };
+    if (p.nick) c.nick = p.nick;
+    const old = c.days.get(di);
+    if (!old || p.ts >= old.ts) c.days.set(di, { ts: p.ts, merit: p.merit });
+    chars.set(p.id, c);
+  }
+
+  const rows: ClanRow[] = [];
+  for (const [id, c] of chars) {
+    let prev = 0;
+    const raw: (number | undefined)[] = [];
+    const cells = days.map((_, i) => {
+      const hit = c.days.get(i);
+      raw.push(hit?.merit);
+      if (!hit) return "";
+      const d = hit.merit - prev;
+      prev = hit.merit;
+      return `${delta(d)} (${hit.merit})`;
+    });
+    rows.push({ id, nick: c.nick, raw, cells, total: prev });
+  }
+
+  const shown = filterDay > 0 ? rows.filter((r) => r.raw[filterDay - 1] !== undefined) : rows;
+  if (sortKey !== "none") {
+    const dir = sortDir === "asc" ? 1 : -1;
+    const value = (r: ClanRow): number => {
+      if (sortKey === "total") return r.total;
+      const i = Number(sortKey.startsWith("day-") ? sortKey.slice(4) : 0);
+      return r.raw[i] ?? (dir === 1 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY);
+    };
+    shown.sort((a, b) => {
+      const av = value(a);
+      const bv = value(b);
+      if (av !== bv) return (av < bv ? -1 : 1) * dir;
+      return a.nick.localeCompare(b.nick);
+    });
+  }
+
+  const weekOptions = weeks
+    .map((w) => `<option value="${w}"${w === week ? " selected" : ""}>${weekLabel(w)}</option>`)
+    .join("");
+  const sortOptions = [
+    ["total", "Итого"],
+    ...days.map((d, i) => [`day-${i}`, d.label]),
+    ["none", "Без сортировки"],
+  ]
+    .map(([v, label]) => `<option value="${v}"${v === sortKey ? " selected" : ""}>${label}</option>`)
+    .join("");
+  const dirOptions = [
+    ["desc", "По убыванию"],
+    ["asc", "По возрастанию"],
+  ]
+    .map(([v, label]) => `<option value="${v}"${v === sortDir ? " selected" : ""}>${label}</option>`)
+    .join("");
+  const filterOptions = ["Все дни", ...days.map((d) => d.label)]
+    .map((label, i) => `<option value="${i}"${i === filterDay ? " selected" : ""}>${label}</option>`)
+    .join("");
+  const disabled = sortKey === "none" ? " disabled" : "";
+  controls.innerHTML = `<div class="row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label class="muted" style="font-size:12px">Неделя:</label>
+    <select id="merit-week" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${weekOptions}</select>
+    <label class="muted" style="font-size:12px">Сортировать:</label>
+    <select id="merit-sort" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${sortOptions}</select>
+    <select id="merit-dir"${disabled} style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${dirOptions}</select>
+    <label class="muted" style="font-size:12px">День:</label>
+    <select id="merit-day" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${filterOptions}</select>
+    <span class="chip">${shown.length} персонажей</span>
+  </div>`;
+  controls.querySelector<HTMLSelectElement>("#merit-week")!.onchange = (e) =>
+    onWeek((e.target as HTMLSelectElement).value);
+  controls.querySelector<HTMLSelectElement>("#merit-sort")!.onchange = (e) =>
+    onSortKey((e.target as HTMLSelectElement).value);
+  controls.querySelector<HTMLSelectElement>("#merit-dir")!.onchange = (e) =>
+    onSortDir((e.target as HTMLSelectElement).value);
+  controls.querySelector<HTMLSelectElement>("#merit-day")!.onchange = (e) =>
+    onFilterDay(Number((e.target as HTMLSelectElement).value));
+
+  grid.innerHTML = `<div data-gridbox="merit-clan"></div>`;
+  mountGrid(
+    grid,
+    "merit-clan",
+    ["id", "id персонажа", "Ник персонажа", ...days.map((d) => d.label), "Итого"],
+    shown.map((r, i) => [String(i + 1), String(r.id), r.nick, ...r.cells, String(r.total)]),
+    {
+      defaultWrap: true,
+      noFilter: Array.from({ length: 3 + days.length + 1 }, (_, i) => i),
+    },
+  );
+}
+
+function drawUnity(
+  controls: HTMLElement,
+  grid: HTMLElement,
+  months: string[],
+  month: string,
+  points: UnityPoint[],
+  icons: Record<string, string[]>,
+  onMonth: (m: string) => void,
+): void {
+  if (!months.length) {
+    controls.innerHTML = "";
+    grid.innerHTML = `<div class="empty"><b>Нет данных о единстве</b>Нужны записи с таблицей гильдий (guilds.csv).</div>`;
+    return;
+  }
+  const latest = new Map<string, number>();
+  for (const p of points) {
+    const mk = unityMonthKey(p.ts);
+    if (!latest.has(mk) || p.ts > (latest.get(mk) ?? 0)) latest.set(mk, p.ts);
+  }
+  const monthTitle = (m: string) => {
+    const ts = latest.get(m);
+    return ts ? `${monthLabel(m)} · ${unityWeekLabel(ts)}` : monthLabel(m);
+  };
+  const shown = months.filter((m) => m <= month);
+  const guilds = new Map<number, { name: string; values: Map<string, { ts: number; unity: number }> }>();
+  for (const p of points) {
+    const mk = unityMonthKey(p.ts);
+    if (!shown.includes(mk)) continue;
+    const g = guilds.get(p.id) ?? { name: p.name, values: new Map() };
+    if (p.name) g.name = p.name;
+    const old = g.values.get(mk);
+    if (!old || p.ts >= old.ts) g.values.set(mk, { ts: p.ts, unity: p.unity });
+    guilds.set(p.id, g);
+  }
+
+  const rows: UnityRow[] = [];
+  for (const [id, g] of guilds) {
+    let prev = 0;
+    let any = false;
+    const cells = shown.map((mk) => {
+      const hit = g.values.get(mk);
+      if (!hit) return "";
+      any = true;
+      const d = hit.unity - prev;
+      prev = hit.unity;
+      return String(d);
+    });
+    if (any) rows.push({ id, name: g.name || `ID ${id}`, cells, total: prev });
+  }
+  rows.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+
+  const options = months
+    .map((m) => `<option value="${m}"${m === month ? " selected" : ""}>${monthTitle(m)}</option>`)
+    .join("");
+  controls.innerHTML = `<div class="row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label class="muted" style="font-size:12px">Месяц:</label>
+    <select id="merit-month" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${options}</select>
+    <span class="chip">${rows.length} гильдий</span>
+    <span class="muted" style="font-size:11px">единство на последнюю запись месяца; в скобках — неделя</span>
+  </div>`;
+  controls.querySelector<HTMLSelectElement>("#merit-month")!.onchange = (e) =>
+    onMonth((e.target as HTMLSelectElement).value);
+
+  grid.innerHTML = `<div data-gridbox="merit-unity"></div>`;
+  mountGrid(
+    grid,
+    "merit-unity",
+    ["id", "id клана", "Иконка", "Название клана", ...shown.map(monthTitle), "Итого"],
+    rows.map((r, i) => [String(i + 1), String(r.id), iconCell(r.id, icons), r.name, ...r.cells, String(r.total)]),
+    {
+      defaultWrap: true,
+      noFilter: Array.from({ length: 4 + shown.length + 1 }, (_, i) => i),
+    },
+  );
+}

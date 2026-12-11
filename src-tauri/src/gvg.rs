@@ -183,7 +183,183 @@ pub struct GvgReport {
     pub note: String,
 }
 
-/// ГВГ одной записи в общей истории.
+/// Собрать отчёт по нескольким записям без двойного счёта.
+///
+/// Одинаковые события и драконы сводятся: у игрока берётся максимальный
+/// урон из всех записей, а не сумма; кланы/навыки пересчитываются из этого.
+pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
+    let mut reports = Vec::new();
+    for session in sessions {
+        if let Ok(report) = build(db, session) {
+            reports.push(report);
+        }
+    }
+    let mut groups: BTreeMap<(String, String), Vec<GvgDragon>> = BTreeMap::new();
+    for report in &reports {
+        for event in &report.events {
+            let key = (event.event.clone(), event.date.clone());
+            let dragons = groups.entry(key).or_default();
+            for dragon in &event.dragons {
+                if let Some(existing) = dragons
+                    .iter_mut()
+                    .find(|d| d.name == dragon.name && d.start == dragon.start)
+                {
+                    merge_dragon(existing, dragon);
+                } else {
+                    dragons.push(dragon.clone());
+                }
+            }
+        }
+    }
+    let mut events = Vec::new();
+    for ((event, date), mut dragons) in groups {
+        dragons.sort_by(|a, b| a.start.cmp(&b.start));
+        for (i, d) in dragons.iter_mut().enumerate() {
+            d.n = i + 1;
+            if !d.name.is_empty() {
+                d.title = format!("Дракон {} ({})", i + 1, d.name);
+            }
+        }
+        events.push(GvgEvent {
+            event,
+            date,
+            dragons,
+            coverage: None,
+        });
+    }
+    let summary = build_summary(&events);
+    let dragons = events.iter().map(|e| e.dragons.len()).sum::<usize>();
+    Ok(GvgReport {
+        session: format!("объединённый ({})", sessions.len()),
+        events,
+        summary,
+        note: format!(
+            "Объединено записей: {}. Одинаковые события и драконы сведены; у игрока берётся максимальный урон, суммы не складываются. Драконов: {}.",
+            sessions.len(),
+            dragons
+        ),
+    })
+}
+
+fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
+    dst.total = dst.total.max(src.total);
+    dst.duration = dst.duration.max(src.duration);
+    dst.pos = dst.pos.max(src.pos);
+    dst.zero = dst.zero.max(src.zero);
+    dst.caps = dst.caps.max(src.caps);
+    if dst.spawn.is_none() {
+        dst.spawn = src.spawn.clone();
+    }
+    if dst.win.is_none() {
+        dst.win = src.win.clone();
+    }
+    if dst.side.is_none() {
+        dst.side = src.side.clone();
+    }
+    if dst.location.is_none() {
+        dst.location = src.location.clone();
+    }
+    if dst.killer.is_empty() {
+        dst.killer = src.killer.clone();
+    }
+
+    let mut players: HashMap<(u32, String), GvgPlayer> = HashMap::new();
+    for p in dst.all_players.iter().chain(src.all_players.iter()) {
+        let key = if p.id != 0 {
+            (p.id, String::new())
+        } else {
+            (0, p.nick.clone())
+        };
+        match players.get_mut(&key) {
+            Some(e) => {
+                if p.damage > e.damage {
+                    e.damage = p.damage;
+                    e.skills = p.skills.clone();
+                }
+                e.pos = e.pos.max(p.pos);
+                e.zero = e.zero.max(p.zero);
+                e.caps = e.caps.max(p.caps);
+                e.recs = e.recs.max(p.recs);
+                if e.nick.is_empty() {
+                    e.nick = p.nick.clone();
+                }
+                if e.class.is_empty() {
+                    e.class = p.class.clone();
+                }
+                if e.clan.is_empty() {
+                    e.clan = p.clan.clone();
+                }
+            }
+            None => {
+                players.insert(key, p.clone());
+            }
+        }
+    }
+    let mut rows: Vec<GvgPlayer> = players.into_values().collect();
+    rows.sort_by(|a, b| b.damage.cmp(&a.damage));
+    let total = rows.iter().map(|p| p.damage).sum::<u64>().max(dst.total).max(1);
+    for (i, p) in rows.iter_mut().enumerate() {
+        p.rank = i + 1;
+        p.share = 100.0 * p.damage as f64 / total as f64;
+    }
+    dst.total = total;
+    dst.players = rows.len();
+    dst.all_players = rows.clone();
+    dst.top_players = rows.iter().take(10).cloned().collect();
+
+    let mut clans: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
+    for p in &rows {
+        let name = if p.clan.is_empty() { "неизвестно" } else { &p.clan };
+        let e = clans.entry(name.to_string()).or_default();
+        e.0 += p.damage;
+        e.1 += p.pos;
+        e.2 += 1;
+    }
+    let mut clan_rows: Vec<GvgClan> = clans
+        .into_iter()
+        .map(|(name, (damage, hits, players))| GvgClan {
+            name,
+            damage,
+            hits,
+            players,
+            share: 100.0 * damage as f64 / total as f64,
+        })
+        .collect();
+    clan_rows.sort_by(|a, b| b.damage.cmp(&a.damage));
+    dst.clans = clan_rows;
+
+    let mut gods: BTreeMap<String, usize> = BTreeMap::new();
+    for g in dst.gods.iter().chain(src.gods.iter()) {
+        let e = gods.entry(g.clan.clone()).or_default();
+        *e = (*e).max(g.players);
+    }
+    dst.gods = gods
+        .into_iter()
+        .map(|(clan, players)| GvgGodUse { clan, players })
+        .collect();
+
+    let mut skills: HashMap<(u32, String), GvgSkill> = HashMap::new();
+    for sk in dst.skills.iter().chain(src.skills.iter()) {
+        let key = (sk.id, sk.name.clone());
+        match skills.get_mut(&key) {
+            Some(e) => {
+                e.damage = e.damage.max(sk.damage);
+                e.hits = e.hits.max(sk.hits);
+            }
+            None => {
+                skills.insert(key, sk.clone());
+            }
+        }
+    }
+    let mut skill_rows: Vec<GvgSkill> = skills.into_values().collect();
+    for sk in &mut skill_rows {
+        sk.avg = if sk.hits > 0 { sk.damage / sk.hits as u64 } else { 0 };
+        sk.share = 100.0 * sk.damage as f64 / total as f64;
+    }
+    skill_rows.sort_by(|a, b| b.damage.cmp(&a.damage));
+    dst.skills = skill_rows;
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct GvgHistoryEntry {
     pub session: String,
@@ -1618,9 +1794,42 @@ pub fn html(r: &GvgReport) -> String {
     h
 }
 
+pub fn history_many(db: &Db, sessions: &[String]) -> Result<GvgHistory, String> {
+    let report = build_many(db, sessions)?;
+    let entries: Vec<GvgHistoryEntry> = report
+        .events
+        .iter()
+        .map(|ev| GvgHistoryEntry {
+            session: report.session.clone(),
+            session_name: format!("Объединённый ({} записей)", sessions.len()),
+            event: ev.event.clone(),
+            date: ev.date.clone(),
+            dragons: ev.dragons.clone(),
+        })
+        .collect();
+    let dragons = entries.iter().map(|e| e.dragons.len()).sum();
+    Ok(GvgHistory {
+        entries,
+        summary: report.summary,
+        sessions: sessions.len(),
+        dragons,
+        note: report.note,
+    })
+}
+
 /// Выгрузить разбор ГВГ: сводку по драконам, игроков и Markdown.
 pub fn export(db: &Db, session: &str, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let r = build(db, session)?;
+    export_report(&r, out_dir)
+}
+
+/// Выгрузить объединённый разбор нескольких записей.
+pub fn export_many(db: &Db, sessions: &[String], out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let r = build_many(db, sessions)?;
+    export_report(&r, out_dir)
+}
+
+fn export_report(r: &GvgReport, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     if r.events.is_empty() {
         return Err("в записи нет драконов ГВГ".to_string());
     }
@@ -1765,10 +1974,10 @@ pub fn export(db: &Db, session: &str, out_dir: &Path) -> Result<Vec<PathBuf>, St
     }
 
     // 5. Markdown.
-    let rec_name = Path::new(session)
+    let rec_name = Path::new(&r.session)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| session.to_string());
+        .unwrap_or_else(|| r.session.clone());
     let date = r.events.first().map(|e| e.date.clone()).unwrap_or_default();
     let mut md = String::new();
     let _ = writeln!(md, "# ГВГ · {date}\n\nЗапись: `{rec_name}`\n");

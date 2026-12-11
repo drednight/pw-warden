@@ -68,6 +68,7 @@ input, select { font: inherit; }
 .title-row { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
 .title-row h1 { font-size: 21px; color: var(--heading); font-weight: 700; }
 .title-row .sub { color: var(--muted); font-size: 12px; }
+.title-row .btn { align-self: center; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0 14px; }
 .tile { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--r); padding: 10px 12px; }
 .tile.g { border-left-color: var(--good); } .tile.w { border-left-color: var(--warn); } .tile.t { border-left-color: var(--accent2); } .tile.r { border-left-color: var(--bad); }
@@ -119,19 +120,19 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .list .row .l1 { font-size: 12.5px; color: var(--heading); display: flex; align-items: center; gap: 6px; }
 .list .row .l2 { font-size: 11px; color: var(--faint); display: flex; gap: 8px; }
 .pane { flex: 1; min-width: 0; }
-.inspector { width: 300px; flex: none; border-left: 1px solid var(--border); padding-left: 12px; }
+.inspector { width: 300px; flex: none; border-left: 1px solid var(--border); padding-left: 12px; overflow-wrap: anywhere; }
 .inspector h3 { font-size: 13px; color: var(--heading); margin-bottom: 8px; }
 .kv { display: grid; grid-template-columns: 110px 1fr; gap: 5px 8px; font-size: 12px; margin-bottom: 12px; }
 .kv .k { color: var(--muted); }
-.kv .v { color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.kv .v { color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
 .mini { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin-bottom: 10px; }
 .mini .t { font-size: 11px; color: var(--muted); margin-bottom: 5px; }
-.mini .row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 2px 0; }
-.mini .row b { color: var(--heading); font-weight: 600; white-space: nowrap; }
+.mini .row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 2px 0; flex-wrap: wrap; }
+.mini .row b { color: var(--heading); font-weight: 600; min-width: 0; text-align: right; white-space: normal; overflow-wrap: anywhere; }
 .badge-icon { width: 44px; height: 44px; border-radius: 10px; border: 1px solid var(--border); display: grid; place-items: center; font-size: 18px; background: var(--tile); color: var(--gold); flex: none; }
 .insp-hd { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
-.insp-hd .nm { font-weight: 700; color: var(--heading); }
-.insp-hd .sub { font-size: 11px; color: var(--muted); }
+.insp-hd .nm { font-weight: 700; color: var(--heading); overflow-wrap: anywhere; }
+.insp-hd .sub { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* вкладки */
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 4px; margin-bottom: 8px; overflow: auto; }
@@ -158,7 +159,8 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 /* фильтр по каждой колонке */
 .grid tr.filterrow th { top: 29px; background: var(--nav); padding: 3px 5px; border-bottom: 1px solid var(--border); }
 .grid tr.filterrow input { width: 100%; min-width: 48px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font-size: 11px; padding: 2px 5px; }
-.grid tr.filterrow input:focus { outline: none; border-color: var(--accent); }
+.grid tr.filterrow select { width: 100%; min-width: 64px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font-size: 11px; padding: 2px 4px; }
+.grid tr.filterrow input:focus, .grid tr.filterrow select:focus { outline: none; border-color: var(--accent); }
 .gaction { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
 .gaction select { background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-ctrl); color: var(--text); font-size: 11.5px; padding: 3px 6px; }
 .btn.danger { color: var(--bad); border-color: rgba(240, 90, 96, .45); }
@@ -193,13 +195,24 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
   .inspector { width: 100%; border-left: 0; border-top: 1px solid var(--border); padding: 10px 0 0; }
 }
 
+/* база: таблица на всю доступную высоту */
+.content.fill { display: flex; flex-direction: column; overflow: hidden; }
+.content.fill > .title-row, .content.fill > .tabs { flex: none; }
+.content.fill .ws { flex: 1; min-height: 0; align-items: stretch; }
+.content.fill .pane { display: flex; flex-direction: column; min-height: 0; }
+.content.fill .pane > .card { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; }
+.content.fill .pane > [data-gridbox], .content.fill .pane .card > [data-gridbox] { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.content.fill .gridwrap { flex: 1; min-height: 0; max-height: none; }
+/* персонажи: длинные ники, кланы и история переносятся, строка растёт */
+.content.fill .grid[data-gridtable="base-chars"] td { white-space: normal; word-break: break-word; }
+
 /* ── база: карточка и ресурсы ─────────────────────────────────── */
 .ico16 { width: 18px; height: 18px; image-rendering: pixelated; vertical-align: middle; border-radius: 3px; }
 .classbadge { width: 44px; height: 44px; border-radius: 10px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #0a1220; flex: none; }
 .inspector { position: sticky; top: 0; align-self: flex-start; max-height: calc(100vh - 120px); overflow: auto; }
 .cardpanel { min-height: 240px; }
 .chatlines { display: flex; flex-direction: column; gap: 3px; max-height: 260px; overflow: auto; }
-.chatline { font-size: 12px; padding: 3px 6px; border-radius: 5px; background: var(--card); }
+.chatline { font-size: 12px; padding: 3px 6px; border-radius: 5px; background: var(--card); overflow-wrap: anywhere; }
 .chatline .tm { color: var(--faint); font-family: Consolas, monospace; margin-right: 8px; }
 .chatmsg { font-size: 13px; line-height: 1.5; padding: 8px; border-radius: 6px; background: var(--card); margin-top: 6px; }
 .chatmsg img.smiley { width: 28px; height: 28px; vertical-align: middle; object-fit: contain; margin: 0 2px; }
@@ -209,6 +222,9 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 /* ГВГ: карточки драконов и полосы кланов */
 .gvg { display: flex; flex-direction: column; gap: 14px; }
 .gvg-event { display: flex; flex-direction: column; gap: 10px; }
+.gvg, .gvg-event, .gvg-dragon, .gvg-sum-wrap, .gvg-sum { min-width: 0; overflow-wrap: anywhere; }
+.gvg-cols > div, .gvg-sum-pair > * { min-width: 0; }
+.gvg-dsub, .gvg-cov, .gvg-gods, .gvg-killer, .gvg-sum-legend, .gvg-sum-head, .gvg-sum-sub, .gvg-sum-note, .gvg-session, .gvg-clan, .gvg-dtitle, .gvg-sum-title, .gvg-edate { overflow-wrap: anywhere; }
 .gvg-ehead { display: flex; align-items: baseline; gap: 10px; }
 .gvg-badge { background: var(--accent); color: #0e1420; font-weight: 700; font-size: 12px; padding: 2px 10px; border-radius: 10px; }
 .gvg-edate { font-size: 13px; }

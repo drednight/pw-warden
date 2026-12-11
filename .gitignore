@@ -2,9 +2,10 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+recorder/src-tauri/target/
+recorder/src-tauri/gen/
 *.log
 Данные/
-Запись/
 *.db
 *.db-wal
 *.db-shm

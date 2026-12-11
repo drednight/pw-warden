@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PW Warden Recorder</title>
+  <style>
+    :root {
+      --bg:#14161a; --card:#22262c; --tile:#2b2f36; --border:#3a3f47;
+      --accent:#6aa0f0; --good:#5cc896; --warn:#f0ba62; --bad:#f05a60;
+      --text:#d6dbe2; --muted:#9ea6b0; --heading:#f0f2f5; --faint:#78808a;
+    }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    html,body { height:100%; }
+    body { background:var(--bg); color:var(--text); font:14px/1.5 "Segoe UI",Inter,system-ui,sans-serif; }
+    input,button { font:inherit; }
+    button { cursor:pointer; border:0; border-radius:8px; }
+    .app { max-width:760px; margin:0 auto; padding:18px 20px 28px; }
+    .top { display:flex; align-items:center; gap:10px; margin-bottom:14px; }
+    .top .mark { color:var(--accent); font-size:20px; }
+    .top h1 { font-size:20px; color:var(--heading); font-weight:700; }
+    .top .sub { margin-left:auto; color:var(--faint); font-size:12px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; margin-bottom:12px; }
+    .card h2 { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:10px; font-weight:600; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .field { display:flex; flex-direction:column; gap:5px; flex:1; min-width:220px; }
+    .field label { font-size:12px; color:var(--muted); }
+    .field input { background:var(--bg); border:1px solid var(--border); border-radius:8px; color:var(--text); padding:9px 11px; font-size:15px; }
+    .field input:focus { outline:none; border-color:var(--accent); }
+    .req { color:var(--warn); }
+    .btn { padding:10px 16px; background:var(--tile); border:1px solid var(--border); color:var(--text); font-size:14px; }
+    .btn:hover { background:#363b43; }
+    .btn.pri { background:var(--accent); border-color:var(--accent); color:#0a1220; font-weight:700; }
+    .btn.stop { background:var(--bad); border-color:var(--bad); color:#fff; font-weight:700; }
+    .btn:disabled { opacity:.45; cursor:not-allowed; }
+    .btn.sm { padding:7px 12px; font-size:12.5px; }
+    .status { display:flex; align-items:center; gap:10px; padding:11px 13px; border-radius:10px; background:var(--bg); border:1px solid var(--border); margin-top:12px; }
+    .dot { width:10px; height:10px; border-radius:50%; background:var(--faint); flex:none; }
+    .dot.live { background:var(--bad); box-shadow:0 0 0 4px rgba(240,90,96,.15); }
+    .dot.done { background:var(--good); }
+    .status .txt { font-weight:600; color:var(--heading); }
+    .status .nums { margin-left:auto; color:var(--muted); font-size:12.5px; font-variant-numeric:tabular-nums; }
+    .lamps { display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; font-size:12px; color:var(--muted); }
+    .lamp { display:inline-flex; align-items:center; gap:6px; }
+    .lamp i { width:9px; height:9px; border-radius:50%; background:var(--bad); display:inline-block; }
+    .lamp i.ok { background:var(--good); }
+    .lamp b { color:var(--text); font-weight:600; }
+    .path { margin-top:10px; font-size:12px; color:var(--faint); word-break:break-all; font-family:Consolas,monospace; }
+    .msg { margin-top:10px; padding:10px 12px; border-radius:9px; font-size:13px; display:none; white-space:pre-wrap; }
+    .msg.err { display:block; background:rgba(240,90,96,.1); border:1px solid rgba(240,90,96,.4); color:#ffb3b6; }
+    .msg.ok { display:block; background:rgba(92,200,150,.1); border:1px solid rgba(92,200,150,.4); color:#b6f0d3; }
+    .msg.warn { display:block; background:rgba(240,186,98,.1); border:1px solid rgba(240,186,98,.4); color:#ffe0ad; }
+    ol { margin:2px 0 0 20px; color:var(--text); }
+    ol li { margin-bottom:7px; }
+    ol li b { color:var(--heading); }
+    .note { color:var(--muted); font-size:12.5px; margin-top:8px; }
+    .kbd { font-family:Consolas,monospace; background:var(--tile); border:1px solid var(--border); border-radius:5px; padding:1px 6px; font-size:12px; }
+    .foot { color:var(--faint); font-size:11.5px; text-align:center; margin-top:6px; }
+    @media (max-width:640px) { .row .btn { width:100%; } .status { flex-wrap:wrap; } .status .nums { margin-left:0; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="top">
+      <span class="mark">◆</span>
+      <h1>PW Warden Recorder</h1>
+      <span class="sub">запись трафика для расшифровки</span>
+    </div>
+
+    <div class="card">
+      <h2>Запись</h2>
+      <div class="field">
+        <label for="nick">Ваш ник <span class="req">*</span> — попадёт в название папки</label>
+        <input id="nick" type="text" maxlength="40" placeholder="Например: ИмяПерсонажа" autocomplete="off" />
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn pri" id="start">● Начать запись</button>
+        <button class="btn stop" id="stop" disabled>■ Остановить запись</button>
+      </div>
+      <div class="status">
+        <span class="dot" id="dot"></span>
+        <span class="txt" id="state">Готово к записи</span>
+        <span class="nums" id="nums">—</span>
+      </div>
+      <div class="lamps">
+        <span class="lamp"><i id="lamp-hs"></i> рукопожатие: <b id="hs-text">нет</b></span>
+        <span class="lamp"><i id="lamp-keys"></i> ключи: <b id="keys-count">0</b></span>
+      </div>
+      <div class="msg" id="msg"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn sm" id="open-root">Открыть папку записей</button>
+        <button class="btn sm" id="open-last" style="display:none">Открыть последнюю запись</button>
+      </div>
+      <div class="path" id="path"></div>
+    </div>
+
+    <div class="card">
+      <h2>Порядок действий</h2>
+      <ol>
+        <li><b>Запустите PW Warden Recorder от имени администратора.</b> Windows покажет запрос UAC — разрешите. Без прав администратора запись не пойдёт.</li>
+        <li>Запустите игру и дойдите до <b>экрана входа</b>. Входить пока не нужно.</li>
+        <li>Впишите свой <b>ник</b> — он обязателен и сохранится для следующих раз.</li>
+        <li>Нажмите <b>«Начать запись»</b>.</li>
+        <li><b>Войдите в игру</b> и играйте как обычно: запись идёт фоном. Следите, чтобы индикаторы «рукопожатие» и «ключи» стали зелёными.</li>
+        <li>После игры нажмите <b>«Остановить запись»</b> и дождитесь надписи «Готово» и числа ключей.</li>
+        <li>Нажмите <b>«Открыть последнюю запись»</b> и отправьте папку целиком.</li>
+      </ol>
+      <div class="note">
+        Важно: запись нужно начинать <b>до входа в игру</b>, иначе ключи сессии не выведутся.
+        Внутри папки уже лежат <span class="kbd">запись.pcap</span> и
+        <span class="kbd">ключи.txt</span> — отправлять нужно всю папку.
+        Если закрыть окно во время записи, она остановится и сохранится.
+      </div>
+    </div>
+
+    <div class="foot">Всё сохраняется в <b>Документы\pw-warden</b></div>
+  </div>
+
+  <script>
+    const invoke = window.__TAURI__.core.invoke;
+    const $ = (id) => document.getElementById(id);
+    let running = false;
+    let lastFolder = "";
+    let timer = null;
+    let saveTimer = null;
+
+    const fmtBytes = (n) => {
+      if (n < 1024) return n + " Б";
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " КБ";
+      if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " МБ";
+      return (n / 1024 / 1024 / 1024).toFixed(2) + " ГБ";
+    };
+    const fmtTime = (s) => {
+      const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+      return String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0");
+    };
+    const show = (text, kind) => {
+      const el = $("msg");
+      el.className = "msg " + (kind || "err");
+      el.textContent = text;
+    };
+    const clearMsg = () => { $("msg").className = "msg"; $("msg").textContent = ""; };
+
+    function setControls() {
+      const nick = $("nick").value.trim();
+      $("start").disabled = running || !nick;
+      $("stop").disabled = !running;
+      $("nick").disabled = running;
+    }
+
+    function setRunning(on, folder, nick) {
+      running = on;
+      $("dot").className = "dot " + (on ? "live" : "");
+      $("state").textContent = on ? (nick ? "Идёт запись · " + nick : "Идёт запись") : "Готово к записи";
+      if (!on) $("nums").textContent = "—";
+      if (on) {
+        $("lamp-hs").className = "";
+        $("lamp-keys").className = "";
+        $("hs-text").textContent = "нет";
+        $("keys-count").textContent = "0";
+      }
+      if (folder) $("path").textContent = folder;
+      setControls();
+      if (on && !timer) timer = setInterval(poll, 1000);
+      if (!on && timer) { clearInterval(timer); timer = null; }
+    }
+
+    async function poll() {
+      try {
+        const s = await invoke("capture_status");
+        if (s.running) {
+          $("nums").textContent =
+            s.packets.toLocaleString("ru-RU") + " пакетов · " + fmtBytes(s.bytes) + " · " + fmtTime(s.seconds);
+          $("path").textContent = s.folder;
+          $("lamp-hs").className = s.handshakes > 0 ? "ok" : "";
+          $("lamp-keys").className = s.keys > 0 ? "ok" : "";
+          $("hs-text").textContent = s.handshakes > 0 ? "поймано" : "нет";
+          $("keys-count").textContent = String(s.keys);
+        } else if (running) {
+          setRunning(false);
+        }
+      } catch (e) { /* окно закрывается */ }
+    }
+
+    $("nick").addEventListener("input", () => {
+      setControls();
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        invoke("settings_save", { nick: $("nick").value.trim() }).catch(() => {});
+      }, 400);
+    });
+
+    $("start").addEventListener("click", async () => {
+      const nick = $("nick").value.trim();
+      if (!nick) { show("Сначала впишите ник — без него нельзя начать запись.", "warn"); $("nick").focus(); return; }
+      clearMsg();
+      $("start").disabled = true;
+      try {
+        const folder = await invoke("start_capture", { nick });
+        $("open-last").style.display = "none";
+        setRunning(true, folder, nick);
+        show("Запись пошла. Теперь входите в игру.", "ok");
+      } catch (e) {
+        show(String(e));
+        setControls();
+      }
+    });
+
+    $("stop").addEventListener("click", async () => {
+      $("stop").disabled = true;
+      $("state").textContent = "Останавливаю и вывожу ключи…";
+      try {
+        const r = await invoke("stop_capture");
+        lastFolder = r.folder;
+        setRunning(false, r.folder);
+        $("lamp-hs").className = r.keys > 0 ? "ok" : "";
+        $("lamp-keys").className = r.keys > 0 ? "ok" : "";
+        $("hs-text").textContent = r.keys > 0 ? "поймано" : "нет";
+        $("keys-count").textContent = String(r.keys);
+        $("open-last").style.display = "";
+        if (r.keys > 0) {
+          show("Готово. Ключей: " + r.keys + ". Отправьте папку целиком:\n" + r.folder, "ok");
+        } else {
+          show("Запись сохранена, но ключи не выведены: вероятно, вход в игру был до начала записи. Отправьте папку — разберёмся.\n" + r.folder, "warn");
+        }
+      } catch (e) {
+        show(String(e));
+        setRunning(false);
+      }
+    });
+
+    $("open-root").addEventListener("click", () => invoke("open_folder", { path: null }).catch((e) => show(String(e))));
+    $("open-last").addEventListener("click", () => invoke("open_folder", { path: lastFolder }).catch((e) => show(String(e))));
+
+    (async () => {
+      try {
+        $("nick").value = await invoke("settings_get");
+        $("path").textContent = await invoke("recording_root");
+        const s = await invoke("capture_status");
+        if (s.running) setRunning(true, s.folder, s.nick);
+      } catch (e) {
+        show("Не удалось загрузить настройки: " + e);
+      }
+      setControls();
+    })();
+  </script>
+</body>
+</html>

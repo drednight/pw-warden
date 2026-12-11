@@ -2464,12 +2464,20 @@ name = "pw-warden"
 version = "0.1.0"
 dependencies = [
  "pw-capture",
+ "pwkeys",
  "rfd",
  "rusqlite",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "pwkeys"
+version = "0.1.0"
+dependencies = [
+ "pw-capture",
 ]
 
 [[package]]

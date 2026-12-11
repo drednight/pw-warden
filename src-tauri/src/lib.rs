@@ -1,7 +1,7 @@
 //! Rust-ядро PW Warden: читает данные записей, расшифровывает и разбирает их.
 //!
 //! Интерфейс на TypeScript вызывает эти команды через Tauri. Свои данные
-//! лежат в `Данные`, записи — в `Запись`; PWtool читается только для импорта.
+//! лежат в `Данные`, записи — в `Данные\Записи`; PWtool читается только для импорта.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ fn data_root() -> PathBuf {
     paths::data_root()
 }
 
-/// Папка своих записей: `Запись` (переопределяется `PW_RECORDINGS`).
+/// Папка своих записей: `Данные\Записи` (переопределяется `PW_RECORDINGS`).
 fn recordings_root() -> PathBuf {
     paths::recordings_root()
 }
@@ -72,6 +72,8 @@ fn resolve_session(session: &str) -> Result<PathBuf, String> {
 pub struct Recording {
     name: String,
     path: String,
+    /// Полный путь к pcap/pcapng внутри папки записи.
+    pcap: String,
     size: u64,
     decoded: bool,
     tables: Vec<String>,
@@ -80,6 +82,10 @@ pub struct Recording {
     modified: u64,
     /// Точное начало записи (Unix-секунды); 0 — неизвестно.
     started: i64,
+    /// Запись исключена из базы, но остаётся на диске.
+    excluded: bool,
+    /// Запись лежит в папке присланных, а не в своих.
+    incoming: bool,
 }
 
 #[derive(Serialize)]
@@ -100,6 +106,8 @@ pub struct Character {
     pub(crate) merit: String,
     /// Другие ники этого же ID, встреченные в записях.
     pub(crate) prev_nicks: Vec<String>,
+    /// Классы, в которых персонаж встречался, с датами.
+    pub(crate) class_history: Vec<String>,
     /// Гильдии, в которых персонаж встречался (ID и название).
     pub(crate) clan_history: Vec<String>,
 }
@@ -131,10 +139,43 @@ fn dir_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Все записи в папках «Запись» и PWtool\Записи, свежие сверху.
+/// Непустой файл: пустой `s2c.bin` после неудачной расшифровки не считается данными.
+fn has_data(path: &Path) -> bool {
+    path.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// pcap/pcapng внутри папки записи: `запись.pcap`, иначе первый найденный.
+fn pcap_in(dir: &Path) -> Option<PathBuf> {
+    let own = dir.join("запись.pcap");
+    if own.is_file() {
+        return Some(own);
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .map(|x| {
+                                let x = x.to_string_lossy().to_ascii_lowercase();
+                                x == "pcap" || x == "pcapng"
+                            })
+                            .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files.into_iter().next()
+}
+
+/// Все записи в папке `Данные\Записи`, свежие сверху.
 #[tauri::command]
 fn recordings() -> Result<Vec<Recording>, String> {
     let mut out = Vec::new();
+    let own = recordings_root();
+    let excluded = paths::excluded_recordings();
     for root in recording_roots() {
         let Ok(rd) = std::fs::read_dir(&root) else {
             continue;
@@ -152,6 +193,12 @@ fn recordings() -> Result<Vec<Recording>, String> {
             if name.starts_with('_') {
                 continue;
             }
+            let pcap = pcap_in(&path).map(|p| p.display().to_string()).unwrap_or_default();
+            // В своих записях показываем и уже расшифрованные папки без pcap;
+            // в дополнительных — только то, что можно расшифровать.
+            if pcap.is_empty() && root != own {
+                continue;
+            }
             let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
                 .map(|rd| {
                     rd.flatten()
@@ -161,9 +208,11 @@ fn recordings() -> Result<Vec<Recording>, String> {
                 })
                 .unwrap_or_default();
             tables.sort();
-            let decoded = path.join("s2c.bin").exists()
-                || path.join("расшифровка").join("s2c.bin").exists()
-                || path.join("s2c_plain.bin").exists()
+            let decoded = has_data(&path.join("s2c.bin"))
+                || has_data(&path.join("расшифровка").join("s2c.bin"))
+                || has_data(&path.join("s2c_plain.bin"))
+                || has_data(&path.join("расшифровка").join("s2c_восстановленный.bin"))
+                || has_data(&path.join("s2c_восстановленный.bin"))
                 || !tables.is_empty();
             let has_chat = path.join("чат_весь.csv").exists()
                 || override_session_dir(&path).join("чат_весь.csv").exists();
@@ -177,12 +226,15 @@ fn recordings() -> Result<Vec<Recording>, String> {
             out.push(Recording {
                 started: store::recording_started_at(&path, &name),
                 name,
+                pcap,
                 path: path.display().to_string(),
                 size: dir_size(&path),
                 decoded,
                 tables,
                 has_chat,
                 modified,
+                excluded: excluded.contains(&path.display().to_string()),
+                incoming: root != own,
             });
         }
     }
@@ -324,6 +376,93 @@ fn characters(state: tauri::State<DbState>) -> Result<Vec<Character>, String> {
     db.ensure_synced()?;
     db.characters()
 }
+
+#[derive(Serialize)]
+pub struct NewInfo {
+    characters: TableData,
+    guilds: TableData,
+    names: TableData,
+    classes: TableData,
+    clans: TableData,
+    changes: TableData,
+    note: String,
+}
+
+fn table_data(header: &[&str], rows: Vec<Vec<String>>) -> TableData {
+    TableData {
+        header: header.iter().map(|s| s.to_string()).collect(),
+        rows,
+    }
+}
+
+/// Что запись добавила к базе по сравнению с более ранними записями.
+#[tauri::command]
+fn new_info(state: tauri::State<DbState>, session: String) -> Result<NewInfo, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    let rows = db.new_info(&session)?.unwrap_or_default();
+    Ok(NewInfo {
+        characters: table_data(
+            &["id", "Ник", "Класс", "Уровень", "ID клана", "Клан", "Должность", "Доблесть"],
+            rows.characters,
+        ),
+        guilds: table_data(
+            &["ID", "Название", "Участников", "Единство", "Ранг", "Мастер"],
+            rows.guilds,
+        ),
+        names: table_data(&["ID", "Текущий ник", "Новый ник"], rows.names),
+        classes: table_data(&["ID", "Ник", "Новый класс"], rows.classes),
+        clans: table_data(
+            &["ID", "Ник", "ID клана", "Клан", "Должность"],
+            rows.clans,
+        ),
+        changes: table_data(
+            &["Объект", "ID", "Имя", "Поле", "Было", "Стало"],
+            rows.changes,
+        ),
+        note: "Показано, что эта запись добавила к базе по сравнению с более ранними записями. Повторные значения и уже известные объекты не считаются новыми; технические поля пакета (время, тип) в изменения не попадают.".into(),
+    })
+}
+
+#[derive(Serialize)]
+pub struct MeritPoint {
+    id: u32,
+    nick: String,
+    ts: i64,
+    merit: i64,
+}
+
+#[derive(Serialize)]
+pub struct UnityPoint {
+    id: u32,
+    name: String,
+    ts: i64,
+    unity: i64,
+}
+
+/// Доблесть состава клана по записям.
+#[tauri::command]
+fn merit_clan(state: tauri::State<DbState>) -> Result<Vec<MeritPoint>, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    Ok(db
+        .merit_points()?
+        .into_iter()
+        .map(|(id, nick, ts, merit)| MeritPoint { id, nick, ts, merit })
+        .collect())
+}
+
+/// Рейтинг единства гильдий по записям.
+#[tauri::command]
+fn merit_unity(state: tauri::State<DbState>) -> Result<Vec<UnityPoint>, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    Ok(db
+        .unity_points()?
+        .into_iter()
+        .map(|(id, name, ts, unity)| UnityPoint { id, name, ts, unity })
+        .collect())
+}
 /// Гильдии из базы и всех записей, слитые по ID.
 #[tauri::command]
 fn guilds(state: tauri::State<DbState>) -> Result<Vec<Guild>, String> {
@@ -397,6 +536,7 @@ fn delete_recording(path: String) -> Result<String, String> {
 #[tauri::command]
 fn deleted_recordings() -> Result<Vec<Recording>, String> {
     let mut out = Vec::new();
+    let own = recordings_root();
     for root in recording_roots() {
         let trash = root.join("_Удалённые");
         let Ok(rd) = std::fs::read_dir(&trash) else {
@@ -421,8 +561,10 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 })
                 .unwrap_or_default();
             tables.sort();
-            let decoded = path.join("расшифровка").join("s2c.bin").exists()
-                || path.join("s2c.bin").exists()
+            let decoded = has_data(&path.join("расшифровка").join("s2c.bin"))
+                || has_data(&path.join("s2c.bin"))
+                || has_data(&path.join("расшифровка").join("s2c_восстановленный.bin"))
+                || has_data(&path.join("s2c_восстановленный.bin"))
                 || !tables.is_empty();
             let modified = entry
                 .metadata()
@@ -434,12 +576,17 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
             out.push(Recording {
                 started: store::recording_started_at(&path, &name),
                 name,
+                pcap: pcap_in(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
                 path: path.display().to_string(),
                 size: dir_size(&path),
                 decoded,
                 tables,
                 has_chat: path.join("чат_весь.csv").exists(),
                 modified,
+                excluded: false,
+                incoming: root != own,
             });
         }
     }
@@ -591,6 +738,20 @@ fn pick_folder(start: Option<String>) -> Option<String> {
     d.pick_folder().map(|p| p.display().to_string())
 }
 
+/// Открыть папку в проводнике Windows.
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!("папка не найдена: {path}"));
+    }
+    std::process::Command::new("explorer")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("не удалось открыть {}: {e}", dir.display()))?;
+    Ok(())
+}
+
 /// Выбрать файлы системным проводником (`filters` — расширения без точки).
 #[tauri::command]
 fn pick_files(filters: Vec<String>) -> Vec<String> {
@@ -608,6 +769,13 @@ fn pick_files(filters: Vec<String>) -> Vec<String> {
 
 
 /// Идущая запись трафика в pcap.
+struct LiveKeys {
+    keys: usize,
+    attempts: usize,
+    last_size: u64,
+    last_check: Instant,
+}
+
 struct CaptureHandle {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -616,6 +784,7 @@ struct CaptureHandle {
     packets: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     started: Instant,
+    live: Arc<Mutex<LiveKeys>>,
 }
 
 /// Состояние записи для индикатора в интерфейсе.
@@ -626,6 +795,8 @@ struct CaptureStatus {
     packets: u64,
     bytes: u64,
     seconds: f64,
+    handshakes: usize,
+    keys: usize,
 }
 
 /// Общее состояние записи: одновременно идёт не более одной.
@@ -719,7 +890,39 @@ fn start_capture(
     if guard.is_some() {
         return Err("запись уже идёт".into());
     }
+    if !pwcap::capture::is_admin() {
+        return Err(
+            "Для захвата нужны права администратора. Закройте PW Warden и запустите его от имени администратора."
+                .into(),
+        );
+    }
     paths::ensure_dirs().map_err(|e| e.to_string())?;
+    let targets: Vec<[u8; 4]> = if ips.is_empty() {
+        pwcap::capture::local_ipv4s()
+    } else {
+        ips.iter().filter_map(|s| parse_ipv4(s)).collect()
+    };
+    if targets.is_empty() {
+        return Err("не найдено ни одного IPv4-адреса".into());
+    }
+    // Правило брандмауэра нужно до открытия сокетов, иначе входящие
+    // пакеты (в том числе рукопожатие) могут не дойти.
+    pwcap::capture::refresh_firewall_rule();
+    let mut caps = Vec::new();
+    let mut errors = Vec::new();
+    for ip in targets {
+        match pwcap::capture::RawCapture::open(ip) {
+            Ok(cap) => caps.push(cap),
+            Err(e) => errors.push(format!("{}: {e}", pwcap::net::ip_str(ip))),
+        }
+    }
+    if caps.is_empty() {
+        return Err(format!(
+            "Не удалось открыть захват. Запустите приложение от имени администратора.\n{}",
+            errors.join("\n")
+        ));
+    }
+
     let dir = PathBuf::from(dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Каждый запуск записи — отдельная папка с датой и временем по Москве.
@@ -741,24 +944,13 @@ fn start_capture(
     let packets = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
-    let targets: Vec<[u8; 4]> = if ips.is_empty() {
-        pwcap::capture::local_ipv4s()
-    } else {
-        ips.iter().filter_map(|s| parse_ipv4(s)).collect()
-    };
-    if targets.is_empty() {
-        return Err("не найдено ни одного IPv4-адреса".into());
-    }
     let mut threads = Vec::new();
-    for ip in targets {
+    for mut cap in caps {
         let writer = writer.clone();
         let stop = stop.clone();
         let packets = packets.clone();
         let bytes = bytes.clone();
         threads.push(std::thread::spawn(move || {
-            let Ok(mut cap) = pwcap::capture::RawCapture::open(ip) else {
-                return;
-            };
             let mut buf = vec![0u8; 65536];
             while !stop.load(Ordering::SeqCst) {
                 match cap.recv(&mut buf) {
@@ -783,8 +975,20 @@ fn start_capture(
         packets,
         bytes,
         started,
+        live: Arc::new(Mutex::new(LiveKeys {
+            keys: 0,
+            attempts: 0,
+            last_size: 0,
+            last_check: Instant::now(),
+        })),
     });
     Ok(pcap.display().to_string())
+}
+
+/// Есть ли права администратора (нужны для raw-сокета).
+#[tauri::command]
+fn is_admin() -> bool {
+    pwcap::capture::is_admin()
 }
 
 /// Остановить запись, дождаться записи pcap и вернуть путь к файлу.
@@ -811,17 +1015,35 @@ fn stop_capture(state: tauri::State<CaptureState>) -> Result<Option<String>, Str
     stop_capture_inner(&state)
 }
 
-/// Текущее состояние записи: пакеты, байты, секунды.
+/// Текущее состояние записи: пакеты, байты, секунды, ключи.
 #[tauri::command]
 fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(h) = guard.as_ref() {
+        let mut live = h.live.lock().map_err(|e| e.to_string())?;
+        if live.keys == 0 && live.attempts < 60 && live.last_check.elapsed().as_secs_f64() >= 2.0 {
+            if let Ok(mut w) = h.writer.lock() {
+                let _ = w.flush();
+            }
+            let size = std::fs::metadata(&h.pcap).map(|m| m.len()).unwrap_or(0);
+            if size > 24 && size < 64 * 1024 * 1024 && (size != live.last_size || live.attempts == 0)
+            {
+                let derived = pwkeys::derive(&h.pcap);
+                live.keys = derived.len();
+                live.attempts += 1;
+                live.last_size = size;
+                live.last_check = Instant::now();
+            }
+        }
+        let keys = live.keys;
         Ok(CaptureStatus {
             running: true,
             pcap: h.pcap.display().to_string(),
             packets: h.packets.load(Ordering::Relaxed),
             bytes: h.bytes.load(Ordering::Relaxed),
             seconds: h.started.elapsed().as_secs_f64(),
+            handshakes: if keys > 0 { 1 } else { 0 },
+            keys,
         })
     } else {
         Ok(CaptureStatus {
@@ -830,6 +1052,8 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             packets: 0,
             bytes: 0,
             seconds: 0.0,
+            handshakes: 0,
+            keys: 0,
         })
     }
 }
@@ -937,6 +1161,29 @@ fn decode_to(
     if let Some(parent) = keys.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // Готовая запись от PW Warden Recorder несёт ключи рядом с pcap:
+    // подхватываем их, чтобы не импортировать вручную.
+    let local_keys = out.join("ключи.txt");
+    if local_keys.is_file() {
+        let _ = import_keys(local_keys.display().to_string());
+    }
+    // Ключи из рукопожатия этой записи: без них серверный поток не читается.
+    let derived = pwkeys::derive(Path::new(&path));
+    let derived_n = derived.len();
+    if derived_n > 0 {
+        let lines = derived
+            .iter()
+            .map(|k| {
+                format!(
+                    "conn={}|kc={}|ks={}",
+                    k.conn,
+                    pwkeys::hex(&k.kc),
+                    pwkeys::hex(&k.ks)
+                )
+            })
+            .collect::<Vec<_>>();
+        let _ = merge_key_lines(&keys, lines);
+    }
     let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
     let mut engine = pwcap::Engine::new(Some(store), 29000);
     let packets = Arc::new(Mutex::new(0u64));
@@ -972,7 +1219,7 @@ fn decode_to(
         Err(e) => format!("; разбор не выполнен: {e}"),
     };
     Ok(format!(
-        "расшифровано: {frames} кадров, {n} пакетов; результат в {}{}",
+        "расшифровано: {frames} кадров, {n} пакетов; ключей из pcap: {derived_n}; результат в {}{}",
         out.display(),
         parsed
     ))
@@ -1008,11 +1255,38 @@ fn settings_get() -> settings::Settings {
 
 #[tauri::command]
 fn settings_save(my_nick: String, auto_decode: bool) -> Result<(), String> {
-    settings::Settings {
-        my_nick,
-        auto_decode,
+    let mut s = settings::Settings::load();
+    s.my_nick = my_nick;
+    s.auto_decode = auto_decode;
+    s.save()
+}
+
+/// Дополнительные папки с записями.
+#[tauri::command]
+fn recording_dirs() -> Vec<String> {
+    settings::Settings::load().recording_dirs
+}
+
+#[tauri::command]
+fn recording_dir_add(dir: String) -> Result<Vec<String>, String> {
+    let path = Path::new(&dir);
+    if !path.is_dir() {
+        return Err(format!("папка не найдена: {dir}"));
     }
-    .save()
+    let mut s = settings::Settings::load();
+    if !s.recording_dirs.iter().any(|d| Path::new(d) == path) {
+        s.recording_dirs.push(dir);
+    }
+    s.save()?;
+    Ok(s.recording_dirs)
+}
+
+#[tauri::command]
+fn recording_dir_remove(dir: String) -> Result<Vec<String>, String> {
+    let mut s = settings::Settings::load();
+    s.recording_dirs.retain(|d| d != &dir);
+    s.save()?;
+    Ok(s.recording_dirs)
 }
 
 /// Отчёт ГВГ по записи: драконы, кланы, игроки, навыки.
@@ -1021,6 +1295,17 @@ fn gvg_report(state: tauri::State<DbState>, session: String) -> Result<gvg::GvgR
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
     gvg::build(&db, &session)
+}
+
+/// Отчёт ГВГ по выбранным записям без двойного счёта.
+#[tauri::command]
+fn gvg_report_many(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+) -> Result<gvg::GvgReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::build_many(&db, &sessions)
 }
 
 /// Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`.
@@ -1038,6 +1323,33 @@ fn gvg_export(state: tauri::State<DbState>, session: String) -> Result<Vec<Strin
         .iter()
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>())
+}
+
+/// Выгрузить объединённый разбор выбранных записей.
+#[tauri::command]
+fn gvg_export_many(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    let dir = data_root().join("отчёты").join("ГВГ").join("объединённый");
+    let files = gvg::export_many(&db, &sessions, &dir)?;
+    Ok(files
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>())
+}
+
+/// История ГВГ по выбранным записям.
+#[tauri::command]
+fn gvg_history_many(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+) -> Result<gvg::GvgHistory, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::history_many(&db, &sessions)
 }
 
 /// ГВГ по всем записям: объединённая история.
@@ -1500,15 +1812,9 @@ fn db_backup(state: tauri::State<DbState>) -> Result<String, String> {
     db.backup()
 }
 
-/// Импортировать ключи из файла в локальный keys.txt (старые записи не удаляются).
-#[tauri::command]
-fn import_keys(path: String) -> Result<String, String> {
-    let dst = paths::keys_path();    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let src = std::fs::read_to_string(&path)
-        .map_err(|e| format!("не удалось прочитать {path}: {e}"))?;
-    let mut text = std::fs::read_to_string(&dst).unwrap_or_default();
+/// Дописать строки `conn=...` в keys.txt, не дублируя соединения.
+fn merge_key_lines(dst: &Path, lines: impl IntoIterator<Item = String>) -> Result<usize, String> {
+    let mut text = std::fs::read_to_string(dst).unwrap_or_default();
     let mut known: BTreeSet<String> = text
         .lines()
         .filter_map(|l| l.strip_prefix("conn="))
@@ -1516,11 +1822,8 @@ fn import_keys(path: String) -> Result<String, String> {
         .filter(|k| !k.is_empty())
         .collect();
     let mut added = 0usize;
-    for line in src.lines() {
+    for line in lines {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
         let Some(rest) = line.strip_prefix("conn=") else { continue };
         let conn = rest.split('|').next().unwrap_or("").to_string();
         if conn.is_empty() || !known.insert(conn) {
@@ -1533,8 +1836,98 @@ fn import_keys(path: String) -> Result<String, String> {
         text.push('\n');
         added += 1;
     }
-    std::fs::write(&dst, text).map_err(|e| e.to_string())?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(dst, text).map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+/// Импортировать ключи из файла в локальный keys.txt (старые записи не удаляются).
+#[tauri::command]
+fn import_keys(path: String) -> Result<String, String> {
+    let src = std::fs::read_to_string(&path)
+        .map_err(|e| format!("не удалось прочитать {path}: {e}"))?;
+    let dst = paths::keys_path();
+    let lines = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("conn="))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let added = merge_key_lines(&dst, lines)?;
     Ok(format!("добавлено ключей: {added} → {}", dst.display()))
+}
+
+/// Учитывать запись в базе или исключить её (запись остаётся на диске).
+#[tauri::command]
+fn set_recording_excluded(
+    state: tauri::State<DbState>,
+    path: String,
+    excluded: bool,
+) -> Result<String, String> {
+    paths::set_recording_excluded(&path, excluded)?;
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.rebuild_without_excluded()?;
+    Ok(if excluded {
+        "Запись исключена из базы. Файлы и разбор остались на диске.".to_string()
+    } else {
+        "Запись снова учитывается в базе.".to_string()
+    })
+}
+
+/// Найти ключи во всех записях: вывести их из рукопожатия и дописать в keys.txt.
+#[tauri::command]
+fn derive_keys(dir: Option<String>) -> Result<String, String> {
+    let roots = match dir.filter(|d| !d.is_empty()) {
+        Some(d) => vec![PathBuf::from(d)],
+        None => paths::recording_roots(),
+    };
+    let mut folders = BTreeSet::new();
+    for root in roots {
+        if pcap_in(&root).is_some() {
+            folders.insert(root.clone());
+        }
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('_') {
+                continue;
+            }
+            if path.is_dir() && pcap_in(&path).is_some() {
+                folders.insert(path);
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    let mut with_keys = 0usize;
+    for folder in &folders {
+        let Some(pcap) = pcap_in(folder) else { continue };
+        let derived = pwkeys::derive(&pcap);
+        if !derived.is_empty() {
+            with_keys += 1;
+        }
+        for k in derived {
+            lines.push(format!(
+                "conn={}|kc={}|ks={}",
+                k.conn,
+                pwkeys::hex(&k.kc),
+                pwkeys::hex(&k.ks)
+            ));
+        }
+    }
+    let dst = paths::keys_path();
+    let added = merge_key_lines(&dst, lines)?;
+    Ok(format!(
+        "записей просмотрено: {}; с ключами: {}; добавлено ключей: {} → {}",
+        folders.len(),
+        with_keys,
+        added,
+        dst.display()
+    ))
 }
 
 /// Восстановить ключ для записи без рукопожатия.
@@ -1637,19 +2030,29 @@ fn recover_key(dir: String) -> Result<String, String> {
     let stream = &streams[&conn].1;
     let mut ks = vec![0u8; skip + stream.len()];
     pwcap::crypto::Rc4::new(&entry.ks).crypt(&mut ks);
-    let plain: Vec<u8> = stream
+    // Найденное совпадение начинается со `skip`: сохраняем именно поток,
+    // который читается как GNET-пакеты, а не открытую часть до него.
+    let plain: Vec<u8> = stream[skip..]
         .iter()
         .zip(&ks[skip..])
         .map(|(a, b)| a ^ b)
         .collect();
     let out = Path::new(&dir).join("s2c_восстановленный.bin");
     std::fs::write(&out, &plain).map_err(|e| e.to_string())?;
+    let streams = Path::new(&dir).join("расшифровка");
+    let _ = std::fs::create_dir_all(&streams);
+    let _ = std::fs::write(streams.join("s2c_восстановленный.bin"), &plain);
+    let parsed = match parse::process(Path::new(&dir), &PacketTimes::default()) {
+        Ok(report) => format!("; {}", parse::summary(&report)),
+        Err(e) => format!("; разбор: {e}"),
+    };
     Ok(format!(
-        "поток {conn}: ключ {} ← {}, сдвиг {skip}, цепочка {chain}; сохранено {} байт в {}",
+        "поток {conn}: ключ {} ← {}, сдвиг {skip}, цепочка {chain}; сохранено {} байт в {}{}",
         pwcap::net::ip_str(entry.conn.client_ip),
         pwcap::net::ip_str(entry.conn.server_ip),
         plain.len(),
-        out.display()
+        out.display(),
+        parsed
     ))
 }
 
@@ -1689,7 +2092,32 @@ pub fn run() {
                         }
                     }
                     "quit" => {
-                        let _ = stop_capture_inner(&app.state::<CaptureState>());
+                        let state = app.state::<CaptureState>();
+                        let active = state
+                            .0
+                            .lock()
+                            .map(|guard| guard.is_some())
+                            .unwrap_or(false);
+                        if active {
+                            let answer = rfd::MessageDialog::new()
+                                .set_title("PW Warden")
+                                .set_description(
+                                    "Запись трафика ещё не остановлена.\nОстановить запись и закрыть приложение?",
+                                )
+                                .set_buttons(rfd::MessageButtons::YesNo)
+                                .show();
+                            if !matches!(answer, rfd::MessageDialogResult::Yes) {
+                                return;
+                            }
+                            if let Err(e) = stop_capture_inner(&state) {
+                                let _ = rfd::MessageDialog::new()
+                                    .set_title("PW Warden")
+                                    .set_description(format!("Не удалось остановить запись: {e}"))
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                                return;
+                            }
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -1708,9 +2136,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, pick_folder, pick_files, start_capture, stop_capture, capture_status, player_lines, devices, decode_pcap, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_export, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, player_lines, devices, decode_pcap, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
+            recording_dirs, recording_dir_add, recording_dir_remove,
             character_save, character_delete, guild_save, guild_delete
         ])
         .run(tauri::generate_context!())
@@ -1746,6 +2175,10 @@ mod tests {
         let sync = db.ensure_synced().unwrap();
         let chars = db.characters().unwrap();
         let g = db.guilds().unwrap();
+        let merits = db.merit_points().unwrap();
+        let unity = db.unity_points().unwrap();
+        assert!(!merits.is_empty(), "нет точек доблести");
+        assert!(!unity.is_empty(), "нет точек единства");
         let clan = db.my_clan().unwrap().unwrap();
         let lines = db.player_lines("GeroStraz").unwrap();
         let found = db.search("GeroStraz").unwrap();
@@ -1768,6 +2201,35 @@ mod tests {
         assert!(!gvg.events.is_empty(), "отчёт ГВГ пуст");
         let dragons: usize = gvg.events.iter().map(|e| e.dragons.len()).sum();
         println!("ГВГ: событий {}, драконов {}", gvg.events.len(), dragons);
+        let many = crate::gvg::build_many(
+            &db,
+            &[a.display().to_string(), b.display().to_string()],
+        )
+        .unwrap();
+        assert!(!many.events.is_empty(), "объединённый отчёт ГВГ пуст");
+        let ni = db.new_info(&a.display().to_string()).unwrap().unwrap();
+        println!(
+            "Новое: персонажи {}, гильдии {}, ники {}, классы {}, кланы {}, изменения {}",
+            ni.characters.len(),
+            ni.guilds.len(),
+            ni.names.len(),
+            ni.classes.len(),
+            ni.clans.len(),
+            ni.changes.len()
+        );
+        println!(
+            "ГВГ объединённый: событий {}, драконов {}",
+            many.events.len(),
+            many.events.iter().map(|e| e.dragons.len()).sum::<usize>()
+        );
+        let twice = crate::gvg::build_many(
+            &db,
+            &[a.display().to_string(), a.display().to_string()],
+        )
+        .unwrap();
+        let one_total: u64 = gvg.events.iter().flat_map(|e| e.dragons.iter()).map(|d| d.total).sum();
+        let two_total: u64 = twice.events.iter().flat_map(|e| e.dragons.iter()).map(|d| d.total).sum();
+        assert_eq!(one_total, two_total, "повтор записи удвоил урон");
         for ev in &gvg.events {
             for d in &ev.dragons {
                 println!(
@@ -1911,6 +2373,27 @@ mod tests {
         let restored = restore_recording(dir.display().to_string()).unwrap();
         assert!(Path::new(&restored).is_dir(), "запись не вернулась: {restored}");
         let _ = std::fs::remove_dir_all(&restored);
+    }
+
+    #[test]
+    fn merge_keys_dedups_connections() {
+        let dir = std::env::temp_dir().join(format!("pw-keys-{}-{}", std::process::id(), now_uniq()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.txt");
+        std::fs::write(&path, "conn=a|kc=11|ks=22\n").unwrap();
+        let added = merge_key_lines(
+            &path,
+            vec![
+                "conn=a|kc=11|ks=22".to_string(),
+                "conn=b|kc=33|ks=44".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("conn=a").count(), 1);
+        assert!(text.contains("conn=b|kc=33|ks=44"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

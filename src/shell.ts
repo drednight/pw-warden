@@ -2,6 +2,7 @@
 import type { PageResult } from "./types";
 import { renderAnalysis } from "./pages/analysis";
 import { renderBase } from "./pages/base";
+import { renderMerit } from "./pages/merit";
 import { renderCapture } from "./pages/capture";
 import { renderDecode } from "./pages/decode";
 import { renderOverview } from "./pages/overview";
@@ -35,6 +36,7 @@ export const NAV: NavGroup[] = [
     title: "Данные",
     items: [
       { id: "base", icon: "◈", title: "База", hint: "персонажи, гильдии, события", render: renderBase },
+      { id: "merit", icon: "★", title: "Доблесть", hint: "доблесть клана и единство", render: renderMerit },
       { id: "assets", icon: "▦", title: "Игровые ресурсы", hint: "атласы иконок и справочники", render: renderResources },
       { id: "settings", icon: "⚙", title: "Настройки", hint: "окно, таблицы, пути", render: renderSettings },
     ],
@@ -43,7 +45,7 @@ export const NAV: NavGroup[] = [
 
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
-  base: "База", assets: "Игровые ресурсы", settings: "Настройки",
+  base: "База", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
 };
 
 function findNav(id: string): NavItem {
@@ -105,6 +107,7 @@ async function show(root: HTMLElement): Promise<void> {
   const route = currentRoute();
   const nav = findNav(route.startsWith("analysis") ? "summary" : route);
   const content = root.querySelector<HTMLElement>("#content")!;
+  content.classList.toggle("fill", route === "base");
   const crumb = root.querySelector<HTMLElement>("#crumb")!;
   crumb.innerHTML = `<b>${TITLES[nav.id] ?? nav.title}</b>`;
   root.querySelectorAll<HTMLElement>("#nav button").forEach((b) => {
