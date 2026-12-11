@@ -409,6 +409,12 @@ export async function reparseRecording(path: string): Promise<string> {
   return invoke<string>("reparse_recording", { path });
 }
 
+/** Расшифровать все записи, у которых есть pcap, но нет разбора. */
+export async function decodePending(): Promise<string> {
+  if (!inTauri()) return "расшифровка доступна только в приложении PW Warden";
+  return invoke<string>("decode_pending");
+}
+
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */
 export async function stopCapture(): Promise<string | null> {
   if (!inTauri()) return null;

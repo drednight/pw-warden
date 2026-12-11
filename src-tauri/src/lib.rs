@@ -148,6 +148,21 @@ fn has_data(path: &Path) -> bool {
     path.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
+/// Есть ли у записи непустые потоки или собранные таблицы.
+fn recording_decoded(dir: &Path) -> bool {
+    has_data(&dir.join("s2c.bin"))
+        || has_data(&dir.join("расшифровка").join("s2c.bin"))
+        || has_data(&dir.join("s2c_plain.bin"))
+        || has_data(&dir.join("расшифровка").join("s2c_восстановленный.bin"))
+        || has_data(&dir.join("s2c_восстановленный.bin"))
+        || std::fs::read_dir(dir.join("таблицы"))
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".csv"))
+            })
+            .unwrap_or(false)
+}
+
 /// pcap/pcapng внутри папки записи: `запись.pcap`, иначе первый найденный.
 fn pcap_in(dir: &Path) -> Option<PathBuf> {
     let own = dir.join("запись.pcap");
@@ -212,12 +227,7 @@ fn recordings() -> Result<Vec<Recording>, String> {
                 })
                 .unwrap_or_default();
             tables.sort();
-            let decoded = has_data(&path.join("s2c.bin"))
-                || has_data(&path.join("расшифровка").join("s2c.bin"))
-                || has_data(&path.join("s2c_plain.bin"))
-                || has_data(&path.join("расшифровка").join("s2c_восстановленный.bin"))
-                || has_data(&path.join("s2c_восстановленный.bin"))
-                || !tables.is_empty();
+            let decoded = recording_decoded(&path);
             let has_chat = path.join("чат_весь.csv").exists()
                 || override_session_dir(&path).join("чат_весь.csv").exists();
             let modified = entry
@@ -570,11 +580,7 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 })
                 .unwrap_or_default();
             tables.sort();
-            let decoded = has_data(&path.join("расшифровка").join("s2c.bin"))
-                || has_data(&path.join("s2c.bin"))
-                || has_data(&path.join("расшифровка").join("s2c_восстановленный.bin"))
-                || has_data(&path.join("s2c_восстановленный.bin"))
-                || !tables.is_empty();
+            let decoded = recording_decoded(&path);
             let modified = entry
                 .metadata()
                 .ok()
@@ -1185,6 +1191,49 @@ fn reparse_recording(state: tauri::State<DbState>, path: String) -> Result<Strin
     }
     let pcap = pcap_in(&dir).ok_or_else(|| format!("в папке нет pcap/pcapng: {path}"))?;
     decode_to(Some(&state.0), pcap.display().to_string(), Some(path))
+}
+
+/// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
+#[tauri::command]
+fn decode_pending(state: tauri::State<DbState>) -> Result<String, String> {
+    let mut done = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    for root in paths::recording_roots() {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('_') || !dir.is_dir() {
+                continue;
+            }
+            let Some(pcap) = pcap_in(&dir) else {
+                continue;
+            };
+            if recording_decoded(&dir) {
+                skipped += 1;
+                continue;
+            }
+            match decode_to(
+                Some(&state.0),
+                pcap.display().to_string(),
+                Some(dir.display().to_string()),
+            ) {
+                Ok(_) => done += 1,
+                Err(e) => errors.push(format!("{name}: {e}")),
+            }
+        }
+    }
+    let mut msg = format!("расшифровано новых: {done}; уже было: {skipped}");
+    if !errors.is_empty() {
+        msg.push_str(&format!("; ошибок: {}", errors.len()));
+        for e in errors.iter().take(5) {
+            msg.push_str(&format!("\n• {e}"));
+        }
+    }
+    Ok(msg)
 }
 
 /// Общая часть расшифровки: используется командой и тестами.
@@ -2198,7 +2247,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
