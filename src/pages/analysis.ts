@@ -51,6 +51,7 @@ interface State {
   newInfoRec?: string;
   newTab?: string;
   recFilter: "all" | "mine" | "incoming";
+  autoRefresh?: boolean;
   zone?: ZoneReport;
   zoneRec?: string;
 }
@@ -78,6 +79,39 @@ export async function renderAnalysis(): Promise<PageResult> {
         });
         await drawView(root, state);
       };
+      let autoTimer: number | undefined;
+      const stopAuto = () => {
+        if (autoTimer !== undefined) {
+          clearTimeout(autoTimer);
+          autoTimer = undefined;
+        }
+      };
+      const autoTick = async (list: HTMLElement) => {
+        if (!state.autoRefresh || !list.isConnected) {
+          autoTimer = undefined;
+          return;
+        }
+        try {
+          const fresh = await recordings();
+          const changed =
+            fresh.length !== state.recs.length ||
+            fresh.some((r, i) => r.path !== state.recs[i]?.path || r.decoded !== state.recs[i]?.decoded);
+          if (changed) {
+            const cur = state.recs[state.rec]?.path;
+            state.recs.splice(0, state.recs.length, ...fresh);
+            const i = fresh.findIndex((r) => r.path === cur);
+            state.rec = i >= 0 ? i : 0;
+            state.gvgPick = undefined;
+            dropGvgCaches(state);
+            await draw();
+          }
+        } catch {
+          /* следующая попытка через 10 секунд */
+        }
+        if (state.autoRefresh && list.isConnected) {
+          autoTimer = window.setTimeout(() => void autoTick(list), 10_000);
+        }
+      };
       root.addEventListener("click", (e) => {
         const t = e.target as HTMLElement;
         if (t.closest("input[data-pick]")) return;
@@ -96,6 +130,16 @@ export async function renderAnalysis(): Promise<PageResult> {
         }
         if (t.closest("[data-pick-show]")) {
           dropGvgCaches(state);
+          void draw();
+          return;
+        }
+        if (t.closest("[data-auto-recs]")) {
+          state.autoRefresh = !state.autoRefresh;
+          stopAuto();
+          if (state.autoRefresh) {
+            const list = root.querySelector<HTMLElement>("#an-list");
+            if (list) void autoTick(list);
+          }
           void draw();
           return;
         }
@@ -409,7 +453,7 @@ function recStatus(r: Recording): string {
 
 function recList(s: State): string {
   const vis = visibleRecs(s);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button></div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
@@ -433,7 +477,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   const vis = visibleRecs(s);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button>
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>
