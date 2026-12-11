@@ -2,6 +2,7 @@
 import { meritClan, meritUnity } from "../api";
 import { mountGrid } from "../components/grid";
 import type { MeritPoint, PageResult, UnityPoint } from "../types";
+import { esc } from "../util";
 
 const DAY_MS = 86_400_000;
 const WEEKDAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
@@ -66,6 +67,83 @@ function monthLabel(key: string): string {
 
 function delta(v: number): string {
   return v > 0 ? `+${v}` : String(v);
+}
+
+/** Короткая запись крупных сумм для подписи на графике. */
+function compact(n: number): string {
+  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}кк`;
+  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}к`;
+  return String(n);
+}
+
+interface BarPoint {
+  key: string;
+  label: string;
+  value: number;
+}
+
+/** Горизонтальные полосы: подписи читаются лучше, чем у вертикальных. */
+function barChart(title: string, points: BarPoint[], selected: string): string {
+  if (!points.length) return "";
+  const max = Math.max(...points.map((p) => p.value), 1);
+  return `<div class="mchart"><div class="mchart-title">${esc(title)}</div><div class="mrows">${points
+    .map(
+      (p) =>
+        `<div class="mrow ${p.key === selected ? "on" : ""}" title="${esc(p.label)}: ${esc(compact(p.value))}">
+          <span class="mlabel">${esc(p.label)}</span>
+          <span class="mtrack"><i style="width:${Math.max(2, Math.round((100 * p.value) / max))}%"></i></span>
+          <b>${esc(compact(p.value))}</b>
+        </div>`,
+    )
+    .join("")}</div></div>`;
+}
+
+/** Сумма последних известных значений доблести по неделям. */
+function weekTotals(points: MeritPoint[]): BarPoint[] {
+  const weeks = new Map<string, Map<number, { ts: number; merit: number }>>();
+  for (const p of points) {
+    const week = weekStartOf(p.ts);
+    const chars = weeks.get(week) ?? new Map<number, { ts: number; merit: number }>();
+    const old = chars.get(p.id);
+    if (!old || p.ts >= old.ts) chars.set(p.id, { ts: p.ts, merit: p.merit });
+    weeks.set(week, chars);
+  }
+  return [...weeks.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, chars]) => ({
+      key,
+      label: weekLabel(key),
+      value: [...chars.values()].reduce((sum, x) => sum + x.merit, 0),
+    }));
+}
+
+/** Сумма последних известных значений единства по месяцам. */
+function unityTotals(points: UnityPoint[]): BarPoint[] {
+  const months = new Map<string, Map<number, { ts: number; unity: number }>>();
+  for (const p of points) {
+    const month = unityMonthKey(p.ts);
+    const guilds = months.get(month) ?? new Map<number, { ts: number; unity: number }>();
+    const old = guilds.get(p.id);
+    if (!old || p.ts >= old.ts) guilds.set(p.id, { ts: p.ts, unity: p.unity });
+    months.set(month, guilds);
+  }
+  return [...months.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, guilds]) => ({
+      key,
+      label: monthLabel(key),
+      value: [...guilds.values()].reduce((sum, x) => sum + x.unity, 0),
+    }));
+}
+
+/** Оставить последние 16 точек, но не потерять выбранную. */
+function chartPoints(all: BarPoint[], selected: string): BarPoint[] {
+  let shown = all.slice(-16);
+  if (!shown.some((p) => p.key === selected)) {
+    const cur = all.find((p) => p.key === selected);
+    if (cur) shown = [cur, ...shown.slice(-15)];
+  }
+  return shown;
 }
 
 function iconCell(gid: number, icons: Record<string, string[]>): string {
@@ -260,7 +338,12 @@ function drawClan(
   controls.querySelector<HTMLSelectElement>("#merit-day")!.onchange = (e) =>
     onFilterDay(Number((e.target as HTMLSelectElement).value));
 
-  grid.innerHTML = `<div data-gridbox="merit-clan"></div>`;
+  const chart = barChart(
+    "Доблесть по неделям · сумма последних значений",
+    chartPoints(weekTotals(points), week),
+    week,
+  );
+  grid.innerHTML = `${chart}<div data-gridbox="merit-clan"></div>`;
   mountGrid(
     grid,
     "merit-clan",
@@ -336,7 +419,12 @@ function drawUnity(
   controls.querySelector<HTMLSelectElement>("#merit-month")!.onchange = (e) =>
     onMonth((e.target as HTMLSelectElement).value);
 
-  grid.innerHTML = `<div data-gridbox="merit-unity"></div>`;
+  const chart = barChart(
+    "Единство по месяцам · сумма по гильдиям",
+    chartPoints(unityTotals(points), month),
+    month,
+  );
+  grid.innerHTML = `${chart}<div data-gridbox="merit-unity"></div>`;
   mountGrid(
     grid,
     "merit-unity",
