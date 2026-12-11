@@ -30,6 +30,10 @@ export interface GridOptions {
   noEdit?: number[];
   /** Фильтры-списки вместо текстового поля. */
   selectFilters?: Record<number, SelectFilter>;
+  /** Начальные значения фильтров колонок. */
+  initialFilters?: Record<number, string>;
+  /** Изменение фильтров колонок: можно сохранить между перерисовками. */
+  onFilterChange?: (filters: Record<number, string>) => void;
   /** Включать перенос строк по умолчанию. */
   defaultWrap?: boolean;
   onEditCell?: (row: number, col: number, value: string) => void | Promise<void>;
@@ -67,6 +71,40 @@ function isIdColumn(h: string): boolean {
 
 function cellText(v: string): string {
   return v.startsWith("\u0001") ? v.slice(1) : v;
+}
+
+/** Поля с малым числом значений получают выпадающий фильтр вместо ввода. */
+const AUTO_FILTER_MAX = 16;
+
+function autoSelectFilters(
+  header: string[],
+  rows: string[][],
+  noFilter: number[],
+  explicit: Record<number, SelectFilter>,
+): Record<number, SelectFilter> {
+  const out: Record<number, SelectFilter> = { ...explicit };
+  for (let i = 0; i < header.length; i++) {
+    if (out[i] || noFilter.includes(i) || isIdColumn(header[i])) continue;
+    const values = new Set<string>();
+    for (const row of rows) {
+      const v = (row[i] ?? "").trim();
+      if (!v || v.startsWith("\u0001")) continue;
+      values.add(v);
+      if (values.size > AUTO_FILTER_MAX) break;
+    }
+    if (values.size >= 2 && values.size <= AUTO_FILTER_MAX) {
+      out[i] = {
+        options: [
+          { label: "Все", value: "" },
+          ...[...values]
+            .sort((a, b) => a.localeCompare(b, "ru"))
+            .map((v) => ({ label: v, value: v })),
+        ],
+        match: (cell, v) => cell.trim() === v,
+      };
+    }
+  }
+  return out;
 }
 
 function toolbarHtml(header: string[], p: Prefs, actions: Action[]): string {
@@ -177,10 +215,15 @@ export function mountGrid(
   if (!box) return;
   const prefs = loadPrefs(id, opts.defaultWrap);
   const noFilter = opts.noFilter ?? [];
-  const selectFilters = opts.selectFilters ?? {};
+  const selectFilters = autoSelectFilters(
+    header,
+    rows,
+    noFilter,
+    opts.selectFilters ?? {},
+  );
   let sel = opts.selected ?? -1;
   let query = "";
-  let filters: Record<number, string> = {};
+  let filters: Record<number, string> = { ...(opts.initialFilters ?? {}) };
   let action: Action = prefs.action ?? "view";
   const actions: Action[] = ["view", "copy"];
   if (opts.onEditCell) actions.push("edit");
@@ -334,6 +377,7 @@ export function mountGrid(
         const v = (f as HTMLInputElement | HTMLSelectElement).value;
         filters[i] = selectFilters[i] ? v : v.trim().toLowerCase();
         applyFilters();
+        opts.onFilterChange?.({ ...filters });
       };
       if (f.tagName === "SELECT") (f as HTMLSelectElement).onchange = apply;
       else (f as HTMLInputElement).oninput = apply;

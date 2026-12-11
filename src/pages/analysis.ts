@@ -58,6 +58,7 @@ interface State {
   newInfo?: NewInfo;
   newInfoRec?: string;
   newTab?: string;
+  newFilters?: Record<string, Record<number, string>>;
   recFilter: "all" | "mine" | "incoming";
   autoRefresh?: boolean;
   decoding?: boolean;
@@ -410,6 +411,7 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.chatRows = undefined;
           state.tableFile = undefined;
           state.row = undefined;
+          state.newFilters = undefined;
           void draw();
           return;
         }
@@ -991,6 +993,10 @@ async function drawNewInfo(
   if (data.rows.length) {
     mountGrid(pane, `newinfo-${current[0]}`, data.header, data.rows, {
       defaultWrap: true,
+      initialFilters: s.newFilters?.[current[0]],
+      onFilterChange: (f) => {
+        (s.newFilters ??= {})[current[0]] = f;
+      },
     });
   } else {
     pane.querySelector<HTMLElement>("[data-gridbox]")!.innerHTML =
