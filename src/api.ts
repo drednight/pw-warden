@@ -287,6 +287,12 @@ export async function gvgHistoryMany(sessions: string[]): Promise<GvgHistory> {
   return invoke<GvgHistory>("gvg_history_many", { sessions });
 }
 
+/** Общий PDF по выбранным записям ГВГ. */
+export async function gvgHistoryPdf(sessions: string[]): Promise<string> {
+  if (!inTauri()) throw new Error("PDF доступен только в приложении PW Warden");
+  return invoke<string>("gvg_history_pdf", { sessions });
+}
+
 /** Выгрузить историю ГВГ в CSV. */
 export async function gvgHistoryExport(): Promise<string> {
   if (!inTauri()) return "";

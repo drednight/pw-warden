@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{Character, Guild, TableData};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -111,6 +111,50 @@ fn dir_modified(path: &Path) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Добавить колонку, если её ещё нет (SQLite не умеет ADD COLUMN IF NOT EXISTS).
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<(), String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+            params![table, column],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists == 0 {
+        conn.execute_batch(ddl).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Версионные миграции: шаг N применяется, если в базе версия меньше N.
+fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
+    let mut version = from;
+    if version < 2 {
+        ensure_column(
+            conn,
+            "sessions",
+            "started_at",
+            "ALTER TABLE sessions ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        version = 2;
+    }
+    if version < 3 {
+        for (table, column, ddl) in [
+            ("character_names", "first_seen", "ALTER TABLE character_names ADD COLUMN first_seen TEXT NOT NULL DEFAULT '';"),
+            ("character_names", "last_seen", "ALTER TABLE character_names ADD COLUMN last_seen TEXT NOT NULL DEFAULT '';"),
+            ("guild_membership", "seen_at", "ALTER TABLE guild_membership ADD COLUMN seen_at TEXT NOT NULL DEFAULT '';"),
+        ] {
+            ensure_column(conn, table, column, ddl)?;
+        }
+        version = 3;
+    }
+    if version != from {
+        conn.execute_batch(&format!("PRAGMA user_version = {version};"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Порядок разбора: старые записи раньше новых, чтобы история полей шла по времени.
@@ -465,43 +509,8 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS membership_character ON guild_membership(character_id);\n                 CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(text,author,content='chat_messages',content_rowid='id');\n                 CREATE VIRTUAL TABLE IF NOT EXISTS character_fts USING fts5(nickname,content='characters',content_rowid='id');\n                 CREATE TRIGGER IF NOT EXISTS chat_ai AFTER INSERT ON chat_messages BEGIN\n                   INSERT INTO chat_fts(rowid,text,author) VALUES(new.id,new.text,new.author);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS chat_ad AFTER DELETE ON chat_messages BEGIN\n                   INSERT INTO chat_fts(chat_fts,rowid,text,author) VALUES('delete',old.id,old.text,old.author);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS chat_au AFTER UPDATE ON chat_messages BEGIN\n                   INSERT INTO chat_fts(chat_fts,rowid,text,author) VALUES('delete',old.id,old.text,old.author);\n                   INSERT INTO chat_fts(rowid,text,author) VALUES(new.id,new.text,new.author);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS characters_ai AFTER INSERT ON characters BEGIN\n                   INSERT INTO character_fts(rowid,nickname) VALUES(new.id,new.nickname);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS characters_ad AFTER DELETE ON characters BEGIN\n                   INSERT INTO character_fts(character_fts,rowid,nickname) VALUES('delete',old.id,old.nickname);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS characters_au AFTER UPDATE ON characters BEGIN\n                   INSERT INTO character_fts(character_fts,rowid,nickname) VALUES('delete',old.id,old.nickname);\n                   INSERT INTO character_fts(rowid,nickname) VALUES(new.id,new.nickname);\n                 END;",
             )
             .map_err(|e| e.to_string())?;
-        // Миграция: колонка точного времени начала записи.
-        let has_started: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='started_at'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-            .unwrap_or(false);
-        if !has_started {
-            self.conn
-                .execute_batch("ALTER TABLE sessions ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;")
-                .map_err(|e| e.to_string())?;
-        }
-        // Миграция: история ников, классов и кланов с датами.
-        for (table, column, ddl) in [
-            ("character_names", "first_seen", "ALTER TABLE character_names ADD COLUMN first_seen TEXT NOT NULL DEFAULT '';"),
-            ("character_names", "last_seen", "ALTER TABLE character_names ADD COLUMN last_seen TEXT NOT NULL DEFAULT '';"),
-            ("guild_membership", "seen_at", "ALTER TABLE guild_membership ADD COLUMN seen_at TEXT NOT NULL DEFAULT '';"),
-        ] {
-            let exists: bool = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
-                    params![table, column],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|n| n > 0)
-                .unwrap_or(false);
-            if !exists {
-                self.conn.execute_batch(ddl).map_err(|e| e.to_string())?;
-            }
-        }
-        self.conn
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| e.to_string())?;
+        // Версионные миграции схемы: каждый шаг применяется один раз.
+        migrate(&self.conn, version)?;
         if self.meta("fts_built").is_none() {
             self.conn
                 .execute_batch(
@@ -2726,6 +2735,38 @@ mod tests {
         // 06.12.2026 20:17:10 МСК = 17:17:10 UTC
         assert_eq!(msk_epoch(b), 1_796_577_430);
         assert_eq!(parse_rec_name("мусор"), None);
+    }
+
+    #[test]
+    fn migrations_apply_once() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE sessions (id INTEGER PRIMARY KEY, path TEXT);
+             CREATE TABLE character_names (character_id INTEGER, nickname TEXT);
+             CREATE TABLE guild_membership (character_id INTEGER, guild_id INTEGER);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        migrate(&c, 1).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        for (t, col) in [
+            ("sessions", "started_at"),
+            ("character_names", "first_seen"),
+            ("character_names", "last_seen"),
+            ("guild_membership", "seen_at"),
+        ] {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+                    params![t, col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "нет {t}.{col}");
+        }
+        // Повторный запуск ничего не ломает.
+        migrate(&c, v).unwrap();
     }
 
     fn rebuild_fingerprint(db: &Db) -> Vec<(String, i64)> {

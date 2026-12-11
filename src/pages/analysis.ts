@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, decodeRunning, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, decodeRunning, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime } from "../util";
@@ -420,6 +420,27 @@ export async function renderAnalysis(): Promise<PageResult> {
             .catch((e) => {
               const out = document.getElementById("gvg-history-status");
               if (out) out.textContent = "не удалось: " + String(e);
+            });
+          return;
+        }
+        const ghp = t.closest<HTMLElement>("[data-gvg-history-pdf]");
+        if (ghp) {
+          const cur = state.recs[state.rec];
+          const picked = gvgSelected(state, cur, true);
+          const box = document.getElementById("gvg-history-status");
+          if (!picked.length) {
+            if (box) box.textContent = "выберите записи";
+            return;
+          }
+          if (box) box.textContent = "собираю PDF…";
+          void gvgHistoryPdf(picked)
+            .then((file) => {
+              const out = document.getElementById("gvg-history-status");
+              if (out) out.innerHTML = `PDF готов:<br><code>${esc(file)}</code>`;
+            })
+            .catch((e) => {
+              const out = document.getElementById("gvg-history-status");
+              if (out) out.textContent = "PDF не собран: " + String(e);
             });
           return;
         }
@@ -1100,6 +1121,7 @@ async function drawGvgAll(
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
     <div class="muted" style="font-size:12px;margin-top:6px">Одинаковые события и драконы сводятся; у игрока берётся максимальный урон, суммы не складываются.</div>
     <button class="btn" data-gvg-history-export style="width:100%;margin-top:10px">⇩ Выгрузить выбранные CSV + Markdown</button>
+    <button class="btn" data-gvg-history-pdf style="width:100%;margin-top:6px">⇩ Общий PDF по выбранным</button>
     <div id="gvg-history-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>`;
 }
 

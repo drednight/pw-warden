@@ -1685,6 +1685,28 @@ fn gvg_history_export(state: tauri::State<DbState>) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
+/// Общий PDF по всем записям ГВГ.
+#[tauri::command]
+fn gvg_history_pdf(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+) -> Result<String, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    let hist = if sessions.is_empty() {
+        gvg::history(&db)?
+    } else {
+        gvg::history_many(&db, &sessions)?
+    };
+    let report = gvg::history_report_from(hist)?;
+    if report.events.is_empty() {
+        return Err("в базе нет ГВГ".to_string());
+    }
+    let dir = data_root().join("отчёты").join("ГВГ");
+    let pdf = write_gvg_pdf(&report, &dir)?;
+    Ok(pdf.display().to_string())
+}
+
 /// Найти браузер с headless-печатью PDF (Edge есть на Windows по умолчанию).
 fn find_pdf_browser() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -2449,7 +2471,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -2483,6 +2505,14 @@ mod tests {
         if std::env::var_os("PW_REAL").is_none() {
             return;
         }
+        // Для локальной проверки: старые записи лежат в папке разработки.
+        let dev_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Запись");
+        if dev_root.is_dir() && std::env::var_os("PW_RECORDINGS").is_none() {
+            std::env::set_var("PW_RECORDINGS", &dev_root);
+        }
         let recs = recordings_inner(&BTreeSet::new()).unwrap();
         let mut db = store::Db::open().unwrap();
         let sync = db.ensure_synced().unwrap();
@@ -2506,8 +2536,23 @@ mod tests {
         assert!(!db.diplomacy().unwrap().rows.is_empty(), "нет дипломатии");
         assert!(!db.damage(10).unwrap().rows.is_empty(), "нет ударов");
         let _ = store::anomalies_report().unwrap();
-        let a = paths::recordings_root().join("06-12-2026 20-17");
-        let b = paths::recordings_root().join("07-12-2026 19-44");
+        // Запись ищем во всех корнях, включая старую папку разработки.
+        let find_rec = |name: &str| {
+            let mut roots = recording_roots();
+            roots.push(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("Запись"),
+            );
+            roots
+                .into_iter()
+                .map(|r| r.join(name))
+                .find(|p| p.is_dir())
+                .unwrap_or_else(|| panic!("нет записи {name}"))
+        };
+        let a = find_rec("06-12-2026 20-17");
+        let b = find_rec("07-12-2026 19-44");
         let cmp = store::compare_sessions(&a.display().to_string(), &b.display().to_string()).unwrap();
         assert!(!cmp.rows.is_empty(), "сравнение пусто");
         let gvg = crate::gvg::build(&db, &a.display().to_string()).unwrap();
@@ -2590,6 +2635,11 @@ mod tests {
             hist.dragons
         );
         assert!(!hist.entries.is_empty(), "история ГВГ пуста");
+        let hrep = crate::gvg::history_report_from(hist.clone()).unwrap();
+        assert!(!hrep.events.is_empty(), "общий PDF-отчёт пуст");
+        assert!(hrep.events.iter().any(|e| e.session.is_some()), "в истории нет подписи записи");
+        let hpdf = crate::write_gvg_pdf(&hrep, &zdir).unwrap();
+        assert!(hpdf.is_file(), "общий PDF истории не создан");
         let hcsv = zdir.join("история_ГВГ.csv");
         crate::gvg::history_export(&db, &hcsv).unwrap();
         assert!(hcsv.is_file(), "не создана история ГВГ");

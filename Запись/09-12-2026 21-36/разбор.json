@@ -1,0 +1,29 @@
+{
+  "parser_version": "pw-warden-parse 0.1",
+  "tables": {
+    "diplomacy": 44,
+    "guilds": 2,
+    "role_clan": 1,
+    "role_faction": 1
+  },
+  "chat": 0,
+  "damage": 0,
+  "s2c": {
+    "total": 41688,
+    "covered": 41688,
+    "lost": 0,
+    "known": 39061,
+    "unknown": 2627,
+    "packets": 75
+  },
+  "c2s": {
+    "total": 1729,
+    "covered": 1729,
+    "lost": 0,
+    "known": 809,
+    "unknown": 920,
+    "packets": 71
+  },
+  "gaps": 0,
+  "error": ""
+}

@@ -171,6 +171,8 @@ pub struct GvgEvent {
     pub event: String,
     pub date: String,
     pub dragons: Vec<GvgDragon>,
+    /// Имя записи, если событие пришло из общей истории.
+    pub session: Option<String>,
     /// Покрытие зоны: что вообще удалось увидеть, пока персонаж был на локации.
     pub coverage: Option<GvgCoverage>,
 }
@@ -224,6 +226,7 @@ pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
             event,
             date,
             dragons,
+            session: None,
             coverage: None,
         });
     }
@@ -1040,6 +1043,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
                 event,
                 date,
                 dragons,
+                session: None,
                 coverage: None,
             }
         })
@@ -1181,6 +1185,7 @@ pub fn history(db: &Db) -> Result<GvgHistory, String> {
             event: e.event.clone(),
             date: e.date.clone(),
             dragons: e.dragons.clone(),
+            session: Some(e.session_name.clone()),
             coverage: None,
         })
         .collect();
@@ -1232,6 +1237,38 @@ pub fn history_export(db: &Db, path: &Path) -> Result<(), String> {
         }
     }
     crate::write_csv(path, &head, &rows)
+}
+
+/// Общий PDF-разбор по всем записям: события истории без объединения драконов
+/// (одна запись — один блок), чтобы не считать один бой дважды.
+/// То же по готовой истории (например, по выбранным записям).
+pub fn history_report_from(hist: GvgHistory) -> Result<GvgReport, String> {
+    let mut events: Vec<GvgEvent> = hist
+        .entries
+        .into_iter()
+        .map(|e| GvgEvent {
+            event: e.event,
+            date: e.date,
+            dragons: e.dragons,
+            session: Some(e.session_name),
+            coverage: None,
+        })
+        .collect();
+    let mut n = 0;
+    for ev in &mut events {
+        for d in &mut ev.dragons {
+            n += 1;
+            d.n = n;
+            d.title = format!("Дракон {n} ({})", d.name);
+        }
+    }
+    let summary = build_summary(&events);
+    Ok(GvgReport {
+        session: "История ГВГ".to_string(),
+        events,
+        summary,
+        note: "Общий разбор по всем записям базы. Каждая запись идёт отдельным блоком, драконы не объединяются между записями.".to_string(),
+    })
 }
 
 /// Статистика за все ГВГ: только те, кто нанёс урон, с разбивкой по драконам.
@@ -1542,10 +1579,14 @@ pub fn html(r: &GvgReport) -> String {
         let _ = write!(
             h,
             "<div class=\"card\"><div class=\"sub\"><span class=\"top\" style=\"display:inline-block;margin-right:8px\">ГВГ {}</span>\
-             {} · Локация: {}</div>",
+             {} · Локация: {}{}</div>",
             html_esc(&ev.event),
             html_esc(&ev.date),
-            html_esc(&loc)
+            html_esc(&loc),
+            ev.session
+                .as_ref()
+                .map(|s| format!(" · запись: {}", html_esc(s)))
+                .unwrap_or_default()
         );
         if let Some(c) = &ev.coverage {
             let _ = write!(
