@@ -1,0 +1,54 @@
+//! Настройки приложения: пока только «мой ник» и будущие флаги.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Ник игрока: по нему подсвечиваются свои сообщения в чате.
+    pub my_nick: String,
+    /// Автоматически разбирать запись после остановки.
+    pub auto_decode: bool,
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = crate::paths::settings_file();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Settings {
+                auto_decode: true,
+                ..Default::default()
+            };
+        };
+        serde_json::from_str(&text).unwrap_or_else(|_| Settings {
+            auto_decode: true,
+            ..Default::default()
+        })
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = crate::paths::settings_file();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip() {
+        let s = Settings {
+            my_nick: "Тест".into(),
+            auto_decode: true,
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.my_nick, "Тест");
+        assert!(back.auto_decode);
+    }
+}

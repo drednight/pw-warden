@@ -1,0 +1,245 @@
+//! Пути приложения: свои данные, свои записи и старый PWtool только для импорта.
+//!
+//! Основное правило: PW Warden пишет только в `Данные` и `Запись`.
+//! Папка PWtool (`legacy_root`) используется исключительно на чтение —
+//! для одноразового импорта старых записей, ключей и базы.
+
+use std::path::{Path, PathBuf};
+
+/// Корень проекта: папка, в которой лежат `src-tauri`, `src`, `engine`.
+pub fn app_root() -> PathBuf {
+    std::env::var_os("PW_APP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+}
+
+/// Своя папка данных: база, ключи, настройки, бэкапы.
+///
+/// `PW_DATA_DIR` переопределяет путь. По умолчанию — `Данные` в корне проекта.
+pub fn data_root() -> PathBuf {
+    std::env::var_os("PW_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_root().join("Данные"))
+}
+
+/// Своя папка записей трафика.
+///
+/// `PW_RECORDINGS` переопределяет путь. По умолчанию — `Запись` в корне проекта.
+pub fn recordings_root() -> PathBuf {
+    std::env::var_os("PW_RECORDINGS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_root().join("Запись"))
+}
+
+/// Старая папка PWtool. Ищется по нескольким местам, но только на чтение.
+pub fn legacy_root() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PW_LEGACY_DIR") {
+        let p = PathBuf::from(path);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let root = app_root();
+    let mut candidates = vec![
+        root.parent()
+            .map(|p| p.join("pw-tool").join("PWtool"))
+            .unwrap_or_default(),
+        root.parent()
+            .map(|p| p.join("PW-Tool").join("PWtool"))
+            .unwrap_or_default(),
+        root.join("PWtool"),
+        PathBuf::from(r"C:\Projects\Клан-доблесть\PW-Tool\PWtool"),
+    ];
+    candidates.dedup();
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+/// Старые записи PWtool.
+#[allow(dead_code)]
+pub fn legacy_recordings_root() -> Option<PathBuf> {
+    legacy_root()
+        .map(|p| p.join("Записи"))
+        .filter(|p| p.is_dir())
+}
+
+/// Все корни записей: свои, плюс старые PWtool для чтения таблиц.
+#[allow(dead_code)]
+pub fn all_recording_roots() -> Vec<PathBuf> {
+    let mut roots = vec![recordings_root()];
+    if let Some(legacy) = legacy_recordings_root() {
+        if legacy != roots[0] {
+            roots.push(legacy);
+        }
+    }
+    roots
+}
+
+/// Корни для списка записей в интерфейсе: только свои.
+///
+/// Старые записи PWtool уже перенесены как pcap; их таблицы читаются через
+/// `all_recording_roots`, но в списке они не дублируются.
+pub fn recording_roots() -> Vec<PathBuf> {
+    vec![recordings_root()]
+}
+
+/// Свой файл базы SQLite.
+pub fn db_path() -> PathBuf {
+    data_root().join("pwwarden.db")
+}
+
+/// Свой файл ключей.
+pub fn keys_path() -> PathBuf {
+    data_root().join("ключи").join("keys.txt")
+}
+
+/// Старый файл ключей PWtool (только чтение при импорте).
+pub fn legacy_keys_path() -> Option<PathBuf> {
+    legacy_root()
+        .map(|p| p.join("Ключи").join("keys.txt"))
+        .filter(|p| p.is_file())
+}
+
+/// Своя папка базы и ручных правок (до перехода на SQLite).
+pub fn base_dir() -> PathBuf {
+    data_root().join("База")
+}
+
+/// Свои ручные правки, отдельно от данных записей.
+pub fn overrides_dir() -> PathBuf {
+    data_root().join("правки")
+}
+
+/// Папка настроек.
+pub fn settings_dir() -> PathBuf {
+    data_root().join("настройки")
+}
+
+/// Файл настроек.
+pub fn settings_file() -> PathBuf {
+    settings_dir().join("settings.json")
+}
+
+/// Справочники: ID → имя из elements.data и будущие каталоги.
+pub fn references_dir() -> PathBuf {
+    data_root().join("справочники")
+}
+
+/// Папка бэкапов.
+pub fn backups_dir() -> PathBuf {
+    data_root().join("бэкапы")
+}
+
+/// Папка журналов.
+pub fn logs_dir() -> PathBuf {
+    data_root().join("журналы")
+}
+
+/// Папка миграции/импорта.
+pub fn migration_dir() -> PathBuf {
+    data_root().join("миграция")
+}
+
+/// Создать основные папки приложения.
+pub fn ensure_dirs() -> std::io::Result<()> {
+    for dir in [
+        data_root(),
+        recordings_root(),
+        base_dir(),
+        overrides_dir(),
+        settings_dir(),
+        backups_dir(),
+        logs_dir(),
+        migration_dir(),
+        references_dir(),
+        keys_path().parent().map(Path::to_path_buf).unwrap_or_default(),
+    ] {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Один раз перенести старые ключи и CSV-базу PWtool в свои папки.
+///
+/// Ничего не перезаписывает: если свой файл уже есть, он остаётся.
+/// Возвращает список скопированных файлов для журнала.
+pub fn migrate_legacy_once() -> Vec<String> {
+    let mut copied = Vec::new();
+    let _ = ensure_dirs();
+    let Some(legacy) = legacy_root() else {
+        return copied;
+    };
+
+    let key_dst = keys_path();
+    if !key_dst.exists() {
+        if let Some(src) = legacy_keys_path() {
+            if let Some(parent) = key_dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &key_dst).is_ok() {
+                copied.push(format!("{} -> {}", src.display(), key_dst.display()));
+            }
+        }
+    }
+
+    let legacy_base = legacy.join("База");
+    for name in [
+        "персонажи.csv",
+        "гильдии.csv",
+        "правки.csv",
+        "удалённые.csv",
+        "гильдии_правки.csv",
+        "гильдии_удалённые.csv",
+        "факты.csv",
+        "монстры.csv",
+    ] {
+        let src = legacy_base.join(name);
+        let dst = base_dir().join(name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::create_dir_all(base_dir());
+            if std::fs::copy(&src, &dst).is_ok() {
+                copied.push(format!("{} -> {}", src.display(), dst.display()));
+            }
+        }
+    }
+
+    if !copied.is_empty() {
+        let path = migration_dir().join(format!("импорт-{}.txt", timestamp_secs()));
+        let text = format!(
+            "Одноразовый перенос данных PWtool\n\n{}\n",
+            copied.join("\n")
+        );
+        let _ = std::fs::write(path, text);
+    }
+    copied
+}
+
+fn timestamp_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_root_has_src_tauri() {
+        assert!(app_root().join("src-tauri").is_dir(), "{}", app_root().display());
+    }
+
+    #[test]
+    fn default_data_is_not_inside_recordings() {
+        assert_ne!(data_root(), recordings_root());
+        assert!(data_root().ends_with("Данные"));
+        assert!(recordings_root().ends_with("Запись"));
+    }
+}

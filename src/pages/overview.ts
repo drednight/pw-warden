@@ -15,7 +15,7 @@ export function renderOverview(): PageResult {
           <div class="file"><span>◉</span><span class="nm">Захват трафика игры</span><span class="sz">порт 29000</span></div>
           <div class="file"><span>✧</span><span class="nm">Расшифровка записи</span><span class="sz">pcap / pcapng</span></div>
           <div class="file"><span>▧</span><span class="nm">Разборы: персонажи, гильдии, чат, бои</span><span class="sz">таблицы и отчёты</span></div>
-          <div class="file"><span>◈</span><span class="nm">База: накопленные данные</span><span class="sz">pwtool.db</span></div>
+          <div class="file"><span>◈</span><span class="nm">База: накопленные данные</span><span class="sz">Данные\\pwwarden.db</span></div>
         </div>
       </div></div>
       <div class="card"><div class="hd"><span class="t">Как устроено</span></div><div class="bd muted">

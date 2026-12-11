@@ -1,0 +1,2136 @@
+//! Своя база PW Warden: SQLite, канонические персонажи/гильдии, чат и
+//! происхождение значений.
+//!
+//! CSV остаются артефактами конкретной записи. База — источник истины для
+//! «Базы» и сквозного чата. Ручные правки лежат отдельно (`manual_overrides`)
+//! и никогда не перезаписываются импортом.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+use crate::{Character, Guild, TableData};
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+pub struct Db {
+    conn: Connection,
+    path: PathBuf,
+    synced: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SyncReport {
+    pub sessions: usize,
+    pub characters: usize,
+    pub guilds: usize,
+    pub chat: usize,
+}
+
+fn ingest_version() -> String {
+    format!("{} / store 4", crate::parse::PARSER_VERSION)
+}
+
+fn now_iso() -> String {    // Для БД достаточно Unix-времени строкой; форматирование — задача UI.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs.to_string()
+}
+
+fn dir_modified(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Имя записи -> (год, месяц, день, час, минута, секунда).
+/// Понимает `06-12-2026 20-17[-10]` и `2026-12-06_20-17-10`.
+fn parse_rec_name(name: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let (date, time) = name.split_once(' ').or_else(|| name.split_once('_'))?;
+    let dp: Vec<&str> = date.split('-').collect();
+    let tp: Vec<&str> = time.split('-').collect();
+    if dp.len() != 3 || tp.len() < 2 {
+        return None;
+    }
+    let (y, m, d) = if dp[0].len() == 4 {
+        (dp[0], dp[1], dp[2])
+    } else {
+        (dp[2], dp[1], dp[0])
+    };
+    let y: i64 = y.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    let d: u32 = d.parse().ok()?;
+    let h: u32 = tp[0].parse().ok()?;
+    let mi: u32 = tp[1].parse().ok()?;
+    let s: u32 = tp.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+    Some((y, m, d, h, mi, s))
+}
+
+/// Время по Москве (UTC+3) -> Unix-секунды.
+fn msk_epoch(p: (i64, u32, u32, u32, u32, u32)) -> i64 {
+    crate::days_from_civil(p.0, p.1, p.2) * 86_400
+        + p.3 as i64 * 3600
+        + p.4 as i64 * 60
+        + p.5 as i64
+        - 3 * 3600
+}
+
+/// Точное начало записи: файл старта, иначе имя папки.
+/// Если у имени нет секунд, пробуем точное имя из базы PWtool.
+pub(crate) fn recording_started_at(dir: &Path, name: &str) -> i64 {
+    if let Ok(text) = std::fs::read_to_string(dir.join("session_start.txt")) {
+        if let Ok(v) = text.trim().parse::<i64>() {
+            if v > 0 {
+                return v;
+            }
+        }
+    }
+    let Some(p) = parse_rec_name(name) else {
+        return 0;
+    };
+    if p.5 == 0 {
+        if let Some(exact) = legacy_exact_name(name) {
+            return msk_epoch(exact);
+        }
+    }
+    msk_epoch(p)
+}
+
+/// Ищет в старой базе PWtool запись с теми же датой/часом/минутой и секундами.
+fn legacy_exact_name(name: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let p = parse_rec_name(name)?;
+    let root = crate::paths::legacy_root()?;
+    let db = root.join("База").join("pwtool.db");
+    if !db.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut stmt = conn.prepare("SELECT name FROM sessions").ok()?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .ok()?
+        .flatten()
+        .filter_map(|n| parse_rec_name(&n))
+        .filter(|q| (q.0, q.1, q.2, q.3, q.4) == (p.0, p.1, p.2, p.3, p.4))
+        .collect::<Vec<_>>();
+    names.into_iter().max_by_key(|q| q.5)
+}
+
+fn text(row: &[String], i: Option<usize>) -> String {
+    i.and_then(|i| row.get(i)).cloned().unwrap_or_default()
+}
+
+fn col(header: &[String], name: &str) -> Option<usize> {
+    header.iter().position(|h| h == name)
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProvCell {
+    offset: i64,
+    length: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProvRow {
+    packet: i64,
+    cells: BTreeMap<String, ProvCell>,
+}
+
+fn read_provenance(path: &Path) -> BTreeMap<usize, ProvRow> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(row) = v.get("row").and_then(Value::as_u64) else {
+            continue;
+        };
+        let mut pr = ProvRow {
+            packet: v.get("packet").and_then(Value::as_i64).unwrap_or(0),
+            ..Default::default()
+        };
+        if let Some(cells) = v.get("cells").and_then(Value::as_array) {
+            for c in cells {
+                let Some(field) = c.get("field").and_then(Value::as_str) else {
+                    continue;
+                };
+                pr.cells.insert(
+                    field.to_string(),
+                    ProvCell {
+                        offset: c.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                        length: c.get("length").and_then(Value::as_i64).unwrap_or(0),
+                    },
+                );
+            }
+        }
+        out.insert(row as usize, pr);
+    }
+    out
+}
+
+fn read_table(path: &Path) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    crate::read_csv(path).ok()
+}
+
+impl Db {
+    pub fn open() -> Result<Db, String> {
+        let path = crate::paths::db_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let conn = Connection::open(&path)
+            .map_err(|e| format!("не удалось открыть {}: {e}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;",
+        )
+        .map_err(|e| e.to_string())?;
+        let db = Db {
+            conn,
+            path,
+            synced: false,
+        };
+        db.ensure_schema()?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn ensure_schema(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS sessions (
+                    id INTEGER PRIMARY KEY,
+                    path TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL DEFAULT '',
+                    modified INTEGER NOT NULL DEFAULT 0,
+                    parser_version TEXT NOT NULL DEFAULT '',
+                    coverage REAL NOT NULL DEFAULT 0,
+                    imported_at TEXT NOT NULL DEFAULT '',
+                    started_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS observations (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    parser TEXT NOT NULL,
+                    entity TEXT NOT NULL,
+                    entity_key TEXT NOT NULL DEFAULT '',
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL DEFAULT '',
+                    packet_offset INTEGER,
+                    value_offset INTEGER,
+                    value_length INTEGER
+                 );
+                 CREATE TABLE IF NOT EXISTS characters (
+                    id INTEGER PRIMARY KEY,
+                    nickname TEXT NOT NULL DEFAULT '',
+                    class TEXT NOT NULL DEFAULT '',
+                    guild_id INTEGER,
+                    level TEXT NOT NULL DEFAULT '',
+                    post TEXT NOT NULL DEFAULT '',
+                    merit TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS character_names (
+                    character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+                    nickname TEXT NOT NULL,
+                    PRIMARY KEY (character_id, nickname)
+                 );
+                 CREATE TABLE IF NOT EXISTS guilds (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    members INTEGER NOT NULL DEFAULT 0,
+                    unity INTEGER NOT NULL DEFAULT 0,
+                    rank INTEGER NOT NULL DEFAULT 0,
+                    master_id INTEGER,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS guild_names (
+                    guild_id INTEGER NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, name)
+                 );
+                 CREATE TABLE IF NOT EXISTS guild_membership (
+                    character_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    post TEXT NOT NULL DEFAULT '',
+                    session_id INTEGER NOT NULL,
+                    PRIMARY KEY (character_id, guild_id, session_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS clan_members (
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    character_id INTEGER NOT NULL,
+                    nickname TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL DEFAULT '',
+                    class TEXT NOT NULL DEFAULT '',
+                    post TEXT NOT NULL DEFAULT '',
+                    merit TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (session_id, character_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    ts TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    channel INTEGER NOT NULL DEFAULT 0,
+                    emotion INTEGER NOT NULL DEFAULT 0,
+                    author_id INTEGER,
+                    author TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL DEFAULT '',
+                    packet_offset INTEGER,
+                    UNIQUE(session_id, packet_offset)
+                 );
+                 CREATE TABLE IF NOT EXISTS guild_events (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    character_id INTEGER NOT NULL DEFAULT 0,
+                    second_id INTEGER NOT NULL DEFAULT 0,
+                    guild_id INTEGER NOT NULL DEFAULT 0,
+                    event INTEGER NOT NULL DEFAULT 0,
+                    kind INTEGER NOT NULL DEFAULT 0,
+                    nickname TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS diplomacy (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    number INTEGER NOT NULL DEFAULT 0,
+                    kind INTEGER NOT NULL DEFAULT 0,
+                    value INTEGER NOT NULL DEFAULT 0,
+                    guild_name TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE IF NOT EXISTS damage_hits (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL DEFAULT 0,
+                    time REAL,
+                    attacker INTEGER,
+                    target INTEGER NOT NULL DEFAULT 0,
+                    packet_target INTEGER NOT NULL DEFAULT 0,
+                    skill INTEGER NOT NULL DEFAULT 0,
+                    damage INTEGER NOT NULL DEFAULT 0,
+                    flag INTEGER NOT NULL DEFAULT 0,
+                    extra INTEGER NOT NULL DEFAULT 0,
+                    variant INTEGER NOT NULL DEFAULT 0,
+                    direction INTEGER NOT NULL DEFAULT 2,
+                    packet INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS catalog_items (
+                    section INTEGER NOT NULL DEFAULT 0,
+                    id INTEGER NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (section, id)
+                 );
+                 CREATE TABLE IF NOT EXISTS skill_names (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    priority INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS manual_overrides (
+                    entity TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (entity, entity_id, field)
+                 );
+                 CREATE TABLE IF NOT EXISTS hidden_entities (
+                    entity TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    excluded_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (entity, entity_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS obs_session ON observations(session_id);
+                 CREATE INDEX IF NOT EXISTS obs_entity ON observations(entity, entity_key);
+                 CREATE INDEX IF NOT EXISTS chat_session ON chat_messages(session_id, packet_offset);
+                 CREATE INDEX IF NOT EXISTS chat_author ON chat_messages(author);
+                 CREATE INDEX IF NOT EXISTS clan_session ON clan_members(session_id);
+                 CREATE INDEX IF NOT EXISTS membership_character ON guild_membership(character_id);\n                 CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(text,author,content='chat_messages',content_rowid='id');\n                 CREATE VIRTUAL TABLE IF NOT EXISTS character_fts USING fts5(nickname,content='characters',content_rowid='id');\n                 CREATE TRIGGER IF NOT EXISTS chat_ai AFTER INSERT ON chat_messages BEGIN\n                   INSERT INTO chat_fts(rowid,text,author) VALUES(new.id,new.text,new.author);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS chat_ad AFTER DELETE ON chat_messages BEGIN\n                   INSERT INTO chat_fts(chat_fts,rowid,text,author) VALUES('delete',old.id,old.text,old.author);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS chat_au AFTER UPDATE ON chat_messages BEGIN\n                   INSERT INTO chat_fts(chat_fts,rowid,text,author) VALUES('delete',old.id,old.text,old.author);\n                   INSERT INTO chat_fts(rowid,text,author) VALUES(new.id,new.text,new.author);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS characters_ai AFTER INSERT ON characters BEGIN\n                   INSERT INTO character_fts(rowid,nickname) VALUES(new.id,new.nickname);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS characters_ad AFTER DELETE ON characters BEGIN\n                   INSERT INTO character_fts(character_fts,rowid,nickname) VALUES('delete',old.id,old.nickname);\n                 END;\n                 CREATE TRIGGER IF NOT EXISTS characters_au AFTER UPDATE ON characters BEGIN\n                   INSERT INTO character_fts(character_fts,rowid,nickname) VALUES('delete',old.id,old.nickname);\n                   INSERT INTO character_fts(rowid,nickname) VALUES(new.id,new.nickname);\n                 END;",
+            )
+            .map_err(|e| e.to_string())?;
+        // Миграция: колонка точного времени начала записи.
+        let has_started: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='started_at'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_started {
+            self.conn
+                .execute_batch("ALTER TABLE sessions ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;")
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        if self.meta("fts_built").is_none() {
+            self.conn
+                .execute_batch(
+                    "INSERT INTO chat_fts(chat_fts) VALUES('rebuild');
+                     INSERT INTO character_fts(character_fts) VALUES('rebuild');",
+                )
+                .map_err(|e| e.to_string())?;
+            self.set_meta("fts_built", "1")?;
+        }
+        Ok(())
+    }
+
+    fn meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Первичная синхронизация: база PWtool (один раз) и все записи с таблицами.
+    pub fn ensure_synced(&mut self) -> Result<SyncReport, String> {
+        if self.synced {
+            return self.stats();
+        }
+        if self.meta("base_imported").is_none() {
+            self.import_base()?;
+            self.set_meta("base_imported", "1")?;
+        }
+        if self.meta("csv_overrides_imported").is_none() {
+            self.import_csv_overrides()?;
+            self.set_meta("csv_overrides_imported", "1")?;
+        }
+        if self.meta("catalog_imported").is_none() && self.import_catalog()? {
+            self.set_meta("catalog_imported", "1")?;
+        }
+        if self.meta("skills_imported").is_none() && self.import_skill_names()? {
+            self.set_meta("skills_imported", "1")?;
+        }
+        self.backfill_started_at()?;
+        let mut dirs: Vec<PathBuf> = crate::paths::recording_roots()
+            .into_iter()
+            .flat_map(|root| {
+                std::fs::read_dir(root)
+                    .map(|rd| {
+                        rd.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.join("таблицы").is_dir())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        dirs.sort_by_key(|p| dir_modified(p));
+        for dir in dirs {
+            let path = dir.display().to_string();
+            let modified = dir_modified(&dir);
+            if self.session_is_current(&path, modified) {
+                continue;
+            }
+            let _ = self.ingest_session(&dir);
+        }
+        self.synced = true;
+        self.stats()
+    }
+
+    /// Дозаполняет точное время старта у уже импортированных записей.
+    fn backfill_started_at(&mut self) -> Result<(), String> {
+        let rows: Vec<(i64, String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, path, name FROM sessions WHERE started_at=0")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        for (id, path, name) in rows {
+            let ts = recording_started_at(Path::new(&path), &name);
+            if ts > 0 {
+                self.conn
+                    .execute("UPDATE sessions SET started_at=?1 WHERE id=?2", params![ts, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn import_skill_names(&mut self) -> Result<bool, String> {
+        let Some(root) = crate::paths::legacy_root() else {
+            return Ok(false);
+        };
+        let path = root.join("База").join("pwtool.db");
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let src = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| format!("не удалось открыть {}: {e}", path.display()))?;
+        let mut stmt = src
+            .prepare("SELECT id,name,status,priority FROM skill_names")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut n = 0usize;
+        {
+            let mut ins = tx
+                .prepare("INSERT OR REPLACE INTO skill_names(id,name,status,priority) VALUES(?1,?2,?3,?4)")
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, name, status, priority) = row.map_err(|e| e.to_string())?;
+                ins.execute(params![id, name, status, priority])
+                    .map_err(|e| e.to_string())?;
+                n += 1;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    fn import_base(&mut self) -> Result<(), String> {
+        let own = crate::paths::base_dir();
+        let legacy = crate::paths::legacy_root().map(|p| p.join("База"));
+        let base = if own.join("персонажи.csv").is_file() || own.join("гильдии.csv").is_file() {
+            own
+        } else if let Some(legacy) = legacy {
+            legacy
+        } else {
+            return Ok(());
+        };
+
+        let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
+        if let Some((h, rows)) = read_table(&base.join("гильдии.csv")) {
+            for r in rows {
+                let Ok(id) = text(&r, col(&h, "id")).parse::<u32>() else {
+                    continue;
+                };
+                let name = text(&r, col(&h, "Название"));
+                name_to_id.entry(name.clone()).or_insert(id);
+                Self::upsert_guild(&self.conn, id, &name, 0, 0, 0, 0)?;
+            }
+        }
+        if let Some((h, rows)) = read_table(&base.join("персонажи.csv")) {
+            for r in rows {
+                let Ok(id) = text(&r, col(&h, "id")).parse::<u32>() else {
+                    continue;
+                };
+                let mut guild_id = text(&r, col(&h, "ID клана")).parse::<u32>().unwrap_or(0);
+                if guild_id == 0 {
+                    let guild_name = text(&r, col(&h, "Клан"));
+                    guild_id = name_to_id.get(&guild_name).copied().unwrap_or(0);
+                }
+                Self::upsert_character(
+                    &self.conn,
+                    id,
+                    &text(&r, col(&h, "Никнейм")),
+                    &text(&r, col(&h, "Класс")),
+                    guild_id,
+                    &text(&r, col(&h, "Уровень")),
+                    &text(&r, col(&h, "Должность")),
+                    &text(&r, col(&h, "Доблесть")),
+                )?;
+                if guild_id != 0 {
+                    self.conn
+                        .execute(
+                            "INSERT OR IGNORE INTO guild_membership(character_id,guild_id,post,session_id)
+                             VALUES(?1,?2,?3,0)",
+                            params![
+                                id as i64,
+                                guild_id as i64,
+                                text(&r, col(&h, "Должность"))
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Старые CSV-правки переносятся в `manual_overrides`/`hidden_entities` один раз.
+    fn import_csv_overrides(&mut self) -> Result<(), String> {
+        let own = crate::paths::base_dir();
+        let legacy = crate::paths::legacy_root().map(|p| p.join("База"));
+        let base = if own.join("правки.csv").is_file()
+            || own.join("гильдии_правки.csv").is_file()
+            || own.join("удалённые.csv").is_file()
+            || own.join("гильдии_удалённые.csv").is_file()
+        {
+            own
+        } else if let Some(legacy) = legacy {
+            legacy
+        } else {
+            return Ok(());
+        };
+        if let Some((h, rows)) = read_table(&base.join("правки.csv")) {
+            for r in rows {
+                let Ok(id) = text(&r, col(&h, "id")).parse::<u32>() else {
+                    continue;
+                };
+                for (field, value) in [
+                    ("nickname", text(&r, col(&h, "Никнейм"))),
+                    ("class", text(&r, col(&h, "Класс"))),
+                    ("guild", text(&r, col(&h, "Клан"))),
+                    ("guild_id", text(&r, col(&h, "ID клана"))),
+                    ("level", text(&r, col(&h, "Уровень"))),
+                    ("post", text(&r, col(&h, "Должность"))),
+                ] {
+                    if !value.is_empty() {
+                        self.set_override("character", id, field, &value)?;
+                    }
+                }
+            }
+        }
+        if let Some((h, rows)) = read_table(&base.join("гильдии_правки.csv")) {
+            for r in rows {
+                let Ok(id) = text(&r, col(&h, "id")).parse::<u32>() else {
+                    continue;
+                };
+                for (field, value) in [
+                    ("name", text(&r, col(&h, "Название"))),
+                    ("members", text(&r, col(&h, "Участников"))),
+                    ("master", text(&r, col(&h, "Мастер"))),
+                ] {
+                    if !value.is_empty() {
+                        self.set_override("guild", id, field, &value)?;
+                    }
+                }
+            }
+        }
+        for (file, entity) in [
+            ("удалённые.csv", "character"),
+            ("гильдии_удалённые.csv", "guild"),
+        ] {
+            if let Some((_, rows)) = read_table(&base.join(file)) {
+                for r in rows {
+                    if let Some(id) = r.first().and_then(|v| v.parse::<u32>().ok()) {
+                        self.hide_entity(entity, id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Импорт `elements.data` ID → имя. Возвращает false, если файла нет.
+    fn import_catalog(&mut self) -> Result<bool, String> {
+        let path = crate::paths::references_dir().join("elements_id_имена.csv");
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let Some((h, rows)) = read_table(&path) else {
+            return Ok(false);
+        };
+        let (sec_i, id_i, name_i) = (
+            col(&h, "секция"),
+            col(&h, "id"),
+            col(&h, "имя"),
+        );
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for r in &rows {
+            let Ok(id) = text(r, id_i).trim().parse::<i64>() else {
+                continue;
+            };
+            let section = text(r, sec_i).trim().parse::<i64>().unwrap_or(0);
+            let name = text(r, name_i);
+            if name.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO catalog_items(section,id,name) VALUES(?1,?2,?3)",
+                params![section, id, name],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn upsert_character(
+        conn: &Connection,
+        id: u32,
+        nick: &str,
+        class: &str,
+        guild_id: u32,
+        level: &str,
+        post: &str,
+        merit: &str,
+    ) -> Result<(), String> {
+        let now = now_iso();
+        conn.execute(
+                "INSERT INTO characters(id,nickname,class,guild_id,level,post,merit,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   nickname=CASE WHEN excluded.nickname<>'' THEN excluded.nickname ELSE characters.nickname END,
+                   class=CASE WHEN excluded.class<>'' THEN excluded.class ELSE characters.class END,
+                   guild_id=CASE WHEN excluded.guild_id IS NOT NULL AND excluded.guild_id<>0 THEN excluded.guild_id ELSE characters.guild_id END,
+                   level=CASE WHEN excluded.level<>'' THEN excluded.level ELSE characters.level END,
+                   post=CASE WHEN excluded.post<>'' THEN excluded.post ELSE characters.post END,
+                   merit=CASE WHEN excluded.merit<>'' THEN excluded.merit ELSE characters.merit END,
+                   updated_at=excluded.updated_at",
+                params![
+                    id as i64,
+                    nick,
+                    class,
+                    if guild_id == 0 { None } else { Some(guild_id as i64) },
+                    level,
+                    post,
+                    merit,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if !nick.is_empty() {
+            conn.execute(
+                    "INSERT OR IGNORE INTO character_names(character_id,nickname) VALUES(?1,?2)",
+                    params![id as i64, nick],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn upsert_guild(
+        conn: &Connection,
+        id: u32,
+        name: &str,
+        members: u32,
+        unity: u32,
+        rank: u32,
+        master: u32,
+    ) -> Result<(), String> {
+        let now = now_iso();
+        conn.execute(
+                "INSERT INTO guilds(id,name,members,unity,rank,master_id,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE guilds.name END,
+                   members=CASE WHEN excluded.members>0 THEN excluded.members ELSE guilds.members END,
+                   unity=CASE WHEN excluded.unity>0 THEN excluded.unity ELSE guilds.unity END,
+                   rank=CASE WHEN excluded.rank>0 THEN excluded.rank ELSE guilds.rank END,
+                   master_id=CASE WHEN excluded.master_id IS NOT NULL AND excluded.master_id<>0 THEN excluded.master_id ELSE guilds.master_id END,
+                   updated_at=excluded.updated_at",
+                params![
+                    id as i64,
+                    name,
+                    members as i64,
+                    unity as i64,
+                    rank as i64,
+                    if master == 0 { None } else { Some(master as i64) },
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if !name.is_empty() {
+            conn.execute(
+                    "INSERT OR IGNORE INTO guild_names(guild_id,name) VALUES(?1,?2)",
+                    params![id as i64, name],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn insert_observations(
+        conn: &Connection,
+        session_id: i64,
+        parser: &str,
+        entity: &str,
+        key: &str,
+        header: &[String],
+        rows: &[Vec<String>],
+        prov: &BTreeMap<usize, ProvRow>,
+    ) -> Result<(), String> {
+        for (i, row) in rows.iter().enumerate() {
+            let p = prov.get(&i);
+            let row_key = if key.is_empty() {
+                row.first().cloned().unwrap_or_default()
+            } else {
+                key.to_string()
+            };
+            for (j, field) in header.iter().enumerate() {
+                let value = row.get(j).cloned().unwrap_or_default();
+                if value.is_empty() {
+                    continue;
+                }
+                let (offset, length, packet) = match p.and_then(|p| p.cells.get(field)) {
+                    Some(c) => (
+                        Some(c.offset),
+                        Some(c.length),
+                        Some(p.map(|p| p.packet).unwrap_or(0)),
+                    ),
+                    None => (None, None, p.map(|p| p.packet)),
+                };
+                conn.execute(
+                        "INSERT INTO observations(session_id,parser,entity,entity_key,field,value,packet_offset,value_offset,value_length)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![
+                            session_id,
+                            parser,
+                            entity,
+                            row_key,
+                            field,
+                            value,
+                            packet,
+                            offset,
+                            length
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Прочитать одну запись и обновить базу. Идемпотентно для этой записи.
+    pub fn ingest_session(&mut self, dir: &Path) -> Result<(), String> {
+        let tables = dir.join("таблицы");
+        if !tables.is_dir() {
+            return Ok(());
+        }
+        let path = dir.display().to_string();
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let modified = dir_modified(dir);
+        let started_at = recording_started_at(dir, &name);
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO sessions(path,name,modified,parser_version,imported_at,started_at) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(path) DO UPDATE SET name=excluded.name, modified=excluded.modified,
+               parser_version=excluded.parser_version, imported_at=excluded.imported_at,
+               started_at=CASE WHEN excluded.started_at>0 THEN excluded.started_at ELSE sessions.started_at END",
+            params![
+                path,
+                name,
+                modified,
+                ingest_version(),
+                now_iso(),
+                started_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let sid: i64 = tx
+            .query_row("SELECT id FROM sessions WHERE path=?1", params![path], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        for table in [
+            "observations",
+            "chat_messages",
+            "clan_members",
+            "guild_membership",
+            "guild_events",
+            "diplomacy",
+            "damage_hits",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), params![sid])
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Гильдии — первыми: их названия нужны для membership.
+        if let Some((h, rows)) = read_table(&tables.join("guilds.csv")) {
+            let prov = read_provenance(&tables.join("guilds.provenance.jsonl"));
+            let (id_i, name_i) = (col(&h, "ID"), col(&h, "Название"));
+            for (i, r) in rows.iter().enumerate() {
+                let Ok(id) = text(r, id_i).parse::<u32>() else { continue };
+                let name = text(r, name_i);
+                Self::upsert_guild(
+                    &tx,
+                    id,
+                    &name,
+                    text(r, col(&h, "Участников")).parse().unwrap_or(0),
+                    text(r, col(&h, "Рейтинг единства")).parse().unwrap_or(0),
+                    text(r, col(&h, "Ранг")).parse().unwrap_or(0),
+                    text(r, col(&h, "Мастер")).parse().unwrap_or(0),
+                )?;
+                let key = id.to_string();
+                Self::insert_observations(&tx,
+                    sid,
+                    "tables.guilds",
+                    "guild",
+                    &key,
+                    &h,
+                    std::slice::from_ref(r),
+                    &BTreeMap::from([(0, prov.get(&i).cloned().unwrap_or_default())]),
+                )?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&tables.join("entities.csv")) {
+            let prov = read_provenance(&tables.join("entities.provenance.jsonl"));
+            for r in &rows {
+                let Ok(id) = text(r, col(&h, "id")).parse::<u32>() else { continue };
+                Self::upsert_character(&tx,id, &text(r, col(&h, "Никнейм")), "", 0, "", "", "")?;
+            }
+            Self::insert_observations(&tx,sid, "tables.entities", "character", "", &h, &rows, &prov)?;
+        }
+
+        if let Some((h, rows)) = read_table(&tables.join("clan.csv")) {
+            let prov = read_provenance(&tables.join("clan.provenance.jsonl"));
+            for r in &rows {
+                let Ok(id) = text(r, col(&h, "id")).parse::<u32>() else { continue };
+                Self::upsert_character(&tx,
+                    id,
+                    &text(r, col(&h, "Никнейм")),
+                    &text(r, col(&h, "Класс")),
+                    0,
+                    &text(r, col(&h, "Уровень")),
+                    &text(r, col(&h, "Должность")),
+                    &text(r, col(&h, "Доблесть")),
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO clan_members(session_id,character_id,nickname,title,level,class,post,merit)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![
+                        sid,
+                        id as i64,
+                        text(r, col(&h, "Никнейм")),
+                        text(r, col(&h, "Титул")),
+                        text(r, col(&h, "Уровень")),
+                        text(r, col(&h, "Класс")),
+                        text(r, col(&h, "Должность")),
+                        text(r, col(&h, "Доблесть"))
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Self::insert_observations(&tx,sid, "tables.clan", "character", "", &h, &rows, &prov)?;
+        }
+
+        if let Some((h, rows)) = read_table(&tables.join("classes.csv")) {
+            let prov = read_provenance(&tables.join("classes.provenance.jsonl"));
+            for r in &rows {
+                let Ok(id) = text(r, col(&h, "id")).parse::<u32>() else { continue };
+                Self::upsert_character(&tx,
+                    id,
+                    &text(r, col(&h, "Никнейм")),
+                    &text(r, col(&h, "Класс")),
+                    0,
+                    "",
+                    "",
+                    "",
+                )?;
+            }
+            Self::insert_observations(&tx,sid, "tables.classes", "character", "", &h, &rows, &prov)?;
+        }
+
+        for (file, parser) in [
+            ("role_faction.csv", "tables.role_faction"),
+            ("role_clan.csv", "tables.role_clan"),
+        ] {
+            let Some((h, rows)) = read_table(&tables.join(file)) else { continue };
+            let prov = read_provenance(&tables.join(file.replace(".csv", ".provenance.jsonl")));
+            for r in &rows {
+                let Ok(id) = text(r, col(&h, "id")).parse::<u32>() else { continue };
+                let guild_id = text(r, col(&h, "Клан")).parse::<u32>().unwrap_or(0);
+                Self::upsert_character(&tx,
+                    id,
+                    &text(r, col(&h, "Никнейм")),
+                    &text(r, col(&h, "Класс")),
+                    guild_id,
+                    "",
+                    &text(r, col(&h, "Должность")),
+                    "",
+                )?;
+                if guild_id != 0 {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO guild_membership(character_id,guild_id,post,session_id)
+                         VALUES(?1,?2,?3,?4)",
+                        params![
+                            id as i64,
+                            guild_id as i64,
+                            text(r, col(&h, "Должность")),
+                            sid
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            Self::insert_observations(&tx,sid, parser, "character", "", &h, &rows, &prov)?;
+        }
+
+        if let Some((h, rows)) = read_table(&tables.join("guild_events.csv")) {
+            for r in &rows {
+                tx.execute(
+                    "INSERT INTO guild_events(session_id,character_id,second_id,guild_id,event,kind,nickname)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        sid,
+                        text(r, col(&h, "Персонаж")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Второй")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Гильдия")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Событие")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Тип")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Никнейм"))
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&tables.join("diplomacy.csv")) {
+            for r in &rows {
+                tx.execute(
+                    "INSERT INTO diplomacy(session_id,number,kind,value,guild_name)
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![
+                        sid,
+                        text(r, col(&h, "номер")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "вид")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "значение")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "гильдия"))
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("чат_весь.csv")) {
+            for r in &rows {
+                tx.execute(
+                    "INSERT OR IGNORE INTO chat_messages(session_id,ts,kind,channel,emotion,author_id,author,text,packet_offset)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        sid,
+                        text(r, col(&h, "время")),
+                        text(r, col(&h, "тип")),
+                        text(r, col(&h, "канал")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "набор")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "id")).parse::<i64>().ok(),
+                        text(r, col(&h, "автор")),
+                        text(r, col(&h, "текст")),
+                        text(r, col(&h, "смещение")).parse::<i64>().ok()
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("damage.csv")) {
+            for r in &rows {
+                tx.execute(
+                    "INSERT INTO damage_hits(session_id,offset,time,attacker,target,packet_target,skill,damage,flag,extra,variant,direction,packet)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    params![
+                        sid,
+                        text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "время")).parse::<f64>().ok(),
+                        text(r, col(&h, "атакующий")).parse::<i64>().ok(),
+                        text(r, col(&h, "цель")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "цель_пакета")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "навык")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "урон")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "флаг")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "доп")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "вариант")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "направление")).parse::<i64>().unwrap_or(2),
+                        text(r, col(&h, "пакет")).parse::<i64>().unwrap_or(0)
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn session_is_current(&self, path: &str, modified: i64) -> bool {
+        self.conn
+            .query_row(
+                "SELECT modified, parser_version FROM sessions WHERE path=?1",
+                params![path],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|(m, v)| m == modified && v == ingest_version())
+            .unwrap_or(false)
+    }
+
+    fn stats(&self) -> Result<SyncReport, String> {        let count = |sql: &str| -> Result<usize, String> {
+            self.conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .map(|v| v as usize)
+                .map_err(|e| e.to_string())
+        };
+        Ok(SyncReport {
+            sessions: count("SELECT count(*) FROM sessions")?,
+            characters: count("SELECT count(*) FROM characters")?,
+            guilds: count("SELECT count(*) FROM guilds")?,
+            chat: count("SELECT count(*) FROM chat_messages")?,
+        })
+    }
+
+    pub fn characters(&self) -> Result<Vec<Character>, String> {        let hidden: BTreeSet<u32> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entity_id FROM hidden_entities WHERE entity='character'")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            it.filter_map(|v| v.ok()).map(|v| v as u32).collect()
+        };
+        let mut guild_names = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id,name FROM guilds")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in it.flatten() {
+                guild_names.insert(row.0, row.1);
+            }
+        }
+        let mut names: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT character_id,nickname FROM character_names")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for (id, n) in it.flatten() {
+                names.entry(id).or_default().insert(n);
+            }
+        }
+        let mut memberships: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT character_id,guild_id FROM guild_membership")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)))
+                .map_err(|e| e.to_string())?;
+            for (id, g) in it.flatten() {
+                memberships.entry(id).or_default().insert(g);
+            }
+        }
+        let mut overrides: BTreeMap<(u32, String), String> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entity_id,field,value FROM manual_overrides WHERE entity='character'")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (id, f, v) in it.flatten() {
+                overrides.insert((id, f), v);
+            }
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,nickname,class,guild_id,level,post,merit FROM characters ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok(Character {
+                    id: r.get::<_, i64>(0)? as u32,
+                    nick: r.get::<_, String>(1)?,
+                    cls: r.get::<_, String>(2)?,
+                    guild_id: r.get::<_, Option<i64>>(3)?.unwrap_or(0) as u32,
+                    level: r.get::<_, String>(4)?,
+                    post: r.get::<_, String>(5)?,
+                    merit: r.get::<_, String>(6)?,
+                    guild: String::new(),
+                    prev_nicks: Vec::new(),
+                    clan_history: Vec::new(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::new();
+        for mut c in it.flatten() {
+            if hidden.contains(&c.id) {
+                continue;
+            }
+            if let Some(v) = overrides.get(&(c.id, "nickname".into())) {
+                if !v.is_empty() {
+                    c.nick = v.clone();
+                }
+            }
+            if let Some(v) = overrides.get(&(c.id, "class".into())) {
+                if !v.is_empty() {
+                    c.cls = v.clone();
+                }
+            }
+            if let Some(v) = overrides.get(&(c.id, "guild_id".into())) {
+                if let Ok(id) = v.parse::<u32>() {
+                    c.guild_id = id;
+                }
+            }
+            if let Some(v) = overrides.get(&(c.id, "level".into())) {
+                if !v.is_empty() {
+                    c.level = v.clone();
+                }
+            }
+            if let Some(v) = overrides.get(&(c.id, "post".into())) {
+                if !v.is_empty() {
+                    c.post = v.clone();
+                }
+            }
+            if let Some(v) = overrides.get(&(c.id, "merit".into())) {
+                if !v.is_empty() {
+                    c.merit = v.clone();
+                }
+            }
+            if let Some(v) = overrides.get(&(c.id, "guild".into())) {
+                if !v.is_empty() {
+                    c.guild = v.clone();
+                }
+            }
+            if c.guild.is_empty() {
+                if let Some(n) = guild_names.get(&c.guild_id) {
+                    c.guild = n.clone();
+                }
+            }
+            c.prev_nicks = names
+                .get(&c.id)
+                .map(|s| s.iter().filter(|n| **n != c.nick).cloned().collect())
+                .unwrap_or_default();
+            c.clan_history = memberships
+                .get(&c.id)
+                .map(|s| {
+                    s.iter()
+                        .map(|g| match guild_names.get(g) {
+                            Some(n) => format!("{} ({})", n, g),
+                            None => g.to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    pub fn character(&self, id: u32) -> Result<Option<Character>, String> {
+        Ok(self.characters()?.into_iter().find(|c| c.id == id))
+    }
+
+    pub fn guilds(&self) -> Result<Vec<Guild>, String> {
+        let hidden: BTreeSet<u32> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entity_id FROM hidden_entities WHERE entity='guild'")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            it.filter_map(|v| v.ok()).map(|v| v as u32).collect()
+        };
+        let mut overrides: BTreeMap<(u32, String), String> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entity_id,field,value FROM manual_overrides WHERE entity='guild'")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (id, f, v) in it.flatten() {
+                overrides.insert((id, f), v);
+            }
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,name,members,unity,rank,master_id FROM guilds ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok(Guild {
+                    id: r.get::<_, i64>(0)? as u32,
+                    name: r.get::<_, String>(1)?,
+                    members: r.get::<_, i64>(2)? as u32,
+                    unity: r.get::<_, i64>(3)? as u32,
+                    rank: r.get::<_, i64>(4)? as u32,
+                    master: r.get::<_, Option<i64>>(5)?.unwrap_or(0) as u32,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for mut g in it.flatten() {
+            if hidden.contains(&g.id) {
+                continue;
+            }
+            if let Some(v) = overrides.get(&(g.id, "name".into())) {
+                if !v.is_empty() {
+                    g.name = v.clone();
+                }
+            }
+            if let Some(v) = overrides.get(&(g.id, "members".into())) {
+                if let Ok(n) = v.parse::<u32>() {
+                    g.members = n;
+                }
+            }
+            if let Some(v) = overrides.get(&(g.id, "master".into())) {
+                if let Ok(n) = v.parse::<u32>() {
+                    g.master = n;
+                }
+            }
+            out.push(g);
+        }
+        Ok(out)
+    }
+
+    /// Последний состав клана из базы (без CSV-правки «Мой клан»).
+    pub fn my_clan(&self) -> Result<Option<TableData>, String> {
+        let sid: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions
+                 WHERE id IN (SELECT session_id FROM clan_members)
+                 ORDER BY modified DESC, id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(sid) = sid else { return Ok(None) };
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT character_id,nickname,title,level,class,post,merit
+                 FROM clan_members WHERE session_id=?1 ORDER BY merit DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![sid], |r| {
+                Ok(vec![
+                    r.get::<_, i64>(0)?.to_string(),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Some(TableData {
+            header: vec![
+                "id".into(),
+                "Никнейм".into(),
+                "Титул".into(),
+                "Уровень".into(),
+                "Класс".into(),
+                "Должность".into(),
+                "Доблесть".into(),
+            ],
+            rows: it.flatten().collect(),
+        }))
+    }
+
+    pub fn player_lines(&self, nick: &str) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT ts,kind,channel,emotion,author_id,author,text,packet_offset
+                 FROM chat_messages WHERE lower(author)=lower(?1) ORDER BY session_id,packet_offset",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![nick], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.to_string(),
+                    r.get::<_, i64>(3)?.to_string(),
+                    r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?.map(|v| v.to_string()).unwrap_or_default(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "время".into(),
+                "тип".into(),
+                "канал".into(),
+                "набор".into(),
+                "id".into(),
+                "автор".into(),
+                "текст".into(),
+                "смещение".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
+    /// Происхождение значений для персонажа или гильдии.
+    pub fn observations(&self, entity: &str, key: &str) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT o.parser,o.field,o.value,o.packet_offset,o.value_offset,o.value_length,s.name
+                 FROM observations o LEFT JOIN sessions s ON s.id=o.session_id
+                 WHERE o.entity=?1 AND o.entity_key=?2 ORDER BY o.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![entity, key], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, Option<i64>>(5)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "парсер".into(),
+                "поле".into(),
+                "значение".into(),
+                "пакет".into(),
+                "смещение".into(),
+                "длина".into(),
+                "запись".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
+    pub fn catalog(&self, query: &str, limit: usize) -> Result<TableData, String> {
+        let q = query.trim();
+        let header = vec!["секция".into(), "id".into(), "имя".into()];
+        let mut rows = Vec::new();
+        if q.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT section,id,name FROM catalog_items ORDER BY section,id LIMIT ?1")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![limit as i64], |r| {
+                    Ok(vec![
+                        r.get::<_, i64>(0)?.to_string(),
+                        r.get::<_, i64>(1)?.to_string(),
+                        r.get::<_, String>(2)?,
+                    ])
+                })
+                .map_err(|e| e.to_string())?;
+            for row in mapped {
+                rows.push(row.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT section,id,name FROM catalog_items
+                     WHERE name LIKE ?1 OR CAST(id AS TEXT)=?2
+                     ORDER BY section,id LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![format!("%{q}%"), q, limit as i64], |r| {
+                    Ok(vec![
+                        r.get::<_, i64>(0)?.to_string(),
+                        r.get::<_, i64>(1)?.to_string(),
+                        r.get::<_, String>(2)?,
+                    ])
+                })
+                .map_err(|e| e.to_string())?;
+            for row in mapped {
+                rows.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(TableData { header, rows })
+    }
+
+    /// Удары из всех записей.
+    pub fn damage(&self, limit: usize) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.name,d.time,d.attacker,d.target,d.skill,d.damage,d.direction,d.offset
+                 FROM damage_hits d JOIN sessions s ON s.id=d.session_id
+                 ORDER BY s.modified DESC, d.offset LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<f64>>(1)?.map(|v| format!("{v:.3}")).unwrap_or_default(),
+                    r.get::<_, Option<i64>>(2)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, i64>(3)?.to_string(),
+                    r.get::<_, i64>(4)?.to_string(),
+                    r.get::<_, i64>(5)?.to_string(),
+                    r.get::<_, i64>(6)?.to_string(),
+                    r.get::<_, i64>(7)?.to_string(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "запись".into(),
+                "время".into(),
+                "атакующий".into(),
+                "цель".into(),
+                "навык".into(),
+                "урон".into(),
+                "направление".into(),
+                "смещение".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
+    /// События гильдий из 4505.
+    pub fn guild_events(&self) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.name,e.character_id,e.nickname,e.guild_id,COALESCE(g.name,''),e.event,e.kind
+                 FROM guild_events e
+                 JOIN sessions s ON s.id=e.session_id
+                 LEFT JOIN guilds g ON g.id=e.guild_id
+                 ORDER BY s.modified DESC, e.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.to_string(),
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?.to_string(),
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?.to_string(),
+                    r.get::<_, i64>(6)?.to_string(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "запись".into(),
+                "персонаж".into(),
+                "ник".into(),
+                "ID гильдии".into(),
+                "гильдия".into(),
+                "событие".into(),
+                "тип".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
+    /// Дипломатия гильдий из 851.
+    pub fn diplomacy(&self) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.name,d.number,d.kind,d.value,d.guild_name
+                 FROM diplomacy d JOIN sessions s ON s.id=d.session_id
+                 ORDER BY s.modified DESC, d.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.to_string(),
+                    r.get::<_, i64>(2)?.to_string(),
+                    r.get::<_, i64>(3)?.to_string(),
+                    r.get::<_, String>(4)?,
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "запись".into(),
+                "номер".into(),
+                "вид".into(),
+                "значение".into(),
+                "гильдия".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
+    /// Единая лента: чат и удары в порядке смещения внутри записи.
+    pub fn events(&self, limit: usize) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT * FROM (
+                   SELECT s.modified AS sm, c.packet_offset AS so, 'чат' AS kind,
+                          c.ts AS tm, c.author AS who, c.text AS what,
+                          s.name AS sess, c.packet_offset AS off
+                   FROM chat_messages c JOIN sessions s ON s.id=c.session_id
+                   UNION ALL
+                   SELECT s.modified, d.offset, 'урон',
+                          printf('%.3f', d.time), COALESCE(CAST(d.attacker AS TEXT),''),
+                          'урон ' || d.damage || ' по WID ' || d.target,
+                          s.name, d.offset
+                   FROM damage_hits d JOIN sessions s ON s.id=d.session_id
+                 )
+                 ORDER BY sm DESC, off ASC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(vec![
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?.map(|v| v.to_string()).unwrap_or_default(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "время".into(),
+                "вид".into(),
+                "автор / атакующий".into(),
+                "текст / урон".into(),
+                "запись".into(),
+                "смещение".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
+    /// Скрытые строки базы: персонажи и гильдии.
+    pub fn hidden(&self) -> Result<TableData, String> {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT h.entity,h.entity_id,COALESCE(c.nickname,'')
+             FROM hidden_entities h LEFT JOIN characters c ON h.entity='character' AND c.id=h.entity_id
+             WHERE h.entity='character' ORDER BY h.entity_id",
+        ) {
+            if let Ok(it) = stmt.query_map([], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.to_string(),
+                    r.get::<_, String>(2)?,
+                ])
+            }) {
+                for mut row in it.flatten() {
+                    row.push(String::new());
+                    rows.push(row);
+                }
+            }
+        }
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT h.entity,h.entity_id,COALESCE(g.name,'')
+             FROM hidden_entities h LEFT JOIN guilds g ON h.entity='guild' AND g.id=h.entity_id
+             WHERE h.entity='guild' ORDER BY h.entity_id",
+        ) {
+            if let Ok(it) = stmt.query_map([], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.to_string(),
+                    String::new(),
+                    r.get::<_, String>(2)?,
+                ])
+            }) {
+                rows.extend(it.flatten());
+            }
+        }
+        Ok(TableData {
+            header: vec!["вид".into(), "id".into(), "ник".into(), "название".into()],
+            rows,
+        })
+    }
+
+    pub fn restore_entity(&self, entity: &str, id: u32) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM hidden_entities WHERE entity=?1 AND entity_id=?2",
+                params![entity, id as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn catalog_rows(&self, query: &str) -> Result<Vec<Vec<String>>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT section,id,name FROM catalog_items
+                 WHERE name LIKE ?1 OR CAST(id AS TEXT)=?2 LIMIT 200",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![format!("%{q}%"), q], |r| {
+                Ok(vec![
+                    "предмет".into(),
+                    r.get::<_, i64>(1)?.to_string(),
+                    r.get::<_, String>(2)?,
+                    String::new(),
+                    format!("секция {}", r.get::<_, i64>(0)?),
+                    String::new(),
+                    String::new(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(it.flatten().collect())
+    }
+
+    fn search_fts(&self, query: &str) -> Result<Option<TableData>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let fts = format!("\"{}\"*", q.replace('"', "\"\""));
+        let header = vec![
+            "вид".into(),
+            "id".into(),
+            "ник / автор".into(),
+            "текст".into(),
+            "класс / гильдия".into(),
+            "запись".into(),
+            "смещение".into(),
+        ];
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.id,c.nickname,c.class,c.guild_id
+             FROM character_fts f JOIN characters c ON c.id=f.rowid
+             WHERE character_fts MATCH ?1 LIMIT 200",
+        ) {
+            if let Ok(it) = stmt.query_map(params![fts], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            }) {
+                for (id, nick, class, guild_id) in it.flatten() {
+                    if nick.to_lowercase().contains(&q.to_lowercase()) || id.to_string().contains(q) {
+                        rows.push(vec![
+                            "персонаж".into(),
+                            id.to_string(),
+                            nick,
+                            String::new(),
+                            format!("{} / {}", class, guild_id.unwrap_or(0)),
+                            String::new(),
+                            String::new(),
+                        ]);
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.author_id,c.author,c.text,s.name,c.packet_offset
+             FROM chat_fts f JOIN chat_messages c ON c.id=f.rowid
+             JOIN sessions s ON s.id=c.session_id
+             WHERE chat_fts MATCH ?1 LIMIT 500",
+        ) {
+            if let Ok(it) = stmt.query_map(params![fts], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()).unwrap_or_default(),
+                ))
+            }) {
+                for (author_id, author, text, session, offset) in it.flatten() {
+                    rows.push(vec![
+                        "чат".into(),
+                        author_id,
+                        author,
+                        text,
+                        String::new(),
+                        session,
+                        offset,
+                    ]);
+                }
+            }
+        }
+        rows.extend(self.catalog_rows(query)?);
+        if rows.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(TableData { header, rows }))
+        }
+    }
+
+    /// Поиск по персонажам и чату. Сначала FTS5; если он не дал строк —
+    /// запасной проход с `LIKE`/Unicode-фильтром.
+    pub fn search(&self, query: &str) -> Result<TableData, String> {
+        if let Ok(Some(found)) = self.search_fts(query) {
+            return Ok(found);
+        }
+        let needle = query.trim().to_lowercase();
+        let header = vec![
+            "вид".into(),
+            "id".into(),
+            "ник / автор".into(),
+            "текст".into(),
+            "класс / гильдия".into(),
+            "запись".into(),
+            "смещение".into(),
+        ];
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if needle.is_empty() {
+            return Ok(TableData { header, rows });
+        }
+
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id,nickname,class,guild_id FROM characters ORDER BY id")
+        {
+            if let Ok(it) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            }) {
+                for (id, nick, class, guild_id) in it.flatten() {
+                    if nick.to_lowercase().contains(&needle) || id.to_string().contains(&needle) {
+                        rows.push(vec![
+                            "персонаж".into(),
+                            id.to_string(),
+                            nick,
+                            String::new(),
+                            format!(
+                                "{} / {}",
+                                class,
+                                guild_id.map(|g| g.to_string()).unwrap_or_default()
+                            ),
+                            String::new(),
+                            String::new(),
+                        ]);
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.author_id,c.author,c.text,s.name,c.packet_offset
+             FROM chat_messages c JOIN sessions s ON s.id=c.session_id
+             ORDER BY s.modified DESC, c.packet_offset",
+        ) {
+            if let Ok(it) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?.map(|v| v.to_string()).unwrap_or_default(),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()).unwrap_or_default(),
+                ))
+            }) {
+                for (author_id, author, text, session, offset) in it.flatten() {
+                    if author.to_lowercase().contains(&needle)
+                        || text.to_lowercase().contains(&needle)
+                    {
+                        rows.push(vec![
+                            "чат".into(),
+                            author_id,
+                            author,
+                            text,
+                            String::new(),
+                            session,
+                            offset,
+                        ]);
+                    }
+                    if rows.len() >= 500 {
+                        break;
+                    }
+                }
+            }
+        }
+        rows.extend(self.catalog_rows(query)?);
+        Ok(TableData { header, rows })
+    }
+
+    fn set_override(&self, entity: &str, id: u32, field: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO manual_overrides(entity,entity_id,field,value,updated_at)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(entity,entity_id,field) DO UPDATE SET
+                   value=excluded.value, updated_at=excluded.updated_at",
+                params![entity, id as i64, field, value, now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_character(
+        &self,
+        id: u32,
+        nick: &str,
+        class: &str,
+        guild: &str,
+        guild_id: u32,
+        level: &str,
+        post: &str,
+    ) -> Result<(), String> {
+        self.set_override("character", id, "nickname", nick)?;
+        self.set_override("character", id, "class", class)?;
+        self.set_override("character", id, "guild", guild)?;
+        self.set_override("character", id, "guild_id", &guild_id.to_string())?;
+        self.set_override("character", id, "level", level)?;
+        self.set_override("character", id, "post", post)?;
+        Ok(())
+    }
+
+    pub fn hide_entity(&self, entity: &str, id: u32) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO hidden_entities(entity,entity_id,excluded_at)
+                 VALUES(?1,?2,?3)",
+                params![entity, id as i64, now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_guild(&self, id: u32, name: &str, members: u32, master: u32) -> Result<(), String> {
+        self.set_override("guild", id, "name", name)?;
+        self.set_override("guild", id, "members", &members.to_string())?;
+        self.set_override("guild", id, "master", &master.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn backup(&self) -> Result<String, String> {
+        let dir = crate::paths::backups_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("pwwarden-{}.db", now_iso()));
+        self.conn
+            .execute("VACUUM INTO ?1", params![path.display().to_string()])
+            .map_err(|e| e.to_string())?;
+        Ok(path.display().to_string())
+    }
+}
+
+fn read_report(dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(dir.join("разбор.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Записи, где есть потери, gaps или неполное покрытие.
+pub fn anomalies_report() -> Result<TableData, String> {
+    let header = vec![
+        "запись".into(),
+        "s2c %".into(),
+        "потеряно".into(),
+        "неизвестно".into(),
+        "gaps".into(),
+        "c2s %".into(),
+    ];
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for root in crate::paths::recording_roots() {
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if name.starts_with('_') {
+                continue;
+            }
+            let Some(v) = read_report(&dir) else {
+                if dir.join("запись.pcap").exists() {
+                    rows.push(vec![
+                        name,
+                        "—".into(),
+                        "—".into(),
+                        "—".into(),
+                        "—".into(),
+                        "нет разбора".into(),
+                    ]);
+                }
+                continue;
+            };
+            let pct = |part: &str| -> f64 {
+                let total = v[part]["total"].as_f64().unwrap_or(0.0);
+                let covered = v[part]["covered"].as_f64().unwrap_or(0.0);
+                if total > 0.0 { covered * 100.0 / total } else { 0.0 }
+            };
+            let s2c = pct("s2c");
+            let c2s = pct("c2s");
+            let lost = v["s2c"]["lost"].as_u64().unwrap_or(0);
+            let unknown = v["s2c"]["unknown"].as_u64().unwrap_or(0);
+            let gaps = v["gaps"].as_u64().unwrap_or(0);
+            if lost > 0 || gaps > 0 || s2c < 99.5 {
+                rows.push(vec![
+                    name,
+                    format!("{s2c:.1}"),
+                    lost.to_string(),
+                    unknown.to_string(),
+                    gaps.to_string(),
+                    format!("{c2s:.1}"),
+                ]);
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        let av: f64 = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(100.0);
+        let bv: f64 = b.get(1).and_then(|v| v.parse().ok()).unwrap_or(100.0);
+        av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(TableData { header, rows })
+}
+
+fn table_counts(dir: &Path) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(dir.join("таблицы")) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".csv") {
+            continue;
+        }
+        if let Ok((_, rows)) = crate::read_csv(&entry.path()) {
+            out.insert(name, rows.len());
+        }
+    }
+    out
+}
+
+/// Сравнение двух записей по числу строк в таблицах.
+pub fn compare_sessions(a: &str, b: &str) -> Result<TableData, String> {
+    let a_dir = PathBuf::from(a);
+    let b_dir = PathBuf::from(b);
+    if !a_dir.is_dir() {
+        return Err(format!("нет записи {}", a_dir.display()));
+    }
+    if !b_dir.is_dir() {
+        return Err(format!("нет записи {}", b_dir.display()));
+    }
+    let ca = table_counts(&a_dir);
+    let cb = table_counts(&b_dir);
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    names.extend(ca.keys().cloned());
+    names.extend(cb.keys().cloned());
+    let header = vec![
+        "таблица".into(),
+        a_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        b_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        "разница".into(),
+    ];
+    let rows = names
+        .into_iter()
+        .map(|name| {
+            let av = ca.get(&name).copied().unwrap_or(0);
+            let bv = cb.get(&name).copied().unwrap_or(0);
+            vec![
+                name,
+                av.to_string(),
+                bv.to_string(),
+                format!("{:+}", bv as i64 - av as i64),
+            ]
+        })
+        .collect();
+    Ok(TableData { header, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts5_available() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE VIRTUAL TABLE t USING fts5(x); INSERT INTO t(x) VALUES('привет мир');")
+            .unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM t WHERE t MATCH 'привет'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn recording_name_gives_start_time() {
+        let a = parse_rec_name("06-12-2026 20-17").unwrap();
+        let b = parse_rec_name("2026-12-06_20-17-10").unwrap();
+        assert_eq!((a.0, a.1, a.2, a.3, a.4), (b.0, b.1, b.2, b.3, b.4));
+        assert_eq!(a.5, 0);
+        assert_eq!(b.5, 10);
+        // 06.12.2026 20:17:10 МСК = 17:17:10 UTC
+        assert_eq!(msk_epoch(b), 1_796_577_430);
+        assert_eq!(parse_rec_name("мусор"), None);
+    }
+}

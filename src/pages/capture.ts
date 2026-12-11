@@ -1,5 +1,5 @@
 /** «Захват»: папка сохранения, адаптер, старт и остановка записи. */
-import { defaultCaptureDir, devices, inTauri, pickFolder, startCapture, stopCapture } from "../api";
+import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, pickFolder, startCapture, stopCapture } from "../api";
 import type { PageResult } from "../types";
 
 export function renderCapture(): PageResult {
@@ -23,6 +23,7 @@ export function renderCapture(): PageResult {
             <button class="btn pri" id="cap-start">● Начать запись</button>
             <button class="btn" id="cap-stop">■ Остановить</button>
           </div>
+          <div class="muted" id="cap-status" style="font-size:12px;margin-top:8px">запись не идёт</div>
         </div>
       </div>
       <div class="card"><div class="hd"><span class="t">Живой лог</span></div>
@@ -34,6 +35,38 @@ export function renderCapture(): PageResult {
         logEl.textContent += "\n" + s;
         logEl.scrollTop = logEl.scrollHeight;
       };
+      const statusEl = root.querySelector<HTMLElement>("#cap-status")!;
+      let timer: number | undefined;
+      const updateStatus = async () => {
+        if (!root.isConnected) {
+          if (timer) window.clearInterval(timer);
+          timer = undefined;
+          return;
+        }
+        try {
+          const st = await captureStatus();
+          if (st.running) {
+            statusEl.textContent = `● запись: ${st.packets} пакетов · ${(st.bytes / 1024 / 1024).toFixed(1)} МБ · ${Math.floor(st.seconds)} с`;
+            statusEl.className = "ok-text";
+          } else {
+            statusEl.textContent = "запись не идёт";
+            statusEl.className = "muted";
+          }
+        } catch (e) {
+          statusEl.textContent = String(e);
+        }
+      };
+      const startPoll = () => {
+        if (timer) return;
+        timer = window.setInterval(() => void updateStatus(), 1000);
+        void updateStatus();
+      };
+      const stopPoll = () => {
+        if (timer) window.clearInterval(timer);
+        timer = undefined;
+        void updateStatus();
+      };
+      void updateStatus();
       const dirInput = root.querySelector<HTMLInputElement>("#cap-dir")!;
       void defaultCaptureDir().then((dir) => {
         if (!dirInput.value) dirInput.value = dir;
@@ -55,13 +88,23 @@ export function renderCapture(): PageResult {
         try {
           const file = await startCapture(dir, sel.value ? [sel.value] : []);
           log("запись начата: " + file);
+          startPoll();
         } catch (e) {
           log(String(e));
         }
       });
       root.querySelector("#cap-stop")?.addEventListener("click", async () => {
-        await stopCapture();
-        log("запись остановлена");
+        try {
+          const pcap = await stopCapture();
+          stopPoll();
+          log("запись остановлена" + (pcap ? ": " + pcap : ""));
+          if (pcap) {
+            log("расшифровка и разбор…");
+            log(await decodePcap(pcap));
+          }
+        } catch (e) {
+          log(String(e));
+        }
       });
     },
   };

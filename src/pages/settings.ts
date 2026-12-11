@@ -1,4 +1,5 @@
 import type { PageResult } from "../types";
+import { dbBackup, dbStats, importLegacy, settingsGet, settingsSave } from "../api";
 
 export function renderSettings(): PageResult {
   return {
@@ -12,17 +13,77 @@ export function renderSettings(): PageResult {
         <div class="field"><label>Плотность по умолчанию</label><select><option>Обычная</option><option>Плотная</option></select></div>
         <div class="field"><label>Перенос длинных значений</label><select><option>Выключен</option><option>Включён</option></select></div>
       </div></div>
+      <div class="card"><div class="hd"><span class="t">Профиль</span></div><div class="bd">
+        <div class="field"><label>Мой ник в игре</label>
+          <input id="my-nick" placeholder="как в чате, например GeroStraz" />
+          <div class="muted" style="font-size:11px">По нему подсвечиваются свои сообщения в чате.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button class="btn pri" id="save-profile">Сохранить</button>
+          <span class="muted" id="profile-log" style="font-size:12px"></span>
+        </div>
+      </div></div>
       <div class="card"><div class="hd"><span class="t">Пути и данные</span></div><div class="bd">
         <div class="kv">
-          <span class="k">Записи</span><span class="v">PWtool\\Записи</span>
-          <span class="k">Таблицы</span><span class="v">PWtool\\Таблицы</span>
-          <span class="k">Отчёты</span><span class="v">PWtool\\Отчёты</span>
-          <span class="k">База</span><span class="v">PWtool\\База\\pwtool.db</span>
+          <span class="k">Записи</span><span class="v">Запись</span>
+          <span class="k">Таблицы</span><span class="v">Запись\\&lt;дата&gt;\\таблицы</span>
+          <span class="k">Ключи</span><span class="v">Данные\\ключи\\keys.txt</span>
+          <span class="k">База</span><span class="v">Данные\\pwwarden.db</span>
+          <span class="k">PWtool</span><span class="v">только импорт, чтение</span>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn" id="import-legacy">Импортировать PWtool…</button>
+          <button class="btn" id="db-stats">Сводка базы</button>
+          <button class="btn" id="db-backup">Снимок базы</button>
+          <span class="muted" id="legacy-log" style="font-size:12px">ключи и CSV-база, если своих файлов ещё нет</span>
         </div>
       </div></div>
       <div class="card"><div class="hd"><span class="t">О программе</span></div><div class="bd muted">
         PW Warden 0.1 · разбор сетевого обмена Perfect World, таблицы, гильдии и бои.
         Логика на Rust (Tauri), интерфейс на TypeScript.
       </div></div>`,
+    mount: (root) => {
+      const log = root.querySelector<HTMLElement>("#legacy-log");
+      const show = (s: string) => {
+        if (log) log.textContent = s;
+      };
+      const nick = root.querySelector<HTMLInputElement>("#my-nick");
+      const profileLog = root.querySelector<HTMLElement>("#profile-log");
+      void settingsGet().then((s) => {
+        if (nick) nick.value = s.my_nick;
+      });
+      root.querySelector("#save-profile")?.addEventListener("click", async () => {
+        try {
+          await settingsSave(nick?.value.trim() ?? "", true);
+          if (profileLog) profileLog.textContent = "сохранено";
+        } catch (e) {
+          if (profileLog) profileLog.textContent = String(e);
+        }
+      });
+      root.querySelector("#import-legacy")?.addEventListener("click", async () => {
+        show("импорт…");
+        try {
+          show(await importLegacy());
+        } catch (e) {
+          show(String(e));
+        }
+      });
+      root.querySelector("#db-stats")?.addEventListener("click", async () => {
+        show("читаю базу…");
+        try {
+          show(await dbStats());
+        } catch (e) {
+          show(String(e));
+        }
+      });
+      root.querySelector("#db-backup")?.addEventListener("click", async () => {
+        show("делаю снимок…");
+        try {
+          show("снимок: " + (await dbBackup()));
+        } catch (e) {
+          show(String(e));
+        }
+      });
+    },
   };
 }

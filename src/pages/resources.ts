@@ -1,5 +1,7 @@
 /** «Игровые ресурсы»: иконки классов, гильдий, предметов, навыков и смайлы. */
 import type { PageResult } from "../types";
+import { dbCatalog } from "../api";
+import { mountGrid } from "../components/grid";
 import { esc } from "../util";
 
 interface Smiley {
@@ -174,6 +176,35 @@ async function fillAtlas(pane: HTMLElement, kind: string): Promise<void> {
   );
 }
 
+function catalogPane(pane: HTMLElement): void {
+  pane.innerHTML = `
+    <div class="toolbar">
+      <span class="chip">Справочник элементов</span>
+      <input type="search" placeholder="ID или имя…" data-cq />
+      <span class="grow"></span>
+      <span class="muted" style="font-size:11px">ID → имя из elements.data</span>
+    </div>
+    <div data-gridbox="catalog"></div>`;
+  const input = pane.querySelector<HTMLInputElement>("[data-cq]");
+  let timer: number | undefined;
+  const run = async () => {
+    try {
+      const data = await dbCatalog(input?.value.trim() ?? "");
+      mountGrid(pane, "catalog", data.header, data.rows);
+    } catch (e) {
+      const box = pane.querySelector<HTMLElement>('[data-gridbox="catalog"]');
+      if (box) box.innerHTML = `<div class="empty">${esc(String(e))}</div>`;
+    }
+  };
+  if (input) {
+    input.oninput = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => void run(), 250);
+    };
+  }
+  void run();
+}
+
 export async function renderResources(): Promise<PageResult> {
   const [smileys, guildIcons, classIcons] = await Promise.all([
     loadJson<Smiley[]>("/smileys.json", []),
@@ -189,6 +220,7 @@ export async function renderResources(): Promise<PageResult> {
         <aside class="list" id="r-list">
           <div class="head"><span class="t">Ресурсы</span></div>
           <div class="row on" data-res="guilds"><div class="l1">Иконки гильдий из базы</div><div class="l2"><span>${Object.keys(guildIcons).length} кланов</span></div></div>
+          <div class="row" data-res="catalog"><div class="l1">Каталог ID → имя</div><div class="l2"><span>elements.data</span></div></div>
           <div class="row" data-res="classes"><div class="l1">Иконки классов</div><div class="l2"><span>${Object.keys(classIcons).length}</span></div></div>
           ${atlases.map((k) => `<div class="row" data-res="atlas-${k}"><div class="l1">${ATLAS_TITLE[k]}</div><div class="l2"><span>цельный DDS-атлас</span></div></div>`).join("")}
           ${sets.map((n) => `<div class="row" data-res="set-${n}"><div class="l1">Смайлы · набор ${n}</div><div class="l2"><span>${smileys.filter((s) => s.set === n).length} шт.</span></div></div>`).join("")}
@@ -207,6 +239,8 @@ export async function renderResources(): Promise<PageResult> {
           guildPane(pane, guildIcons);
         } else if (key === "classes") {
           classesPane(pane, classIcons);
+        } else if (key === "catalog") {
+          catalogPane(pane);
         } else if (key.startsWith("atlas-")) {
           await fillAtlas(pane, key.slice(6));
         } else {

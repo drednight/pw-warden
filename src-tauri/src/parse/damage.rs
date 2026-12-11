@@ -1,0 +1,127 @@
+//! Урон: маркеры `22 18 17 78 00` и `22 1d 1c 8f 00` в s2c.
+//!
+//! 0x78: атакующий (+5), цель-WID (+9), урон (+13), без ID навыка.
+//! 0x8f: атакующий (+5), цель-WID (+9), навык (+13), урон (+17).
+//! Все числа little-endian. Цель — runtime-WID; имя появится со снимком клиента.
+
+use super::frame::Pkt;
+
+const AUTO_HIT: [u8; 5] = [0x22, 0x18, 0x17, 0x78, 0x00];
+const SKILL_HIT: [u8; 5] = [0x22, 0x1d, 0x1c, 0x8f, 0x00];
+
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub offset: usize,
+    pub time: Option<f64>,
+    pub attacker: Option<u32>,
+    pub target: u32,
+    pub packet_target: u32,
+    pub skill: u32,
+    pub damage: u32,
+    pub flag: u8,
+    pub extra: u8,
+    pub variant: u8,
+    pub direction: i32,
+    pub packet: u32,
+}
+
+fn read_u32(b: &[u8], p: usize) -> u32 {
+    if p + 4 > b.len() {
+        return 0;
+    }
+    u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]])
+}
+
+fn read_u16(b: &[u8], p: usize) -> u16 {
+    if p + 2 > b.len() {
+        return 0;
+    }
+    u16::from_le_bytes([b[p], b[p + 1]])
+}
+
+fn find_all(b: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + needle.len() <= b.len() {
+        if b[p..p + needle.len()] == *needle {
+            out.push(p);
+            p += needle.len();
+        } else {
+            p += 1;
+        }
+    }
+    out
+}
+
+pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
+    // Для поиска пакета по смещению достаточно верхнеуровневых пакетов:
+    // контейнер 0 содержит вложенные байты целиком.
+    let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
+    sorted.sort_by_key(|p| p.offset);
+    let packet_for = |k: usize| -> Option<&Pkt> {
+        let idx = sorted.partition_point(|p| p.offset <= k);
+        if idx == 0 {
+            return None;
+        }
+        let p = sorted[idx - 1];
+        if p.body <= k && k < p.body + p.len {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let mut out = Vec::new();
+    for (marker, with_skill) in [(AUTO_HIT, false), (SKILL_HIT, true)] {
+        for k in find_all(s2c, &marker) {
+            let need = if with_skill { 21 } else { 17 };
+            if k + need > s2c.len() {
+                continue;
+            }
+            let Some(packet) = packet_for(k) else { continue };
+            // Старший бит атакующего — флаг события, а не часть ID.
+            let attacker = read_u32(s2c, k + 5) & 0x7FFF_FFFF;
+            let target = read_u32(s2c, k + 9);
+            let (skill, damage) = if with_skill {
+                (read_u16(s2c, k + 13) as u32, read_u32(s2c, k + 17))
+            } else {
+                (0, read_u32(s2c, k + 13))
+            };
+            if attacker == 0 || damage == 0 {
+                continue;
+            }
+            out.push(Hit {
+                offset: k,
+                time: packet.ts,
+                attacker: Some(attacker),
+                target,
+                packet_target: target,
+                skill,
+                damage,
+                flag: 0,
+                extra: 0,
+                variant: 0,
+                // Направление требует привязки WID к игроку; без снимка — 2.
+                direction: 2,
+                packet: packet.opcode,
+            });
+        }
+    }
+    out.sort_by_key(|h| h.offset);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_hit_layout() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&AUTO_HIT);
+        b.extend_from_slice(&0x7c28ca50u32.to_le_bytes());
+        b.extend_from_slice(&0x87f0438eu32.to_le_bytes());
+        b.extend_from_slice(&100000u32.to_le_bytes());
+        let h = extract(&b, &[]);
+        assert!(h.is_empty(), "без пакета маркер не считается");
+    }
+}

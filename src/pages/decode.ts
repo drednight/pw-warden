@@ -1,6 +1,6 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, importKeys, pickFiles, recordings, recoverKey } from "../api";
-import type { PageResult } from "../types";
+import { decodePcap, deleteRecording, deletedRecordings, importKeys, pickFiles, recordings, recoverKey, restoreRecording } from "../api";
+import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
 export async function renderDecode(): Promise<PageResult> {
@@ -10,6 +10,8 @@ export async function renderDecode(): Promise<PageResult> {
       <div class="title-row"><h1>Расшифровка</h1><span class="sub">pcap / pcapng, ключи, восстановление</span></div>
       <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><span class="chip" id="rec-count">${recs.length}</span></span></div>
         <div class="bd"><div class="filelist scrolly" id="rec-list"></div></div></div>
+      <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
+        <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></div>
       <div class="card"><div class="hd"><span class="t">Сторонние файлы и ключи</span></div><div class="bd">
         <div class="filelist" id="ext-list"><div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником.</div></div>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
@@ -73,7 +75,9 @@ export async function renderDecode(): Promise<PageResult> {
             try {
               log("удалено: " + (await deleteRecording(r.path)));
               recs.splice(i, 1);
+              trash = await deletedRecordings();
               drawRecs();
+              drawTrash();
             } catch (e) {
               log(String(e));
             }
@@ -81,6 +85,43 @@ export async function renderDecode(): Promise<PageResult> {
         });
       };
       const ext: string[] = [];
+      let trash: Recording[] = [];
+      const drawTrash = () => {
+        const list = root.querySelector<HTMLElement>("#trash-list");
+        const count = root.querySelector<HTMLElement>("#trash-count");
+        if (count) count.textContent = String(trash.length);
+        if (!list) return;
+        list.innerHTML = trash.length
+          ? trash
+              .map(
+                (r, i) => `<div class="file">
+                  <span>♻</span><span class="nm">${esc(r.name)}</span>
+                  <span class="sz">${bytes(r.size)}</span>
+                  <button class="btn sm" data-restore="${i}">вернуть</button>
+                </div>`,
+              )
+              .join("")
+          : `<div class="muted" style="font-size:12px">пусто</div>`;
+        list.querySelectorAll<HTMLElement>("[data-restore]").forEach((b) => {
+          b.onclick = async () => {
+            const r = trash[Number(b.dataset.restore)];
+            if (!r) return;
+            try {
+              log("возврат: " + (await restoreRecording(r.path)));
+              trash = await deletedRecordings();
+              recs.splice(0, recs.length, ...(await recordings()));
+              drawRecs();
+              drawTrash();
+            } catch (e) {
+              log(String(e));
+            }
+          };
+        });
+      };
+      void deletedRecordings().then((list) => {
+        trash = list;
+        drawTrash();
+      });
       const drawExt = () => {
         root.querySelector<HTMLElement>("#ext-list")!.innerHTML = ext.length
           ? ext.map((f) => `<div class="file"><span>▣</span><span class="nm">${esc(f)}</span></div>`).join("")

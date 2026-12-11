@@ -1,13 +1,17 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, recordings, saveChat, saveTable, table } from "../api";
-import type { PageResult, Recording, TableData } from "../types";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgHistory, gvgHistoryExport, gvgPdf, gvgPdfCheck, gvgReport, recordings, saveChat, saveTable, searchDb, settingsGet, table, zoneExport, zoneReport } from "../api";
+import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
-import { bytes, esc } from "../util";
+import { bytes, esc, mskTime } from "../util";
 
 const VIEWS = [
   ["summary", "◈", "Сводка"],
   ["tables", "▦", "Таблицы"],
   ["chat", "✉", "Чат"],
+  ["damage", "⚔", "Бой"],
+  ["gvg", "♞", "Драконы ГВГ"],
+  ["gvg_all", "♛", "Всё ГВГ"],
+  ["zone", "◎", "Монитор зоны"],
   ["history", "♜", "История гильдии"],
   ["events", "≡", "События"],
   ["anomalies", "!", "Стоит посмотреть"],
@@ -26,10 +30,27 @@ interface State {
   channel: string;
   row?: number;
   focus: boolean;
+  query: string;
+  searchRows?: TableData;
+  eventsRows?: TableData;
+  anomaliesRows?: TableData;
+  historyRows?: TableData;
+  diplomacyRows?: TableData;
+  damageRows?: TableData;
+  compareA?: number;
+  compareB?: number;
+  compareRows?: TableData;
+  myNick: string;
+  gvg?: GvgReport;
+  gvgRec?: string;
+  gvgAll?: GvgHistory;
+  zone?: ZoneReport;
+  zoneRec?: string;
 }
 
 export async function renderAnalysis(): Promise<PageResult> {
   const recs = await recordings();
+  const settings = await settingsGet();
   return {
     html: `
       <div class="title-row"><h1>Разборы</h1><span class="sub">записи, таблицы, чат и отчёты</span></div>
@@ -43,7 +64,7 @@ export async function renderAnalysis(): Promise<PageResult> {
         <aside class="inspector" id="an-insp"></aside>
       </div>`,
     mount: (root) => {
-      const state: State = { view: "summary", recs, rec: 0, channel: "все", focus: false };
+      const state: State = { view: "summary", recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick };
       const draw = async () => {
         root.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => {
           b.classList.toggle("on", b.dataset.view === state.view);
@@ -62,6 +83,12 @@ export async function renderAnalysis(): Promise<PageResult> {
         if (tab) {
           state.view = tab.dataset.view as ViewId;
           state.row = undefined;
+          state.eventsRows = undefined;
+          state.anomaliesRows = undefined;
+          state.historyRows = undefined;
+          state.diplomacyRows = undefined;
+          state.damageRows = undefined;
+          state.compareRows = undefined;
           void draw();
           return;
         }
@@ -80,6 +107,85 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.tableFile = tbl.dataset.table;
           state.grid = undefined;
           void draw();
+          return;
+        }
+        const exp = t.closest<HTMLElement>("[data-gvg-export]");
+        if (exp) {
+          const cur = state.recs[state.rec];
+          if (cur) {
+            const box = document.getElementById("gvg-export-status");
+            if (box) box.textContent = "сохраняю…";
+            void gvgExport(cur.path)
+              .then((files) => {
+                const out = document.getElementById("gvg-export-status");
+                if (!out) return;
+                out.innerHTML = files.length
+                  ? "готово:<br>" + files.map((f) => `<code>${esc(f)}</code>`).join("<br>")
+                  : "нечего выгружать";
+              })
+              .catch((e) => {
+                const out = document.getElementById("gvg-export-status");
+                if (out) out.textContent = "не удалось: " + String(e);
+              });
+          }
+          return;
+        }
+        const pdfBtn = t.closest<HTMLElement>("[data-gvg-pdf]");
+        if (pdfBtn) {
+          const cur = state.recs[state.rec];
+          if (cur) {
+            const box = document.getElementById("gvg-export-status");
+            if (box) box.textContent = "собираю PDF…";
+            void gvgPdf(cur.path)
+              .then((res) => {
+                const out = document.getElementById("gvg-export-status");
+                if (!out) return;
+                const engine = res.engine === "script" ? "точный скрипт" : "HTML-резерв";
+                out.innerHTML =
+                  `PDF готов (${engine}):<br><code>${esc(res.path)}</code>` +
+                  (res.warning ? `<div class="warn-text">${esc(res.warning)}</div>` : "");
+              })
+              .catch((e) => {
+                const out = document.getElementById("gvg-export-status");
+                if (out) out.textContent = "PDF не собран: " + String(e);
+              });
+          }
+          return;
+        }
+        const zex = t.closest<HTMLElement>("[data-zone-export]");
+        if (zex) {
+          const cur = state.recs[state.rec];
+          if (cur) {
+            const box = document.getElementById("zone-export-status");
+            if (box) box.textContent = "сохраняю…";
+            void zoneExport(cur.path)
+              .then((files) => {
+                const out = document.getElementById("zone-export-status");
+                if (!out) return;
+                out.innerHTML = files.length
+                  ? "готово:<br>" + files.map((f) => `<code>${esc(f)}</code>`).join("<br>")
+                  : "нечего выгружать";
+              })
+              .catch((e) => {
+                const out = document.getElementById("zone-export-status");
+                if (out) out.textContent = "не удалось: " + String(e);
+              });
+          }
+          return;
+        }
+        const ghx = t.closest<HTMLElement>("[data-gvg-history-export]");
+        if (ghx) {
+          const box = document.getElementById("gvg-history-status");
+          if (box) box.textContent = "сохраняю…";
+          void gvgHistoryExport()
+            .then((file) => {
+              const out = document.getElementById("gvg-history-status");
+              if (out) out.innerHTML = file ? `готово:<br><code>${esc(file)}</code>` : "нечего выгружать";
+            })
+            .catch((e) => {
+              const out = document.getElementById("gvg-history-status");
+              if (out) out.textContent = "не удалось: " + String(e);
+            });
           return;
         }
         const ch = t.closest<HTMLElement>("[data-channel]");
@@ -116,6 +222,24 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
     await drawTables(s, rec, list, pane, insp);
   } else if (s.view === "chat") {
     await drawChat(s, rec, list, pane, insp);
+  } else if (s.view === "damage") {
+    await drawDamage(s, list, pane, insp);
+  } else if (s.view === "gvg") {
+    await drawGvg(s, rec, list, pane, insp);
+  } else if (s.view === "gvg_all") {
+    await drawGvgAll(s, list, pane, insp);
+  } else if (s.view === "zone") {
+    await drawZone(s, rec, list, pane, insp);
+  } else if (s.view === "search") {
+    await drawSearch(root, s, list, pane, insp);
+  } else if (s.view === "events") {
+    await drawEvents(s, list, pane, insp);
+  } else if (s.view === "history") {
+    await drawHistory(s, list, pane, insp);
+  } else if (s.view === "anomalies") {
+    await drawAnomalies(s, list, pane, insp);
+  } else if (s.view === "compare") {
+    await drawCompare(root, s, list, pane, insp);
   } else if (s.view === "summary") {
     drawSummary(s, rec, list, pane, insp);
   } else {
@@ -128,6 +252,7 @@ function recList(s: State): string {
     s.recs.map((r, i) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
       <div class="l2"><span class="${r.decoded ? "ok-text" : "warn-text"}">${r.decoded ? "расшифровано" : "исходная"}</span><span>${bytes(r.size)}</span></div>
+      ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
     </div>`).join("");
 }
 
@@ -157,6 +282,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
   insp.innerHTML = `
     <h3>Запись</h3>
     <div class="kv"><span class="k">Имя</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Начало</span><span class="v">${rec.started ? mskTime(rec.started) + " МСК" : "неизвестно"}</span>
       <span class="k">Размер</span><span class="v">${bytes(rec.size)}</span>
       <span class="k">Расшифровка</span><span class="v">${rec.decoded ? "есть" : "нет"}</span>
       <span class="k">Таблиц</span><span class="v">${rec.tables.length}</span></div>`;
@@ -176,6 +302,7 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
   if (!s.grid) s.grid = await table(rec.path, s.tableFile);
   const g = s.grid;
   const save = () => saveTable(rec.path, s.tableFile!, g.header, g.rows);
+  let personaHtml = "";
   const drawInsp = () => {
     insp.innerHTML = `
       <h3>Таблица</h3>
@@ -185,17 +312,47 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
       ${s.row !== undefined && g.rows[s.row] ? `
         <div class="mini"><div class="t">Строка ${s.row + 1}</div>
           ${g.header.map((h, i) => `<div class="row"><span>${esc(h)}</span><b>${esc(g.rows[s.row!][i] ?? "")}</b></div>`).join("")}
-        </div>` : ""}`;
+        </div>` : ""}
+      <div data-persona>${personaHtml}</div>`;
+  };
+  const loadPersona = async (rowIndex: number) => {
+    if (rowIndex !== s.row) return;
+    const row = g.rows[rowIndex];
+    if (!row) return;
+    const file = (s.tableFile ?? "").toLowerCase();
+    let idIdx = g.header.findIndex((h) => h === "id" || h === "ID" || h === "Персонаж");
+    if (file.includes("guilds")) idIdx = g.header.indexOf("Мастер");
+    if (idIdx < 0) return;
+    const id = Number(row[idIdx]);
+    if (!id) return;
+    personaHtml = `<div class="muted" style="font-size:12px">ищу персонажа в базе…</div>`;
+    drawInsp();
+    const c = await dbCharacter(id);
+    if (rowIndex !== s.row) return;
+    personaHtml = c
+      ? `<div class="mini"><div class="t">Персонаж из базы</div>
+          <div class="row"><span>Ник</span><b>${esc(c.nick)}</b></div>
+          <div class="row"><span>Класс</span><b>${esc(c.cls) || "—"}</b></div>
+          <div class="row"><span>Уровень</span><b>${esc(c.level) || "—"}</b></div>
+          <div class="row"><span>Клан</span><b>${esc(c.guild) || "—"} ${c.guild_id ? "(" + c.guild_id + ")" : ""}</b></div>
+          <div class="row"><span>Должность</span><b>${esc(c.post) || "—"}</b></div>
+          <div class="row"><span>Доблесть</span><b>${esc(c.merit) || "—"}</b></div>
+          ${c.prev_nicks.length ? `<div class="row"><span>Бывшие ники</span><b>${c.prev_nicks.map(esc).join(", ")}</b></div>` : ""}
+          ${c.clan_history.length ? `<div class="row"><span>Гильдии</span><b>${c.clan_history.map(esc).join(", ")}</b></div>` : ""}
+        </div>`
+      : `<div class="muted" style="font-size:12px">Персонаж ${id} в базе не найден.</div>`;
+    drawInsp();
   };
   pane.innerHTML = `<div class="card" style="margin:0"><div data-gridbox="tables"></div>
     <div class="foot"><span>${esc(s.tableFile ?? "")}</span><span class="grow"></span><span>строка: подробности справа</span></div></div>`;
   mountGrid(pane, "tables", g.header, g.rows, {
     selected: s.row ?? -1,
-    onSelect: (i) => { s.row = i; drawInsp(); },
+    onSelect: (i) => { s.row = i; personaHtml = ""; drawInsp(); void loadPersona(i); },
     onEditCell: async () => { await save(); },
     onDeleteRow: async (i) => {
       g.rows.splice(i, 1);
       s.row = undefined;
+      personaHtml = "";
       await save();
       await drawTables(s, rec, list, pane, insp);
     },
@@ -206,6 +363,7 @@ async function drawTables(s: State, rec: Recording, list: HTMLElement, pane: HTM
 async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
   if (!s.chatRows) s.chatRows = await chat(rec.path);
   const c = s.chatRows;
+  await loadSmileys();
   const channels = [...new Set(c.rows.map((r) => r[2]).filter(Boolean))];
   list.innerHTML = `<div class="head"><span class="t">Каналы</span></div>
     <div class="row ${s.channel === "все" ? "on" : ""}" data-channel="все"><div class="l1">Все каналы</div></div>` +
@@ -213,17 +371,43 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
       <div class="l1">Канал ${esc(ch)}</div><div class="l2"><span>${c.rows.filter((r) => r[2] === ch).length} сообщений</span></div></div>`).join("");
   const indexes = c.rows.map((_, i) => i).filter((i) => s.channel === "все" || c.rows[i][2] === s.channel);
   const rows = indexes.map((i) => c.rows[i]);
+  let chatPersona = "";
   const drawInsp = () => {
-    insp.innerHTML = `<h3>Сообщение</h3>` + (s.row !== undefined && rows[s.row]
-      ? `<div class="kv">${c.header.map((h, i) => `<span class="k">${esc(h)}</span><span class="v">${esc(rows[s.row!][i] ?? "")}</span>`).join("")}</div>`
+    insp.innerHTML = `<h3>Сообщение${
+      s.row !== undefined && s.myNick && (rows[s.row]?.[5] ?? "").toLowerCase() === s.myNick.toLowerCase()
+        ? ' <span class="chip">это вы</span>'
+        : ""
+    }</h3>` + (s.row !== undefined && rows[s.row]
+      ? `<div class="kv">${c.header.map((h, i) => `<span class="k">${esc(h)}</span><span class="v">${esc(rows[s.row!][i] ?? "")}</span>`).join("")}</div>
+         <div class="chatmsg">${renderChat(rows[s.row!][6] ?? "")}</div>
+         <div data-chat-persona>${chatPersona}</div>`
       : `<div class="muted" style="font-size:12px">Выберите сообщение в таблице.</div>`);
+  };
+  const loadChatPersona = async (rowIndex: number) => {
+    if (rowIndex !== s.row) return;
+    const id = Number(rows[rowIndex]?.[4] ?? 0);
+    if (!id) { chatPersona = ""; drawInsp(); return; }
+    chatPersona = `<div class="muted" style="font-size:12px">ищу автора в базе…</div>`;
+    drawInsp();
+    const p = await dbCharacter(id);
+    if (rowIndex !== s.row) return;
+    chatPersona = p
+      ? `<div class="mini"><div class="t">Автор</div>
+          <div class="row"><span>Ник</span><b>${esc(p.nick)}</b></div>
+          <div class="row"><span>Класс</span><b>${esc(p.cls) || "—"}</b></div>
+          <div class="row"><span>Клан</span><b>${esc(p.guild) || "—"} ${p.guild_id ? "(" + p.guild_id + ")" : ""}</b></div>
+          <div class="row"><span>Должность</span><b>${esc(p.post) || "—"}</b></div></div>`
+      : `<div class="muted" style="font-size:12px">Автор ${id} в базе не найден.</div>`;
+    drawInsp();
   };
   pane.innerHTML = `
     <div class="card" style="margin:0"><div class="hd"><span class="t">Чат</span><span class="right"><span class="chip">${rows.length}</span></span></div>
       <div data-gridbox="chat"></div></div>`;
   mountGrid(pane, "chat", c.header, rows, {
     selected: s.row ?? -1,
-    onSelect: (i) => { s.row = i; drawInsp(); },
+    rowClass: (_i, r) =>
+      s.myNick && (r[5] ?? "").toLowerCase() === s.myNick.toLowerCase() ? "mine" : "",
+    onSelect: (i) => { s.row = i; chatPersona = ""; drawInsp(); void loadChatPersona(i); },
     onEditCell: async () => { await saveChat(rec.path, c.header, c.rows); },
     onDeleteRow: async (i) => {
       c.rows.splice(indexes[i], 1);
@@ -233,6 +417,545 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
     },
   });
   drawInsp();
+}
+
+async function drawDamage(s: State, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.damageRows) s.damageRows = await dbDamage();
+  const d = s.damageRows;
+  const total = d.rows.reduce((n, r) => n + (Number(r[5]) || 0), 0);
+  const attackers = new Set(d.rows.map((r) => r[2])).size;
+  const bySkill = new Map<string, number>();
+  for (const r of d.rows) {
+    const k = r[4] || "авто";
+    bySkill.set(k, (bySkill.get(k) ?? 0) + (Number(r[5]) || 0));
+  }
+  const topSkill = [...bySkill.entries()].sort((a, b) => b[1] - a[1])[0];
+  pane.innerHTML = `
+    <div class="tiles" style="margin-bottom:10px">
+      <div class="tile g"><div class="k">Удары</div><div class="v">${d.rows.length}</div><div class="s">всего в базе</div></div>
+      <div class="tile t"><div class="k">Урон</div><div class="v">${total.toLocaleString("ru-RU")}</div><div class="s">сумма</div></div>
+      <div class="tile w"><div class="k">Атакующие</div><div class="v">${attackers}</div><div class="s">уникальных ID</div></div>
+      <div class="tile"><div class="k">Топ навык</div><div class="v">${topSkill ? esc(topSkill[0]) : "—"}</div><div class="s">${topSkill ? topSkill[1].toLocaleString("ru-RU") : ""}</div></div>
+    </div>
+    <div class="card" style="margin:0"><div class="hd"><span class="t">Удары</span>
+    <span class="right"><span class="chip">${d.rows.length}</span><span class="chip">сумма ${total.toLocaleString("ru-RU")}</span></span></div>
+    ${d.rows.length ? `<div data-gridbox="damage"></div>` : `<div class="empty"><b>Ударов нет</b>Пакет 34 в записях не разобран или отсутствует.</div>`}</div>`;
+  if (d.rows.length) {
+    mountGrid(pane, "damage", d.header, d.rows, {
+      onSelect: (i) => {
+        const r = d.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Удар</h3><div class="kv">${d.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>
+             <div class="muted" style="font-size:11px">Цель — runtime-WID; имя появится после снимка клиента.</div>`
+          : "";
+      },
+    });
+  }
+  insp.innerHTML = `<h3>Бой</h3><div class="muted" style="font-size:12px">Урон из пакета 34. Направление: 0 — исходящий, 1 — входящий, 2 — неизвестно.</div>`;
+}
+
+async function drawGvg(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.gvg || s.gvgRec !== rec.path) {
+    s.gvg = await gvgReport(rec.path);
+    s.gvgRec = rec.path;
+  }
+  const r = s.gvg;
+  const dragons = r.events.reduce((n, e) => n + e.dragons.length, 0);
+  const players = r.summary.clans.reduce((n, c) => n + c.rows.length, 0);
+  pane.innerHTML = dragons
+    ? `<div class="gvg">${r.events.map(gvgEventHtml).join("")}${gvgSummaryHtml(r.summary)}</div>`
+    : `<div class="empty"><b>ГВГ в этой записи нет</b>Дракон определяется по потолочному урону 100 000 по одной цели. Если урон не разобран, проверьте экран «Бой».</div>`;
+  insp.innerHTML = `
+    <h3>Драконы ГВГ</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Драконов</span><span class="v">${dragons}</span>
+      <span class="k">Событий</span><span class="v">${r.events.length}</span>
+      <span class="k">Игроков</span><span class="v">${players}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
+    <div class="muted" style="font-size:12px;margin:10px 0 6px">Составы — только те, кто нанёс урон драконам; урон разложен по каждому дракону.</div>
+    <button class="btn" data-gvg-export style="width:100%">⇩ Выгрузить CSV + Markdown</button>
+    <button class="btn" data-gvg-pdf style="width:100%;margin-top:6px">⇩ Собрать PDF-разбор</button>
+    <div id="gvg-pdf-check" class="muted" style="font-size:11px;margin-top:4px"></div>
+    <div id="gvg-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>
+    <div class="muted" style="font-size:11px;margin-top:8px">Папка: <code>Данные\\отчёты\\ГВГ\\${esc(rec.name)}</code></div>`;
+  void gvgPdfCheck().then((st) => {
+    const el = document.getElementById("gvg-pdf-check");
+    if (!el) return;
+    el.textContent = st.ready ? "PDF: точный скрипт готов" : "PDF: HTML-резерв — " + st.detail;
+    el.className = st.ready ? "ok-text" : "warn-text";
+  });
+}
+
+const GVG_COLORS: Record<string, string> = {
+  Eternals: "#ff7a70",
+  Aura: "#5aa9ff",
+  "Не игрок": "#4a5568",
+};
+
+const gvgColor = (name: string): string => GVG_COLORS[name] ?? "#7c8ba3";
+
+const kk = (n: number): string => `${(n / 1e6).toFixed(2)}кк`;
+
+const numRu = (n: number): string => Math.round(n).toLocaleString("ru-RU");
+
+function gvgEventHtml(ev: GvgEvent): string {
+  const cov = ev.coverage
+    ? `<div class="gvg-cov">В зоне замечено <b>${numRu(ev.coverage.players)}</b> игроков
+        <span class="muted">· урон ${numRu(ev.coverage.damage)} · появления ${numRu(ev.coverage.seen)} · авторов чата ${numRu(ev.coverage.chat)} (мир)</span></div>`
+    : "";
+  return `
+    <div class="gvg-event">
+      <div class="gvg-ehead">
+        <span class="gvg-badge">ГВГ ${esc(ev.event)}</span>
+        <span class="gvg-edate">${esc(ev.date)} МСК</span>
+        <span class="gvg-ecount">драконов: ${ev.dragons.length}</span>
+      </div>
+      ${cov}
+      ${ev.dragons.map(gvgDragonHtml).join("")}
+    </div>`;
+}
+
+function gvgDragonHtml(d: GvgDragon): string {
+  const total = d.clans.reduce((n, c) => n + c.damage, 0) || 1;
+  const loc = d.location
+    ? ` · Локация: ${esc(d.location.label)}`
+    : " · Локация: неизвестна";
+  const segments = d.clans
+    .map((c) => {
+      const pct = (c.damage / total) * 100;
+      return `<div class="gvg-seg" style="width:${pct.toFixed(2)}%;background:${gvgColor(c.name)}"
+        title="${esc(c.name)}: ${numRu(c.damage)} (${pct.toFixed(1)}%)">${pct >= 8 ? pct.toFixed(0) + "%" : ""}</div>`;
+    })
+    .join("");
+  const legend = d.clans
+    .map(
+      (c) => `<span class="gvg-clan"><i style="background:${gvgColor(c.name)}"></i>
+        ${esc(c.name)} <b>${kk(c.damage)}</b> <span class="muted">${c.players} игр.</span></span>`,
+    )
+    .join("");
+  const players = (d.all_players ?? d.top_players)
+    .map(
+      (p) => `<div class="gvg-row">
+        <span class="gvg-rank">${p.rank}</span>
+        <span class="gvg-dot" style="background:${gvgColor(p.clan)}"></span>
+        <span class="nm">${esc(p.nick) || "id " + p.id}${p.class ? ` <span class="muted">${esc(p.class)}</span>` : ""}</span>
+        <span class="val">${kk(p.damage)}</span>
+        <span class="gvg-share">${p.share.toFixed(1)}%</span>
+      </div>`,
+    )
+    .join("");
+  const skills = d.skills
+    .map(
+      (sk) => `<div class="gvg-row">
+        <span class="gvg-rank">${sk.id ? sk.id : "а"}</span>
+        <span class="nm">${esc(sk.name)}</span>
+        <span class="val">${kk(sk.damage)}</span>
+        <span class="gvg-share">${sk.share.toFixed(1)}%</span>
+      </div>`,
+    )
+    .join("");
+  const chips = [
+    ["длительность", `${d.duration.toFixed(1)} с`],
+    ["урон", kk(d.total)],
+    ["удары", numRu(d.pos)],
+    ["игроков", String(d.players)],
+    ["×100 000", numRu(d.caps)],
+    ["нулевых", numRu(d.zero)],
+  ]
+    .map(([k, v]) => `<div class="gvg-stat"><span>${k}</span><b>${v}</b></div>`)
+    .join("");
+  const gods = d.gods?.length
+    ? `<div class="gvg-gods">Боги: ${d.gods.map((g) => `${esc(g.clan)} — ${g.players} персонажей`).join(" · ")}</div>`
+    : "";
+  return `
+    <div class="gvg-dragon">
+      <div class="gvg-dhead">
+        <span class="gvg-dtitle">${esc(d.title)}</span>
+        <span class="gvg-dsub">начало ${esc(d.start)}${d.spawn ? ` · появление ${esc(d.spawn)}` : ""}${d.win ? ` · победа ${esc(d.win)}` : ""}${loc}</span>
+      </div>
+      <div class="gvg-bar">${segments}</div>
+      <div class="gvg-legend">${legend}</div>
+      <div class="gvg-stats">${chips}</div>
+      ${gods}
+      <div class="gvg-cols">
+        <div>
+          <div class="gvg-colhead">Игроки · все</div>
+          <div class="gvg-list">${players}</div>
+        </div>
+        <div>
+          <div class="gvg-colhead">Навыки · все</div>
+          <div class="gvg-list">${skills}</div>
+          <div class="gvg-killer">последний удар: <b>${esc(d.killer)}</b></div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function gvgSummaryHtml(s: GvgSummary): string {
+  if (!s.dragons.length) return "";
+  const total = s.clans.reduce((n, c) => n + c.damage, 0) || 1;
+  const legend = s.dragons
+    .map((d) => `<b>Д${d.n}</b> ${esc(d.name)} <span class="muted">${esc(d.event)}</span>`)
+    .join(" · ");
+  const side = (c: GvgSummaryClan | undefined): string => {
+    if (!c) return `<div class="gvg-sum"><div class="gvg-sum-sub">нет данных</div></div>`;
+    const head = s.dragons.map((d) => `<th title="${esc(d.name)} · ${esc(d.event)}">Д${d.n}</th>`).join("");
+    const rows = c.rows
+      .map(
+        (p) => `<tr>
+          <td>${p.rank}</td>
+          <td class="nm">${esc(p.nick) || "id " + p.id}</td>
+          <td class="cl">${esc(p.class)}</td>
+          ${p.by_dragon.map((v) => `<td class="${v ? "" : "zero"}">${v ? numRu(v) : "—"}</td>`).join("")}
+          <td>${p.dragons}</td>
+          <td class="tot">${numRu(p.damage)}</td>
+          <td>${p.share.toFixed(1)}%</td>
+        </tr>`,
+      )
+      .join("");
+    return `<div class="gvg-sum">
+      <div class="gvg-sum-head">
+        <span class="gvg-sum-title" style="color:${gvgColor(c.name)}">${esc(c.name)}</span>
+        <span class="gvg-sum-sub">${c.players} игроков · ${kk(c.damage)} · ${((100 * c.damage) / total).toFixed(1)}%</span>
+      </div>
+      <div class="gvg-sum-scroll">
+        <table class="gvg-table">
+          <thead><tr><th>№</th><th>Игрок</th><th>Класс</th>${head}<th>Драк.</th><th>Всего</th><th>Доля</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>`;
+  };
+  return `<div class="gvg-sum-wrap">
+    <div class="gvg-colhead">Урон по драконам за все ГВГ · место внутри клана</div>
+    <div class="gvg-sum-legend">${legend}</div>
+    <div class="gvg-sum-pair">${side(s.clans[0])}${side(s.clans[1])}</div>
+    <div class="gvg-sum-note">Только те, кто нанёс урон хотя бы одному дракону: нулевые удары и не бившие убраны.</div>
+  </div>`;
+}
+
+async function drawZone(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.zone || s.zoneRec !== rec.path) {
+    s.zone = await zoneReport(rec.path);
+    s.zoneRec = rec.path;
+  }
+  const r = s.zone;
+  if (!s.gvg || s.gvgRec !== rec.path) {
+    s.gvg = await gvgReport(rec.path);
+    s.gvgRec = rec.path;
+  }
+  const fighters = new Set(
+    s.gvg.events
+      .flatMap((e) => e.dragons)
+      .flatMap((d) => (d.all_players ?? d.top_players).map((p) => p.id)),
+  );
+  const total = r.zones.reduce((n, z) => n + z.players, 0);
+  pane.innerHTML = r.zones.length
+    ? `<div class="zone">${r.zones.map((z) => zoneHtml(z, fighters)).join("")}</div>`
+    : `<div class="empty"><b>Зон нет</b>Позиционные отметки клиента в этой записи не найдены.</div>`;
+  insp.innerHTML = `
+    <h3>Монитор зоны</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Зон</span><span class="v">${r.zones.length}</span>
+      <span class="k">Игроков</span><span class="v">${total}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
+    <button class="btn" data-zone-export style="width:100%;margin-top:10px">⇩ Выгрузить CSV + Markdown</button>
+    <div id="zone-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>`;
+}
+
+async function drawGvgAll(
+  s: State,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = `<div class="head"><span class="t">Все ГВГ</span></div>
+    <div class="row on"><div class="l1">По всем записям</div>
+    <div class="l2"><span>${s.gvgAll ? `${s.gvgAll.entries.length} событий` : "загрузка…"}</span></div></div>`;
+  if (!s.gvgAll) s.gvgAll = await gvgHistory();
+  const r = s.gvgAll;
+  pane.innerHTML = r.entries.length
+    ? `<div class="gvg">${r.entries
+        .map((ev) => `<div class="gvg-session">▤ ${esc(ev.session_name)}</div>${gvgEventHtml(ev)}`)
+        .join("")}${gvgSummaryHtml(r.summary)}</div>`
+    : `<div class="empty"><b>ГВГ пока нет</b>В базе нет записей с драконами.</div>`;
+  insp.innerHTML = `
+    <h3>Всё ГВГ</h3>
+    <div class="kv">
+      <span class="k">Записей с уроном</span><span class="v">${r.sessions}</span>
+      <span class="k">Событий</span><span class="v">${r.entries.length}</span>
+      <span class="k">Драконов</span><span class="v">${r.dragons}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
+    <button class="btn" data-gvg-history-export style="width:100%;margin-top:10px">⇩ Выгрузить историю CSV</button>
+    <div id="gvg-history-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>`;
+}
+
+function zoneHtml(z: Zone, fighters: Set<number>): string {
+  const rows = z.rows
+    .map((p, i) => {
+      const src = [
+        p.hits > 0 ? "урон" : "",
+        p.seen ? "появление" : "",
+        p.chat ? "чат" : "",
+        fighters.has(p.id) ? "дракон" : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const when = [p.first, p.last].filter(Boolean).join("–");
+      return `<tr title="${when ? "виден: " + esc(when) : ""}">
+        <td>${i + 1}</td>
+        <td class="nm">${esc(p.nick) || "id " + p.id}</td>
+        <td class="cl">${esc(p.class)}</td>
+        <td class="cl">${esc(p.guild)}</td>
+        <td>${p.damage ? kk(p.damage) : "—"}</td>
+        <td>${p.hits || "—"}</td>
+        <td class="cl">${esc(src)}</td>
+      </tr>`;
+    })
+    .join("");
+  const dragon_fighters = z.rows.filter((p) => fighters.has(p.id)).length;
+  return `<div class="zone-card">
+    <div class="zone-head">
+      <span class="zone-name">${esc(z.name)}</span>
+      <span class="zone-time">${esc(z.from)}–${esc(z.to)} · (${z.x}, ${z.y})</span>
+    </div>
+    <div class="zone-chips">
+      <span class="chip">игроков ${z.players}</span>
+      <span class="chip">с уроном ${z.damage_players}</span>
+      <span class="chip">появлений ${z.seen_players}</span>
+      <span class="chip">авторов чата ${z.chat_authors}</span>
+      <span class="chip">били дракона ${dragon_fighters}</span>
+    </div>
+    <div class="zone-scroll">
+      <table class="zone-table">
+        <thead><tr><th>№</th><th>Игрок</th><th>Класс</th><th>Гильдия</th><th>Урон</th><th>Попаданий</th><th>Источники</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+async function drawSearch(
+  root: HTMLElement,
+  s: State,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = `<div class="head"><span class="t">Поиск по базе</span></div>
+    <div class="row"><div class="l1">Персонажи</div><div class="l2"><span>ник или ID</span></div></div>
+    <div class="row"><div class="l1">Чат</div><div class="l2"><span>автор или текст</span></div></div>`;
+  pane.innerHTML = `
+    <div class="card" style="margin:0"><div class="hd"><span class="t">Поиск во всех записях</span>
+      <span class="right"><span class="chip">SQLite</span></span></div>
+      <div class="bd">
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="db-search-input" style="flex:1" placeholder="ник, ID, слово из чата…" value="${esc(s.query)}" />
+          <button class="btn pri" id="db-search-go">Искать</button>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:6px">Ищет по персонажам и чату во всех разобранных записях.</div>
+      </div>
+      <div data-gridbox="search-results"></div>
+    </div>`;
+  const input = pane.querySelector<HTMLInputElement>("#db-search-input")!;
+  const run = async () => {
+    s.query = input.value.trim();
+    s.searchRows = s.query ? await searchDb(s.query) : undefined;
+    await drawView(root, s);
+  };
+  pane.querySelector("#db-search-go")?.addEventListener("click", () => void run());
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void run();
+  });
+  if (s.searchRows) {
+    mountGrid(pane, "search-results", s.searchRows.header, s.searchRows.rows, {
+      onSelect: (i) => {
+        const r = s.searchRows?.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Результат</h3><div class="kv">${s.searchRows!.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>`
+          : "";
+      },
+    });
+    insp.innerHTML = `<h3>Поиск</h3><div class="muted" style="font-size:12px">Найдено строк: ${s.searchRows.rows.length}.</div>`;
+  } else {
+    insp.innerHTML = `<h3>Поиск</h3><div class="muted" style="font-size:12px">Введите запрос и нажмите «Искать».</div>`;
+  }
+}
+
+async function drawEvents(s: State, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.eventsRows) s.eventsRows = await dbEvents(2000);
+  pane.innerHTML = `<div class="card" style="margin:0"><div class="hd"><span class="t">События чата</span><span class="right"><span class="chip">${s.eventsRows.rows.length}</span></span></div>
+    <div data-gridbox="events"></div></div>`;
+  mountGrid(pane, "events", s.eventsRows.header, s.eventsRows.rows, {
+    onSelect: (i) => {
+      const r = s.eventsRows?.rows[i];
+      insp.innerHTML = r
+        ? `<h3>Событие</h3><div class="kv">${s.eventsRows!.header
+            .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+            .join("")}</div>`
+        : "";
+    },
+  });
+  insp.innerHTML = `<h3>События</h3><div class="muted" style="font-size:12px">Чат из всех записей; удары и потери подключим после разбора боя.</div>`;
+}
+
+async function drawHistory(s: State, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.historyRows) s.historyRows = await dbGuildEvents();
+  if (!s.diplomacyRows) s.diplomacyRows = await dbDiplomacy();
+  const ev = s.historyRows;
+  const dip = s.diplomacyRows;
+  pane.innerHTML = `
+    <div class="card" style="margin:0"><div class="hd"><span class="t">События гильдий</span><span class="right"><span class="chip">${ev.rows.length}</span></span></div>
+      ${ev.rows.length ? `<div data-gridbox="history-events"></div>` : `<div class="empty">Событий 4505 в записях нет.</div>`}</div>
+    <div class="card" style="margin:0"><div class="hd"><span class="t">Дипломатия 851</span><span class="right"><span class="chip">${dip.rows.length}</span></span></div>
+      ${dip.rows.length ? `<div data-gridbox="history-diplomacy"></div>` : `<div class="empty">Дипломатии 851 в записях нет.</div>`}</div>`;
+  if (ev.rows.length) {
+    mountGrid(pane, "history-events", ev.header, ev.rows, {
+      onSelect: (i) => {
+        const r = ev.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Событие гильдии</h3><div class="kv">${ev.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>`
+          : "";
+      },
+    });
+  }
+  if (dip.rows.length) {
+    mountGrid(pane, "history-diplomacy", dip.header, dip.rows, {
+      onSelect: (i) => {
+        const r = dip.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Дипломатия</h3><div class="kv">${dip.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>`
+          : "";
+      },
+    });
+  }
+  insp.innerHTML = `<h3>История гильдий</h3><div class="muted" style="font-size:12px">4505 — события, 851 — дипломатия. Смысл кодов пока не доказан.</div>`;
+}
+
+async function drawAnomalies(s: State, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): Promise<void> {
+  list.innerHTML = recList(s);
+  if (!s.anomaliesRows) s.anomaliesRows = await dbAnomalies();
+  pane.innerHTML = `<div class="card" style="margin:0"><div class="hd"><span class="t">Стоит посмотреть</span><span class="right"><span class="chip">${s.anomaliesRows.rows.length}</span></span></div>
+    ${s.anomaliesRows.rows.length ? `<div data-gridbox="anomalies"></div>` : `<div class="empty"><b>Аномалий нет</b>Все записи разобраны без потерь.</div>`}</div>`;
+  if (s.anomaliesRows.rows.length) {
+    mountGrid(pane, "anomalies", s.anomaliesRows.header, s.anomaliesRows.rows, {
+      onSelect: (i) => {
+        const r = s.anomaliesRows?.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Запись</h3><div class="kv">${s.anomaliesRows!.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>`
+          : "";
+      },
+    });
+  }
+  insp.innerHTML = `<h3>Аномалии</h3><div class="muted" style="font-size:12px">Записи с потерями, gaps или неполным покрытием.</div>`;
+}
+
+async function drawCompare(
+  root: HTMLElement,
+  s: State,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  if (s.compareA === undefined) s.compareA = 0;
+  if (s.compareB === undefined) s.compareB = Math.min(1, s.recs.length - 1);
+  const options = s.recs
+    .map((r, i) => `<option value="${i}" ${i === s.compareA ? "selected" : ""}>A: ${esc(r.name)}</option>`)
+    .join("");
+  const optionsB = s.recs
+    .map((r, i) => `<option value="${i}" ${i === s.compareB ? "selected" : ""}>B: ${esc(r.name)}</option>`)
+    .join("");
+  pane.innerHTML = `<div class="card" style="margin:0"><div class="hd"><span class="t">Сравнение записей</span></div>
+    <div class="bd"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <select id="cmp-a" style="flex:1;min-width:180px">${options}</select>
+      <select id="cmp-b" style="flex:1;min-width:180px">${optionsB}</select>
+      <button class="btn pri" id="cmp-go">Сравнить</button>
+    </div></div>
+    ${s.compareRows ? `<div data-gridbox="compare"></div>` : `<div class="empty">Выберите две записи и нажмите «Сравнить».</div>`}</div>`;
+  const run = async () => {
+    const a = s.recs[Number((pane.querySelector<HTMLSelectElement>("#cmp-a")!).value)];
+    const b = s.recs[Number((pane.querySelector<HTMLSelectElement>("#cmp-b")!).value)];
+    if (!a || !b) return;
+    s.compareA = Number((pane.querySelector<HTMLSelectElement>("#cmp-a")!).value);
+    s.compareB = Number((pane.querySelector<HTMLSelectElement>("#cmp-b")!).value);
+    s.compareRows = await dbCompare(a.path, b.path);
+    await drawView(root, s);
+  };
+  pane.querySelector("#cmp-go")?.addEventListener("click", () => void run());
+  if (s.compareRows) {
+    mountGrid(pane, "compare", s.compareRows.header, s.compareRows.rows, {
+      onSelect: (i) => {
+        const r = s.compareRows?.rows[i];
+        insp.innerHTML = r
+          ? `<h3>Таблица</h3><div class="kv">${s.compareRows!.header
+              .map((h, j) => `<span class="k">${esc(h)}</span><span class="v">${esc(r[j] ?? "")}</span>`)
+              .join("")}</div>`
+          : "";
+      },
+    });
+  }
+  insp.innerHTML = `<h3>Сравнение</h3><div class="muted" style="font-size:12px">Число строк в одинаковых таблицах двух записей.</div>`;
+}
+
+let smileyNames: Map<string, string> | undefined;
+
+async function loadSmileys(): Promise<void> {
+  if (smileyNames) return;
+  smileyNames = new Map();
+  try {
+    const r = await fetch("/smileys.json");
+    if (!r.ok) return;
+    const list = (await r.json()) as { set: number; index: number; name: string }[];
+    for (const s of list) smileyNames.set(`${s.set}_${s.index}`, s.name);
+  } catch {
+    // без манифеста оставляем код смайла
+  }
+}
+
+function renderChat(text: string): string {
+  let html = esc(text);
+  html = html.replace(/&lt;0&gt;/g, "");
+  html = html.replace(/&lt;(\d+):(\d+)&gt;/g, (_m, set: string, index: string) => {
+    const name = smileyNames?.get(`${set}_${index}`) ?? `смайл ${set}:${index}`;
+    return `<img class="smiley" src="/smileys/${set}_${index}.webp" alt="${esc(name)}" title="${esc(name)}" />`;
+  });
+  html = html.replace(/(https?:\/\/[^\s<>"]+)/g, (url) => {
+    return `<a href="${url}" target="_blank" rel="noreferrer">${url}</a>`;
+  });
+  return html;
 }
 
 function drawSimple(s: State, rec: Recording, list: HTMLElement, pane: HTMLElement, insp: HTMLElement): void {

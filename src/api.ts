@@ -6,7 +6,7 @@
  * PWtool, чтобы вёрстку можно было проверять без запуска приложения.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { Character, Guild, Recording, TableData } from "./types";
+import type { Character, Guild, GvgHistory, GvgReport, Recording, TableData, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -114,6 +114,171 @@ export async function importKeys(path: string): Promise<string> {
   return invoke<string>("import_keys", { path });
 }
 
+/** Одноразово перенести старые ключи и CSV-базу PWtool в «Данные». */
+export async function importLegacy(): Promise<string> {
+  if (!inTauri()) return "импорт PWtool доступен только в приложении PW Warden";
+  return invoke<string>("import_legacy");
+}
+
+/** Сводка по своей SQLite-базе. */
+export async function dbStats(): Promise<string> {
+  if (!inTauri()) return "база доступна только в приложении PW Warden";
+  return invoke<string>("db_stats");
+}
+
+/** Снимок базы в `Данные\бэкапы`. */
+export async function dbBackup(): Promise<string> {
+  if (!inTauri()) return "бэкап доступен только в приложении PW Warden";
+  return invoke<string>("db_backup");
+}
+
+/** Поиск по персонажам и чату во всей базе. */
+export async function searchDb(query: string): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_search", { query });
+}
+
+/** Отчёт ГВГ по записи: драконы, кланы, игроки, навыки. */
+export async function gvgReport(session: string): Promise<GvgReport> {
+  if (!inTauri()) return { session, events: [], summary: { dragons: [], clans: [] }, note: "отчёт ГВГ доступен только в приложении PW Warden" };
+  return invoke<GvgReport>("gvg_report", { session });
+}
+
+/** Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`. */
+export async function gvgExport(session: string): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("gvg_export", { session });
+}
+
+/** Собрать PDF-разбор ГВГ (скрипт, при неудаче — HTML-резерв). */
+export interface PdfResult {
+  path: string;
+  engine: string;
+  warning: string;
+}
+
+export interface PdfCheck {
+  ready: boolean;
+  detail: string;
+}
+
+export async function gvgPdf(session: string): Promise<PdfResult> {
+  if (!inTauri()) throw new Error("PDF доступен только в приложении PW Warden");
+  return invoke<PdfResult>("gvg_pdf", { session });
+}
+
+/** Проверить, готов ли точный PDF: Python и пакеты. */
+export async function gvgPdfCheck(): Promise<PdfCheck> {
+  if (!inTauri()) return { ready: false, detail: "только в приложении" };
+  return invoke<PdfCheck>("gvg_pdf_check");
+}
+
+/** Монитор зоны: кто был в локации и что о нём известно. */
+export async function zoneReport(session: string): Promise<ZoneReport> {
+  if (!inTauri()) return { session, zones: [], note: "монитор зоны доступен только в приложении PW Warden" };
+  return invoke<ZoneReport>("zone_report", { session });
+}
+
+/** ГВГ по всем записям базы. */
+export async function gvgHistory(): Promise<GvgHistory> {
+  if (!inTauri()) return { entries: [], summary: { dragons: [], clans: [] }, sessions: 0, dragons: 0, note: "история ГВГ доступна только в приложении PW Warden" };
+  return invoke<GvgHistory>("gvg_history");
+}
+
+/** Выгрузить историю ГВГ в CSV. */
+export async function gvgHistoryExport(): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("gvg_history_export");
+}
+
+/** Выгрузить монитор зоны в CSV/Markdown. */
+export async function zoneExport(session: string): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("zone_export", { session });
+}
+
+/** Один персонаж по ID — для карточки в сырых таблицах. */
+export async function character(id: number): Promise<Character | null> {
+  if (!inTauri()) return null;
+  return invoke<Character | null>("db_character", { id });
+}
+
+/** Единая лента событий чата. */
+export async function dbEvents(limit = 1000): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_events", { limit });
+}
+
+/** События гильдий 4505. */
+export async function dbGuildEvents(): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_guild_events");
+}
+
+/** Дипломатия гильдий 851. */
+export async function dbDiplomacy(): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_diplomacy");
+}
+
+/** Удары из всех записей. */
+export async function dbDamage(limit = 5000): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_damage", { limit });
+}
+
+/** Каталог ID → имя из elements.data. */
+export async function dbCatalog(query = "", limit = 1000): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_catalog", { query, limit });
+}
+
+/** Записи с потерями/gaps/неполным покрытием. */
+export async function dbAnomalies(): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_anomalies");
+}
+
+/** Сравнение двух записей по таблицам. */
+export async function dbCompare(a: string, b: string): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_compare", { a, b });
+}
+
+export interface Settings {
+  my_nick: string;
+  auto_decode: boolean;
+}
+
+/** Настройки приложения. */
+export async function settingsGet(): Promise<Settings> {
+  if (!inTauri()) return { my_nick: "", auto_decode: true };
+  return invoke<Settings>("settings_get");
+}
+
+export async function settingsSave(myNick: string, autoDecode: boolean): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("settings_save", { myNick, autoDecode });
+}
+
+/** Происхождение значений: откуда взято поле персонажа или гильдии. */
+export async function observations(entity: string, key: string): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_observations", { entity, key });
+}
+
+/** Скрытые строки базы. */
+export async function hiddenEntities(): Promise<TableData> {
+  if (!inTauri()) return { header: [], rows: [] };
+  return invoke<TableData>("db_hidden");
+}
+
+/** Вернуть скрытую строку в базу. */
+export async function restoreEntity(entity: string, id: number): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("db_restore", { entity, id });
+}
+
 /** Восстановить ключ для записи без рукопожатия. */
 export async function recoverKey(dir: string): Promise<string> {
   if (!inTauri()) return "восстановление ключа доступно только в приложении PW Warden";
@@ -137,10 +302,24 @@ export async function decodePcap(path: string, outDir?: string): Promise<string>
   return invoke<string>("decode_pcap", { path, outDir: outDir ?? null });
 }
 
-/** Остановить запись. */
-export async function stopCapture(): Promise<void> {
-  if (!inTauri()) return;
-  await invoke("stop_capture");
+/** Остановить запись и вернуть путь к pcap (для авторазбора). */
+export async function stopCapture(): Promise<string | null> {
+  if (!inTauri()) return null;
+  return invoke<string | null>("stop_capture");
+}
+
+export interface CaptureStatus {
+  running: boolean;
+  pcap: string;
+  packets: number;
+  bytes: number;
+  seconds: number;
+}
+
+/** Текущее состояние записи. */
+export async function captureStatus(): Promise<CaptureStatus> {
+  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, seconds: 0 };
+  return invoke<CaptureStatus>("capture_status");
 }
 
 /** Реплики игрока из всех чатов. */
@@ -161,6 +340,17 @@ export async function defaultCaptureDir(): Promise<string> {
 export async function deleteRecording(path: string): Promise<string> {
   if (!inTauri()) throw new Error("удаление доступно только в приложении PW Warden");
   return invoke<string>("delete_recording", { path });
+}
+
+/** Записи в корзине `_Удалённые`. */
+export async function deletedRecordings(): Promise<Recording[]> {
+  return inTauri() ? invoke<Recording[]>("deleted_recordings") : [];
+}
+
+/** Вернуть запись из корзины. */
+export async function restoreRecording(path: string): Promise<string> {
+  if (!inTauri()) throw new Error("восстановление доступно только в приложении PW Warden");
+  return invoke<string>("restore_recording", { path });
 }
 
 /** Перезаписать таблицу записи после ручной правки. */

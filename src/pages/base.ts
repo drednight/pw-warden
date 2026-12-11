@@ -1,5 +1,5 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
-import { characters, deleteCharacter, deleteGuild, guilds, myClan, playerLines, saveCharacter, saveGuild, saveMyClan } from "../api";
+import { characters, deleteCharacter, deleteGuild, guilds, hiddenEntities, myClan, observations, playerLines, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
 import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc } from "../util";
@@ -15,7 +15,7 @@ const CLASS_COLOR: Record<string, string> = {
 };
 
 interface State {
-  tab: "chars" | "guilds" | "mine";
+  tab: "chars" | "guilds" | "mine" | "hidden";
   sel: number;
   card: number;
   focus: boolean;
@@ -31,7 +31,7 @@ export async function renderBase(): Promise<PageResult> {
   return {
     html: `
       <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений</span></div>
-      <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button>
+      <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button><button data-btab="hidden">Скрытые</button>
         <span style="flex:1"></span><button data-focus title="Скрыть карточку">⇔ во всю ширину</button></div>
       <div class="ws">
         <div class="pane" id="b-pane" style="flex:1;min-width:0"></div>
@@ -41,6 +41,22 @@ export async function renderBase(): Promise<PageResult> {
       const state: State = { tab: "chars", sel: 0, card: 0, focus: false, mineName: "", mineCount: 0 };
       const chats = new Map<number, TableData>();
       const insp = () => root.querySelector<HTMLElement>("#b-insp")!;
+      const bindProv = (el: HTMLElement) => {
+        el.querySelectorAll<HTMLElement>("[data-prov]").forEach((b) => {
+          b.onclick = async () => {
+            const [entity, key] = (b.dataset.prov ?? "").split(":");
+            const box = el.querySelector<HTMLElement>("[data-prov-box]");
+            if (!box || !entity || !key) return;
+            box.innerHTML = `<div class="muted" style="font-size:12px">читаю…</div>`;
+            const data = await observations(entity, key);
+            box.innerHTML = data.rows.length
+              ? `<div class="mini"><div class="t">Откуда значение</div><div class="scrolly" style="max-height:180px">
+                  ${data.rows.map((r) => `<div class="row"><span>${esc(r[1])}</span><b>${esc(r[2])}</b><span class="muted" style="font-size:10px">${esc(r[6])} · пакет ${esc(r[3])} · ${esc(r[4])}</span></div>`).join("")}
+                </div></div>`
+              : `<div class="muted" style="font-size:12px">Наблюдений нет.</div>`;
+          };
+        });
+      };
       const drawInspector = async () => {
         const el = insp();
         if (state.tab === "chars") {
@@ -48,9 +64,13 @@ export async function renderBase(): Promise<PageResult> {
           if (!c) { el.innerHTML = ""; return; }
           if (state.card === 2 && !chats.has(c.id)) chats.set(c.id, await playerLines(c.nick));
           el.innerHTML = cardHtml(c, state.card, chats.get(c.id), classIcons, icons);
+          bindProv(el);
         } else if (state.tab === "guilds") {
           const g = guildList[state.sel];
           el.innerHTML = g ? guildCard(g, icons, byId) : "";
+          bindProv(el);
+        } else if (state.tab === "hidden") {
+          el.innerHTML = `<h3>Скрытые строки</h3><div class="muted" style="font-size:12px">Строки, убранные из «Базы». Их можно вернуть кнопкой в списке.</div>`;
         } else {
           const gid = guildList.find((g) => g.name === state.mineName)?.id ?? 0;
           el.innerHTML = `<h3>Мой клан</h3>
@@ -123,6 +143,32 @@ export async function renderBase(): Promise<PageResult> {
                 await draw();
               },
             });
+        } else if (state.tab === "hidden") {
+          const data = await hiddenEntities();
+          pane.innerHTML = data.rows.length
+            ? `<div class="card" style="margin:0"><div class="hd"><span class="t">Скрытые</span><span class="right"><span class="chip">${data.rows.length}</span></span></div>
+                 <div class="bd"><div class="filelist">${data.rows
+                   .map(
+                     (r, i) => `<div class="file"><span>${r[0] === "guild" ? "♜" : "◈"}</span>
+                       <span class="nm">${esc(r[0] === "guild" ? r[3] : r[2]) || "без имени"}</span>
+                       <span class="sz">${esc(r[0])} · ${esc(r[1])}</span>
+                       <button class="btn sm" data-restore-hidden="${i}">вернуть</button></div>`,
+                   )
+                   .join("")}</div></div></div>`
+            : `<div class="empty"><b>Скрытых строк нет</b>Удалённые персонажи и гильдии появятся здесь.</div>`;
+          pane.querySelectorAll<HTMLElement>("[data-restore-hidden]").forEach((b) => {
+            b.onclick = async () => {
+              const r = data.rows[Number(b.dataset.restoreHidden)];
+              if (!r) return;
+              await restoreEntity(r[0], Number(r[1]));
+              const [c2, g2] = await Promise.all([characters(), guilds()]);
+              chars.splice(0, chars.length, ...c2);
+              guildList.splice(0, guildList.length, ...g2);
+              byId.clear();
+              for (const c of chars) byId.set(c.id, c);
+              await draw();
+            };
+          });
         } else {
           const roster = await myClan().catch((): TableData => ({ header: [], rows: [] }));
           const ci = roster.header.indexOf("Клан");
@@ -218,7 +264,9 @@ function cardHtml(
        <div class="row"><span>Сейчас</span><b>${esc(c.guild || "неизвестно")}${c.guild_id ? " (" + c.guild_id + ")" : ""}</b></div>
        ${c.clan_history.length > 1 ? `<div class="row"><span>Были</span><b>${c.clan_history.filter((g) => g !== `${c.guild} (${c.guild_id})`).map(esc).join(", ")}</b></div>` : ""}
        ${c.prev_nicks.length ? `<div class="row"><span>Бывшие ники</span><b>${c.prev_nicks.map(esc).join(", ")}</b></div>` : ""}
-     </div>`,
+     </div>
+      <button class="btn sm" data-prov="character:${c.id}" style="margin-top:8px">Откуда значение</button>
+      <div data-prov-box></div>`,
     `<div class="empty" style="padding:18px"><b>Предметы</b><span class="muted" style="font-size:12px">Здесь появятся предметы персонажа, когда ядро будет отдавать инвентарь.</span></div>`,
     chat && chat.rows.length
       ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
@@ -233,7 +281,11 @@ function cardHtml(
 }
 
 function guildCard(g: Guild, icons: Record<string, string[]>, byId: Map<number, Character>): string {
-  const variant = (icons[String(g.id)] ?? []).join(", ");
+  const variants = icons[String(g.id)] ?? [];
+  const variant = variants.join(", ");
+  const gallery = variants
+    .map((f) => `<img class="ico16" style="width:22px;height:22px" src="/guild_icons/${esc(f)}" alt="" title="${esc(f)}" />`)
+    .join(" ");
   return `
     <h3>Карточка гильдии</h3>
     <div class="insp-hd"><div class="badge-icon">${guildIcon(g.id, icons)}</div><div><div class="nm">${esc(g.name)}</div>
@@ -242,5 +294,9 @@ function guildCard(g: Guild, icons: Record<string, string[]>, byId: Map<number, 
       <span class="k">Единство</span><span class="v">${g.unity}</span>
       <span class="k">Мастер</span><span class="v">${esc(byId.get(g.master)?.nick ?? String(g.master))} (${g.master})</span></div>
     <div class="mini"><div class="t">Иконки</div><div class="row"><span>Атлас</span><b>iconlist_guild.dds</b></div>
-      <div class="row"><span>Кадры</span><b>${variant || "нет"}</b></div></div>`;
+      <div class="row"><span>Кадры</span><b>${variant || "нет"}</b></div>
+      ${gallery ? `<div class="row"><span>Варианты</span><span>${gallery}</span></div>` : ""}
+      <div class="row"><span>Какой выбирает клиент</span><b>не установлено</b></div></div>
+    <button class="btn sm" data-prov="guild:${g.id}" style="margin-top:8px">Откуда значение</button>
+    <div data-prov-box></div>`;
 }

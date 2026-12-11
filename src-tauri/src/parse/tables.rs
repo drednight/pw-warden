@@ -1,0 +1,679 @@
+//! Разбор проверенных вёрсток GNET в таблицы.
+//!
+//! Все смещения — абсолютные, от начала расшифрованного потока. Это нужно,
+//! чтобы из базы можно было открыть конкретное место в `s2c.bin`.
+
+use std::collections::BTreeMap;
+
+use super::frame::Pkt;
+
+pub const MAGIC: [u8; 4] = [0x7b, 0x60, 0xe1, 0x30];
+
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub text: String,
+    pub num: Option<f64>,
+    /// Смещение значения в потоке.
+    pub offset: usize,
+    pub length: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    pub packet_offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub name: &'static str,
+    pub header: Vec<&'static str>,
+    pub rows: Vec<Row>,
+}
+
+impl Table {
+    pub fn new(name: &'static str, header: &[&'static str]) -> Self {
+        Table {
+            name,
+            header: header.to_vec(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn write_csv(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut text = String::from("\u{feff}");
+        text.push_str(
+            &self
+                .header
+                .iter()
+                .map(|h| csv_escape(h))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        text.push('\n');
+        for row in &self.rows {
+            text.push_str(
+                &row.cells
+                    .iter()
+                    .map(|c| csv_escape(&c.text))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            );
+            text.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn write_provenance(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut text = String::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            let cells: Vec<serde_json::Value> = row
+                .cells
+                .iter()
+                .zip(self.header.iter())
+                .map(|(c, field)| {
+                    serde_json::json!({
+                        "field": field,
+                        "value": c.text,
+                        "offset": c.offset,
+                        "length": c.length,
+                    })
+                })
+                .collect();
+            let line = serde_json::json!({
+                "row": i,
+                "packet": row.packet_offset,
+                "cells": cells,
+            });
+            text.push_str(&line.to_string());
+            text.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(';') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn cell_text(value: &str, offset: usize, length: usize) -> Cell {
+    Cell {
+        text: value.to_string(),
+        num: None,
+        offset,
+        length,
+    }
+}
+
+fn cell_num(value: u64, text: String, offset: usize, length: usize) -> Cell {
+    Cell {
+        text,
+        num: Some(value as f64),
+        offset,
+        length,
+    }
+}
+
+fn be16(b: &[u8], p: usize) -> Option<u32> {
+    Some(u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]) as u32)
+}
+
+fn be32(b: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([
+        *b.get(p)?,
+        *b.get(p + 1)?,
+        *b.get(p + 2)?,
+        *b.get(p + 3)?,
+    ]))
+}
+
+fn le32(b: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(p)?,
+        *b.get(p + 1)?,
+        *b.get(p + 2)?,
+        *b.get(p + 3)?,
+    ]))
+}
+
+fn utf16_len8(b: &[u8], p: usize) -> Option<(String, usize)> {
+    let len = *b.get(p)? as usize;
+    if len == 0 || len % 2 != 0 || len > 240 {
+        return None;
+    }
+    let start = p + 1;
+    let end = start.checked_add(len)?;
+    if end > b.len() {
+        return None;
+    }
+    let units: Vec<u16> = b[start..end]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    let text = text.trim_end_matches('\u{0}').to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some((text, end))
+}
+
+fn utf16_len8_allow_empty(b: &[u8], p: usize) -> Option<(String, usize)> {
+    let len = *b.get(p)? as usize;
+    if len % 2 != 0 || len > 240 {
+        return None;
+    }
+    let start = p + 1;
+    let end = start.checked_add(len)?;
+    if end > b.len() {
+        return None;
+    }
+    if len == 0 {
+        return Some((String::new(), end));
+    }
+    let units: Vec<u16> = b[start..end]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some((
+        String::from_utf16(&units)
+            .ok()?
+            .trim_end_matches('\u{0}')
+            .to_string(),
+        end,
+    ))
+}
+
+fn find_magic(b: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + MAGIC.len() <= b.len() {
+        if b[p..p + MAGIC.len()] == MAGIC {
+            out.push(p);
+            p += MAGIC.len();
+        } else {
+            p += 1;
+        }
+    }
+    out
+}
+
+pub fn class_name(v: u8) -> String {
+    const NAMES: [&str; 17] = [
+        "Воин", "Маг", "Шаман", "Друид", "Оборотень", "Убийца", "Лучник", "Жрец",
+        "Страж", "Мистик", "Гост", "Жнец", "Стрелок", "Паладин", "Странник", "Бард",
+        "Дух Крови",
+    ];
+    NAMES.get(v as usize).copied().unwrap_or("").to_string()
+}
+
+pub fn post_name(v: u8) -> String {
+    match v {
+        2 => "Мастер".into(),
+        3 => "Маршал".into(),
+        4 => "Майор".into(),
+        5 => "Капитан".into(),
+        6 => "Рядовой".into(),
+        _ => String::new(),
+    }
+}
+
+// ───────────────────────────── персонажи 92/108 ─────────────────────────────
+
+// ─────────────────────────────── клан 4503 ───────────────────────────────
+
+fn parse_clan_record(b: &[u8], p: usize) -> Option<(Vec<Cell>, usize)> {
+    let id = be32(b, p)?;
+    if id == 0 || p + 11 > b.len() {
+        return None;
+    }
+    let level = *b.get(p + 4)?;
+    let class = *b.get(p + 5)?;
+    let post = *b.get(p + 6)?;
+    if class > 16 {
+        return None;
+    }
+    let (nick, nick_end) = utf16_len8(b, p + 10)?;
+    let (title, t) = utf16_len8_allow_empty(b, nick_end)?;
+    let end = t.checked_add(23)?;
+    if end > b.len() {
+        return None;
+    }
+    let merit = le32(b, t + 18)?;
+    let mut cells = Vec::new();
+    cells.push(cell_num(id as u64, id.to_string(), p, 4));
+    cells.push(cell_text(&nick, p + 11, nick_end.saturating_sub(p + 11)));
+    cells.push(cell_text(&title, nick_end + 1, t.saturating_sub(nick_end + 1)));
+    cells.push(cell_num(level as u64, level.to_string(), p + 4, 1));
+    cells.push(cell_text(&class_name(class), p + 5, 1));
+    cells.push(cell_text(&post_name(post), p + 6, 1));
+    cells.push(cell_num(merit as u64, merit.to_string(), t + 18, 4));
+    Some((cells, end))
+}
+
+fn parse_clan(b: &[u8], p: &Pkt, out: &mut Table) {
+    if p.opcode != 4503 {
+        return;
+    }
+    let Some(mpos) = find_magic(b).into_iter().next() else { return };
+    let Some(dlen) = b.get(mpos + 8).copied() else { return };
+    let mut p0 = mpos + 9 + dlen as usize;
+    p0 = p0.saturating_add(2);
+    let mut rows = Vec::new();
+    while let Some((cells, next)) = parse_clan_record(b, p0) {
+        rows.push(Row {
+            cells,
+            packet_offset: p.offset,
+        });
+        if next <= p0 {
+            break;
+        }
+        p0 = next;
+    }
+    if rows.len() >= 1 {
+        rows.sort_by(|a, b| {
+            let an = a.cells.last().and_then(|c| c.num).unwrap_or(0.0);
+            let bn = b.cells.last().and_then(|c| c.num).unwrap_or(0.0);
+            bn.partial_cmp(&an).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.rows.extend(rows);
+    }
+}
+
+// ─────────────────────────────── гильдии 4815 ───────────────────────────────
+
+fn parse_guild(b: &[u8], p: &Pkt, out: &mut Table) {
+    if p.opcode != 4815 || b.len() < 32 {
+        return;
+    }
+    let official = b.len() >= 4 && b[0..4] == MAGIC;
+    let local = b.len() >= 20 && b[8..12] == [0, 0, 0, 0];
+    if !official && !local {
+        return;
+    }
+    let scene = if official { be32(b, 4).unwrap_or(0) } else { 0 };
+    let Some(id) = be32(b, 12) else { return };
+    if id == 0 {
+        return;
+    }
+    let Some((name, name_end)) = utf16_len8(b, 16) else { return };
+    let end = b.len();
+    if name_end > end.saturating_sub(13) {
+        return;
+    }
+    let members = b[end - 13] as u32;
+    let unity = be16(b, end - 10).unwrap_or(0);
+    let rank = b[end - 5] as u32;
+    let master = be32(b, end - 4).unwrap_or(0);
+    let mut cells = Vec::new();
+    cells.push(cell_num(scene as u64, scene.to_string(), if official { p.body + 4 } else { p.body }, 4));
+    cells.push(cell_num(id as u64, id.to_string(), p.body + 12, 4));
+    cells.push(cell_text(&name, p.body + 17, name_end.saturating_sub(p.body + 17)));
+    cells.push(cell_num(members as u64, members.to_string(), p.body + end - 13, 1));
+    cells.push(cell_num(unity as u64, unity.to_string(), p.body + end - 10, 2));
+    cells.push(cell_num(rank as u64, rank.to_string(), p.body + end - 5, 1));
+    cells.push(cell_num(master as u64, master.to_string(), p.body + end - 4, 4));
+    out.rows.push(Row {
+        cells,
+        packet_offset: p.offset,
+    });
+}
+
+// ───────────────────────────── role_faction 4817 ─────────────────────────────
+
+fn parse_role_faction_record(b: &[u8], p: usize) -> Option<(Vec<Cell>, usize)> {
+    let id = be32(b, p)?;
+    let tag = be32(b, p + 4)?;
+    if id == 0 {
+        return None;
+    }
+    let (nick, nick_end) = utf16_len8(b, p + 12)?;
+    let clan = be32(b, nick_end)?;
+    let class = *b.get(nick_end + 4)?;
+    let post = *b.get(nick_end + 5)?;
+    if class > 16 {
+        return None;
+    }
+    let end = nick_end.checked_add(8)?;
+    if end > b.len() {
+        return None;
+    }
+    let mut cells = Vec::new();
+    cells.push(cell_num(id as u64, id.to_string(), p, 4));
+    cells.push(cell_num(tag as u64, tag.to_string(), p + 4, 4));
+    cells.push(cell_text(&nick, p + 13, nick_end.saturating_sub(p + 13)));
+    cells.push(cell_num(clan as u64, clan.to_string(), nick_end, 4));
+    cells.push(cell_text(&class_name(class), nick_end + 4, 1));
+    cells.push(cell_text(&post_name(post), nick_end + 5, 1));
+    Some((cells, end))
+}
+
+fn parse_role_faction(b: &[u8], p: &Pkt, out: &mut Table) {
+    if p.opcode != 4817 {
+        return;
+    }
+    let mut p0 = 0usize;
+    while let Some((cells, next)) = parse_role_faction_record(b, p0) {
+        out.rows.push(Row {
+            cells,
+            packet_offset: p.offset,
+        });
+        if next <= p0 {
+            break;
+        }
+        p0 = next;
+    }
+    dedup_by_col(out, 0);
+}
+
+fn role_clan(rf: &Table, guilds: &BTreeMap<u32, String>) -> Table {
+    let mut out = Table::new(
+        "role_clan",
+        &[
+            "id",
+            "Никнейм",
+            "Клан",
+            "Название клана",
+            "Тег мира",
+            "Класс",
+            "Должность",
+        ],
+    );
+    for row in &rf.rows {
+        let Some(id) = row.cells.first() else { continue };
+        let Some(nick) = row.cells.get(2) else { continue };
+        let Some(clan) = row.cells.get(3) else { continue };
+        let clan_id: u32 = clan.text.parse().unwrap_or(0);
+        let name = guilds.get(&clan_id).cloned().unwrap_or_default();
+        let cells = vec![
+            id.clone(),
+            nick.clone(),
+            clan.clone(),
+            cell_text(&name, clan.offset, 0),
+            row.cells.get(1).cloned().unwrap_or_else(|| cell_text("", 0, 0)),
+            row.cells.get(4).cloned().unwrap_or_else(|| cell_text("", 0, 0)),
+            row.cells.get(5).cloned().unwrap_or_else(|| cell_text("", 0, 0)),
+        ];
+        // Порядок колонок: id, ник, клан, название, тег, класс, должность.
+        out.rows.push(Row {
+            cells,
+            packet_offset: row.packet_offset,
+        });
+    }
+    out
+}
+
+// ─────────────────────────────── события 4505 ───────────────────────────────
+
+fn parse_guild_events(b: &[u8], p: &Pkt, out: &mut Table) {
+    if p.opcode != 4505 || b.len() < 31 {
+        return;
+    }
+    if b.get(4..8) != Some(MAGIC.as_slice()) {
+        return;
+    }
+    let Some(character) = be32(b, 12) else { return };
+    let Some(second) = be32(b, 16) else { return };
+    let Some(guild) = be32(b, 20) else { return };
+    let Some(event) = be32(b, 24) else { return };
+    let kind = b[28] as u32;
+    let Some((nick, _)) = utf16_len8(b, 29) else { return };
+    let mut cells = Vec::new();
+    cells.push(cell_num(character as u64, character.to_string(), p.body + 12, 4));
+    cells.push(cell_num(second as u64, second.to_string(), p.body + 16, 4));
+    cells.push(cell_num(guild as u64, guild.to_string(), p.body + 20, 4));
+    cells.push(cell_num(event as u64, event.to_string(), p.body + 24, 4));
+    cells.push(cell_num(kind as u64, kind.to_string(), p.body + 28, 1));
+    cells.push(cell_text(&nick, p.body + 30, b.len().saturating_sub(30)));
+    out.rows.push(Row {
+        cells,
+        packet_offset: p.offset,
+    });
+}
+
+// ─────────────────────────────── дипломатия 851 ───────────────────────────────
+
+fn parse_diplomacy(b: &[u8], p: &Pkt, out: &mut Table, guilds: &BTreeMap<u32, String>) {
+    if p.opcode != 851 || b.len() < 9 + 20 {
+        return;
+    }
+    let count = b[8] as usize;
+    let need = 9 + count * 19 + 20;
+    if b.len() != need {
+        return;
+    }
+    for j in 0..count {
+        let rec = 9 + j * 19;
+        let index = b[rec] as u32;
+        let Some(kind) = be16(b, rec + 1) else { continue };
+        let Some(value) = be32(b, rec + 3) else { continue };
+        if index as usize != j + 1 {
+            return;
+        }
+        let guild = guilds.get(&value).cloned().unwrap_or_default();
+        let mut cells = Vec::new();
+        cells.push(cell_num(p.offset as u64, p.offset.to_string(), p.offset, 0));
+        cells.push(cell_num(index as u64, index.to_string(), p.body + rec, 1));
+        cells.push(cell_num(kind as u64, kind.to_string(), p.body + rec + 1, 2));
+        cells.push(cell_num(value as u64, value.to_string(), p.body + rec + 3, 4));
+        cells.push(cell_text(&guild, p.body + rec + 3, 0));
+        out.rows.push(Row {
+            cells,
+            packet_offset: p.offset,
+        });
+    }
+}
+
+// ─────────────────────────────── общий разбор ───────────────────────────────
+
+/// Извлечь все таблицы из плоского списка пакетов.
+pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
+    let mut entities = Table::new(
+        "entities",
+        &["id", "Никнейм", "Пакет", "Время", "Цель"],
+    );
+    let mut classes = Table::new("classes", &["id", "Никнейм", "Класс"]);
+    let mut clan = Table::new(
+        "clan",
+        &["id", "Никнейм", "Титул", "Уровень", "Класс", "Должность", "Доблесть"],
+    );
+    let mut guilds = Table::new(
+        "guilds",
+        &[
+            "Сцена",
+            "ID",
+            "Название",
+            "Участников",
+            "Рейтинг единства",
+            "Ранг",
+            "Мастер",
+        ],
+    );
+    let mut rf = Table::new(
+        "role_faction",
+        &["id", "Тег мира", "Никнейм", "Клан", "Класс", "Должность"],
+    );
+    let mut events = Table::new(
+        "guild_events",
+        &["Персонаж", "Второй", "Гильдия", "Событие", "Тип", "Никнейм"],
+    );
+    let mut dip = Table::new(
+        "diplomacy",
+        &["смещение", "номер", "вид", "значение", "гильдия"],
+    );
+
+    parse_all(
+        s2c,
+        packets,
+        &mut entities,
+        &mut classes,
+        &mut clan,
+        &mut guilds,
+        &mut rf,
+        &mut events,
+    );
+
+    let mut guild_names = BTreeMap::new();
+    for row in &guilds.rows {
+        if let (Some(id), Some(name)) = (row.cells.get(1), row.cells.get(2)) {
+            if let Ok(id) = id.text.parse::<u32>() {
+                guild_names.entry(id).or_insert_with(|| name.text.clone());
+            }
+        }
+    }
+    // Дипломатия и role_clan — после гильдий, чтобы подставить названия.
+    for p in packets {
+        if p.opcode == 851 {
+            let body = &s2c[p.body..p.body + p.len];
+            parse_diplomacy(body, p, &mut dip, &guild_names);
+        }
+    }
+    let role_clan = role_clan(&rf, &guild_names);
+
+    vec![
+        entities, classes, clan, guilds, rf, role_clan, events, dip,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_all(
+    buf: &[u8],
+    packets: &[Pkt],
+    entities: &mut Table,
+    classes: &mut Table,
+    clan: &mut Table,
+    guilds: &mut Table,
+    rf: &mut Table,
+    events: &mut Table,
+) {
+    // Персонажи 92/108.
+    for p in packets {
+        if p.opcode != 92 && p.opcode != 108 {
+            continue;
+        }
+        let body = &buf[p.body..p.body + p.len];
+        for pos in find_magic(body) {
+            let rec = p.body + pos;
+            let Some(id) = be32(body, pos + 9) else { continue };
+            if id == 0 {
+                continue;
+            }
+            if p.opcode == 92 {
+                let Some((nick, _)) = utf16_len8(body, pos + 13) else { continue };
+                let end = body.len();
+                if end < 18 {
+                    continue;
+                }
+                let time = be32(body, end - 18).unwrap_or(0);
+                let target = be32(body, end - 12).unwrap_or(0);
+                let mut cells = Vec::new();
+                cells.push(cell_num(id as u64, id.to_string(), rec + 9, 4));
+                cells.push(cell_text(&nick, rec + 14, body.len().saturating_sub(pos + 14)));
+                cells.push(cell_num(92, "92".into(), p.offset, 0));
+                cells.push(cell_num(time as u64, time.to_string(), p.body + end - 18, 4));
+                cells.push(cell_num(target as u64, target.to_string(), p.body + end - 12, 4));
+                entities.rows.push(Row {
+                    cells,
+                    packet_offset: p.offset,
+                });
+            } else {
+                let Some(class) = body.get(pos + 13).copied() else { continue };
+                let Some((nick, _)) = utf16_len8(body, pos + 14) else { continue };
+                let mut cells = Vec::new();
+                cells.push(cell_num(id as u64, id.to_string(), rec + 9, 4));
+                cells.push(cell_text(&nick, rec + 15, body.len().saturating_sub(pos + 15)));
+                cells.push(cell_num(108, "108".into(), p.offset, 0));
+                cells.push(cell_text("", rec, 0));
+                cells.push(cell_text("", rec, 0));
+                entities.rows.push(Row {
+                    cells,
+                    packet_offset: p.offset,
+                });
+                let mut cc = Vec::new();
+                cc.push(cell_num(id as u64, id.to_string(), rec + 9, 4));
+                cc.push(cell_text(&nick, rec + 15, body.len().saturating_sub(pos + 15)));
+                cc.push(cell_text(&class_name(class), rec + 13, 1));
+                classes.rows.push(Row {
+                    cells: cc,
+                    packet_offset: p.offset,
+                });
+            }
+        }
+    }
+    dedup_by_col(entities, 0);
+    dedup_by_col(classes, 0);
+
+    for p in packets {
+        let body = &buf[p.body..p.body + p.len];
+        match p.opcode {
+            4503 => parse_clan(body, p, clan),
+            4815 => parse_guild(body, p, guilds),
+            4817 => parse_role_faction(body, p, rf),
+            4505 => parse_guild_events(body, p, events),
+            _ => {}
+        }
+    }
+    dedup_by_col(guilds, 1);
+}
+
+fn dedup_by_col(table: &mut Table, col: usize) {
+    let mut seen = BTreeMap::<String, ()>::new();
+    table.rows.retain(|r| {
+        let key = r.cells.get(col).map(|c| c.text.clone()).unwrap_or_default();
+        if seen.contains_key(&key) {
+            false
+        } else {
+            seen.insert(key, ());
+            true
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_and_post_names() {
+        assert_eq!(class_name(13), "Паладин");
+        assert_eq!(post_name(2), "Мастер");
+        assert_eq!(class_name(99), "");
+    }
+
+    #[test]
+    fn clan_record_parses_id_nick_and_merit() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&4976u32.to_be_bytes());
+        b.extend_from_slice(&[105, 13, 5]); // level, class, post
+        b.extend_from_slice(&[0x51, 0x39, 0x00]);
+        let nick: Vec<u16> = "Тест".encode_utf16().collect();
+        b.push((nick.len() * 2) as u8);
+        for u in nick {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b.push(0); // пустой титул
+        b.extend_from_slice(&[0u8; 10]);
+        b.extend_from_slice(&[0u8; 8]);
+        b.extend_from_slice(&123u32.to_le_bytes());
+        b.push(1);
+        let (cells, end) = parse_clan_record(&b, 0).unwrap();
+        assert_eq!(end, b.len());
+        assert_eq!(cells[0].text, "4976");
+        assert_eq!(cells[1].text, "Тест");
+        assert_eq!(cells[6].text, "123");
+    }
+}

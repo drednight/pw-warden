@@ -7,6 +7,10 @@ export interface Recording {
   decoded: boolean;
   tables: string[];
   has_chat: boolean;
+  /** Время изменения папки (для сортировки записей разных форматов имён). */
+  modified?: number;
+  /** Точное начало записи (Unix-секунды); 0 — неизвестно. */
+  started?: number;
 }
 
 export interface TableData {
@@ -41,4 +45,180 @@ export interface Guild {
 export interface PageResult {
   html: string;
   mount?: (root: HTMLElement) => void;
+}
+
+export interface ZonePlayer {
+  id: number;
+  nick: string;
+  class: string;
+  guild: string;
+  damage: number;
+  hits: number;
+  seen: boolean;
+  chat: boolean;
+  first: string;
+  last: string;
+}
+
+export interface Zone {
+  name: string;
+  region: string;
+  x: number;
+  y: number;
+  from: string;
+  to: string;
+  players: number;
+  damage_players: number;
+  seen_players: number;
+  chat_authors: number;
+  rows: ZonePlayer[];
+}
+
+export interface ZoneReport {
+  session: string;
+  zones: Zone[];
+  note: string;
+}
+
+export interface GvgClan {
+  name: string;
+  damage: number;
+  hits: number;
+  players: number;
+  share: number;
+}
+
+export interface GvgPlayer {
+  rank: number;
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  recs: number;
+  pos: number;
+  zero: number;
+  damage: number;
+  share: number;
+  caps: number;
+  skills: string;
+}
+
+export interface GvgSkill {
+  name: string;
+  id: number;
+  hits: number;
+  damage: number;
+  avg: number;
+  share: number;
+}
+
+export interface GvgLocation {
+  region: string;
+  zone: string;
+  label: string;
+  x: number;
+  y: number;
+  time: string;
+  offset: number;
+}
+
+export interface GvgGodUse {
+  clan: string;
+  players: number;
+}
+
+export interface GvgDragon {
+  n: number;
+  title: string;
+  name: string;
+  event: string;
+  date: string;
+  start: string;
+  spawn?: string | null;
+  win?: string | null;
+  side?: string | null;
+  duration: number;
+  total: number;
+  pos: number;
+  zero: number;
+  caps: number;
+  players: number;
+  clans: GvgClan[];
+  gods: GvgGodUse[];
+  top_players: GvgPlayer[];
+  all_players?: GvgPlayer[];
+  skills: GvgSkill[];
+  killer: string;
+  location?: GvgLocation | null;
+}
+
+export interface GvgCoverage {
+  damage: number;
+  seen: number;
+  chat: number;
+  players: number;
+}
+
+export interface GvgEvent {
+  event: string;
+  date: string;
+  dragons: GvgDragon[];
+  coverage?: GvgCoverage | null;
+}
+
+export interface GvgSummaryDragon {
+  n: number;
+  name: string;
+  title: string;
+  event: string;
+  date: string;
+  total: number;
+}
+
+export interface GvgSummaryPlayer {
+  rank: number;
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  /** Урон по каждому дракону в порядке `summary.dragons`. */
+  by_dragon: number[];
+  dragons: number;
+  damage: number;
+  share: number;
+}
+
+export interface GvgSummaryClan {
+  name: string;
+  damage: number;
+  players: number;
+  rows: GvgSummaryPlayer[];
+}
+
+export interface GvgSummary {
+  dragons: GvgSummaryDragon[];
+  clans: GvgSummaryClan[];
+}
+
+export interface GvgReport {
+  session: string;
+  events: GvgEvent[];
+  summary: GvgSummary;
+  note: string;
+}
+
+export interface GvgHistoryEntry {
+  session: string;
+  session_name: string;
+  event: string;
+  date: string;
+  dragons: GvgDragon[];
+}
+
+export interface GvgHistory {
+  entries: GvgHistoryEntry[];
+  summary: GvgSummary;
+  sessions: number;
+  dragons: number;
+  note: string;
 }

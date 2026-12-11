@@ -23,6 +23,8 @@ export interface GridOptions {
   noEdit?: number[];
   onEditCell?: (row: number, col: number, value: string) => void | Promise<void>;
   onDeleteRow?: (row: number) => void | Promise<void>;
+  /** CSS-класс строки (например, подсветка своих сообщений). */
+  rowClass?: (index: number, row: string[]) => string;
 }
 
 type Action = "view" | "copy" | "edit" | "delete";
@@ -95,6 +97,7 @@ function tableHtml(
   selected: number,
   p: Prefs,
   noFilter: number[],
+  rowClass?: (index: number, row: string[]) => string,
 ): string {
   const cls = ["grid", "firstcol", p.wrap ? "wrap" : "", p.dense ? "dense" : "", Object.keys(p.widths).length ? "sized" : ""]
     .join(" ")
@@ -126,7 +129,7 @@ function tableHtml(
     <tbody>${rows
       .map(
         (r, ri) =>
-          `<tr data-row="${ri}" class="${ri === selected ? "sel" : ""}">${r
+          `<tr data-row="${ri}" class="${[ri === selected ? "sel" : "", rowClass?.(ri, r) ?? ""].join(" ").trim()}">${r
             .map((c, ci) => {
               const img = c.startsWith("\u0001");
               const text = img ? c.slice(1) : c;
@@ -190,7 +193,7 @@ export function mountGrid(
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
   const draw = () => {
-    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, rows, filters, sel, prefs, noFilter);
+    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, rows, filters, sel, prefs, noFilter, opts.rowClass);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
