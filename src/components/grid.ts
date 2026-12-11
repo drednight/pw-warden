@@ -103,13 +103,10 @@ const ACTION_TITLE: Record<Action, string> = {
 function tableHtml(
   id: string,
   header: string[],
-  rows: string[][],
   filters: Record<number, string>,
-  selected: number,
   p: Prefs,
   noFilter: number[],
   selectFilters: Record<number, SelectFilter>,
-  rowClass?: (index: number, row: string[]) => string,
 ): string {
   const cls = ["grid", "firstcol", p.wrap ? "wrap" : "", p.dense ? "dense" : "", Object.keys(p.widths).length ? "sized" : ""]
     .join(" ")
@@ -150,22 +147,8 @@ function tableHtml(
         })
         .join("")}</tr>
     </thead>
-    <tbody>${rows
-      .map(
-        (r, ri) =>
-          `<tr data-row="${ri}" class="${[ri === selected ? "sel" : "", rowClass?.(ri, r) ?? ""].join(" ").trim()}">${r
-            .map((c, ci) => {
-              const img = c.startsWith("\u0001");
-              const text = img ? c.slice(1) : c;
-              const inner = img
-                ? `<img class="ico16" src="${esc(text)}" alt="" />`
-                : esc(c);
-              return `<td class="${p.hidden.includes(ci) ? "hid" : ""}" title="${esc(text)}">${inner}</td>`;
-            })
-            .join("")}</tr>`,
-      )
-      .join("")}</tbody>
-  </table></div>`;
+    <tbody data-tbody="${id}"></tbody>
+  </table><div class="gridmore" data-morebox="${id}"></div></div>`;
 }
 
 /** Скопировать текст в буфер обмена (с запасным путём для окна Tauri). */
@@ -223,21 +206,97 @@ export function mountGrid(
 
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
+  // Порционная отрисовка: в DOM живёт не больше `limit` строк, остальные
+  // добавляются кнопкой. Так 30 000+ строк не тормозят окно.
+  const LIMIT_STEP = 200;
+  let limit = LIMIT_STEP;
+
+  const rowHtml = (ri: number): string => {
+    const r = rows[ri];
+    return `<tr data-row="${ri}" class="${[ri === sel ? "sel" : "", opts.rowClass?.(ri, r) ?? ""].join(" ").trim()}">${r
+      .map((c, ci) => {
+        const img = c.startsWith("\u0001");
+        const text = img ? c.slice(1) : c;
+        const inner = img ? `<img class="ico16" src="${esc(text)}" alt="" />` : esc(c);
+        return `<td class="${prefs.hidden.includes(ci) ? "hid" : ""}" title="${esc(text)}">${inner}</td>`;
+      })
+      .join("")}</tr>`;
+  };
+
+  const renderBody = () => {
+    const tbody = box.querySelector<HTMLElement>(`tbody[data-tbody="${id}"]`);
+    if (!tbody) return;
+    const vis = visibleIndexes();
+    const shown = vis.slice(0, limit);
+    tbody.innerHTML = shown.map(rowHtml).join("");
+    const more = box.querySelector<HTMLElement>(`[data-morebox="${id}"]`);
+    if (more) {
+      more.innerHTML =
+        vis.length > shown.length
+          ? `<button class="btn sm" data-more>Показать ещё · ${shown.length} из ${vis.length}</button>`
+          : vis.length > LIMIT_STEP
+            ? `<span class="muted">показано ${shown.length} из ${vis.length}</span>`
+            : "";
+      const btn = more.querySelector<HTMLElement>("[data-more]");
+      if (btn) {
+        btn.onclick = () => {
+          limit += LIMIT_STEP;
+          renderBody();
+        };
+      }
+    }
+    bindRows(tbody);
+  };
+
   const draw = () => {
-    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, rows, filters, sel, prefs, noFilter, selectFilters, opts.rowClass);
+    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, filters, prefs, noFilter, selectFilters);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
     if (act) act.value = action;
     bind();
-    applyFilters();
+    renderBody();
   };
 
-  /** Спрятать строки, не прошедшие общий поиск и фильтры колонок. */
+  /** Пересчитать строки после общего поиска или фильтра колонки. */
   const applyFilters = () => {
-    const ok = new Set(visibleIndexes());
-    box.querySelectorAll<HTMLElement>("tbody tr[data-row]").forEach((tr) => {
-      tr.style.display = ok.has(Number(tr.dataset.row)) ? "" : "none";
+    limit = LIMIT_STEP;
+    renderBody();
+  };
+
+  /** События строк текущей порции. */
+  const bindRows = (tbody: HTMLElement) => {
+    tbody.querySelectorAll<HTMLElement>("tr[data-row]").forEach((tr) => {
+      const rowIndex = () => Number(tr.dataset.row);
+      tr.onclick = (ev) => {
+        const td = (ev.target as HTMLElement).closest("td");
+        const ci = td ? Array.from(tr.children).indexOf(td) : -1;
+        if (action === "copy" && ci >= 0) {
+          copyText(cellText(rows[rowIndex()]?.[ci] ?? ""));
+          return;
+        }
+        if (action === "delete") {
+          if (confirm("Удалить строку? Действие можно отменить только вручную.")) {
+            void opts.onDeleteRow?.(rowIndex());
+          }
+          return;
+        }
+        if (action === "edit" && ci >= 0 && td && !(opts.noEdit ?? []).includes(ci)) {
+          const value = prompt(`Новое значение «${header[ci] ?? ""}»:`, cellText(rows[rowIndex()]?.[ci] ?? ""));
+          if (value === null) return;
+          rows[rowIndex()][ci] = value;
+          td.textContent = value;
+          td.title = value;
+          void opts.onEditCell?.(rowIndex(), ci, value);
+          return;
+        }
+        sel = rowIndex();
+        tbody.querySelectorAll("tr").forEach((x) => x.classList.toggle("sel", x === tr));
+        opts.onSelect?.(sel);
+      };
+      tr.ondblclick = () => {
+        if (action === "copy") copyText(rows[rowIndex()]?.map(cellText).join(" | ") ?? "");
+      };
     });
   };
 
@@ -285,38 +344,6 @@ export function mountGrid(
       prefs.action = action;
       savePrefs(id, prefs);
     };
-    box.querySelectorAll<HTMLElement>("tbody tr[data-row]").forEach((tr) => {
-      const rowIndex = () => Number(tr.dataset.row);
-      tr.onclick = (ev) => {
-        const td = (ev.target as HTMLElement).closest("td");
-        const ci = td ? Array.from(tr.children).indexOf(td) : -1;
-        if (action === "copy" && ci >= 0) {
-          copyText(cellText(rows[rowIndex()]?.[ci] ?? ""));
-          return;
-        }
-        if (action === "delete") {
-          if (confirm("Удалить строку? Действие можно отменить только вручную.")) {
-            void opts.onDeleteRow?.(rowIndex());
-          }
-          return;
-        }
-        if (action === "edit" && ci >= 0 && td && !(opts.noEdit ?? []).includes(ci)) {
-          const value = prompt(`Новое значение «${header[ci] ?? ""}»:`, cellText(rows[rowIndex()]?.[ci] ?? ""));
-          if (value === null) return;
-          rows[rowIndex()][ci] = value;
-          td.textContent = value;
-          td.title = value;
-          void opts.onEditCell?.(rowIndex(), ci, value);
-          return;
-        }
-        sel = rowIndex();
-        box.querySelectorAll("tbody tr").forEach((x) => x.classList.toggle("sel", x === tr));
-        opts.onSelect?.(sel);
-      };
-      tr.ondblclick = () => {
-        if (action === "copy") copyText(rows[rowIndex()]?.map(cellText).join(" | ") ?? "");
-      };
-    });
     // Изменение ширины колонки перетаскиванием границы шапки.
     box.querySelectorAll<HTMLElement>("[data-resize]").forEach((handle) => {
       handle.onpointerdown = (ev) => {
