@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, character as dbCharacter, dbAnomalies, dbCompare, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, GvgDragon, GvgEvent, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -332,6 +332,26 @@ export async function renderAnalysis(): Promise<PageResult> {
               alert(msg);
             })
             .catch((e) => alert(String(e)));
+          return;
+        }
+        if (t.closest("[data-newinfo-export]")) {
+          const cur = state.recs[state.rec];
+          if (!cur) return;
+          const out = document.getElementById("newinfo-export-status");
+          if (out) out.textContent = "выгружаю…";
+          void newInfoExport(cur.path)
+            .then((files) => {
+              const el = document.getElementById("newinfo-export-status");
+              if (el) {
+                el.textContent = files.length
+                  ? `готово: ${files.find((f) => f.endsWith(".md")) ?? files[0]}`
+                  : "нечего выгружать";
+              }
+            })
+            .catch((e) => {
+              const el = document.getElementById("newinfo-export-status");
+              if (el) el.textContent = `ошибка: ${e}`;
+            });
           return;
         }
         const nt = t.closest<HTMLElement>("[data-newtab]");
@@ -779,10 +799,12 @@ async function drawNewInfo(
     pane.querySelector<HTMLElement>("[data-gridbox]")!.innerHTML =
       `<div class="empty"><b>Новой информации нет</b>В этой записи не появилось новых объектов или значений.</div>`;
   }
+  const started = r.started ?? rec.started ?? 0;
   insp.innerHTML = `
     <h3>Новая информация</h3>
     <div class="kv">
-      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Запись</span><span class="v">${esc(r.source || rec.name)}</span>
+      <span class="k">Начало</span><span class="v">${started ? mskTime(started) + " МСК" : "неизвестно"}</span>
       <span class="k">Персонажи</span><span class="v">${r.characters.rows.length}</span>
       <span class="k">Гильдии</span><span class="v">${r.guilds.rows.length}</span>
       <span class="k">Ники</span><span class="v">${r.names.rows.length}</span>
@@ -790,6 +812,8 @@ async function drawNewInfo(
       <span class="k">Кланы</span><span class="v">${r.clans.rows.length}</span>
       <span class="k">Изменения</span><span class="v">${r.changes.rows.length}</span>
     </div>
+    <button class="btn" data-newinfo-export style="width:100%;margin-top:10px">⇩ Выгрузить все разделы</button>
+    <div id="newinfo-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>`;
 }
 

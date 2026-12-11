@@ -1819,7 +1819,15 @@ impl Db {
             };
             let old = change_value(&self.conn, &entity, &field, &old);
             let value = change_value(&self.conn, &entity, &field, &value);
-            out.changes.push(vec![label, key, name, field, old, value]);
+            out.changes.push(vec![
+                label,
+                key,
+                name,
+                field,
+                old,
+                value,
+                crate::msk_date(started),
+            ]);
         }
 
         Ok(Some(out))

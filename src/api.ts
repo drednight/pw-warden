@@ -148,9 +148,17 @@ export async function newInfo(session: string): Promise<NewInfo> {
       clans: { header: [], rows: [] },
       changes: { header: [], rows: [] },
       note: "новая информация доступна только в приложении PW Warden",
+      source: "",
+      started: 0,
     };
   }
   return invoke<NewInfo>("new_info", { session });
+}
+
+/** Выгрузить все разделы «Новой информации» в CSV + Markdown. */
+export async function newInfoExport(session: string): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("new_info_export", { session });
 }
 
 /** Есть ли права администратора (нужны для записи трафика). */

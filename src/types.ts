@@ -83,6 +83,10 @@ export interface NewInfo {
   clans: TableData;
   changes: TableData;
   note: string;
+  /** Имя записи-источника. */
+  source?: string;
+  /** Начало записи (Unix-секунды); 0 — неизвестно. */
+  started?: number;
 }
 
 export interface PageResult {

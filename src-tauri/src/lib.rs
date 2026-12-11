@@ -429,6 +429,10 @@ pub struct NewInfo {
     clans: TableData,
     changes: TableData,
     note: String,
+    /// Имя записи-источника.
+    source: String,
+    /// Начало записи (Unix-секунды); 0 — неизвестно.
+    started: i64,
 }
 
 fn table_data(header: &[&str], rows: Vec<Vec<String>>) -> TableData {
@@ -438,12 +442,24 @@ fn table_data(header: &[&str], rows: Vec<Vec<String>>) -> TableData {
     }
 }
 
-/// Что запись добавила к базе по сравнению с более ранними записями.
-#[tauri::command]
-fn new_info(state: tauri::State<DbState>, session: String) -> Result<NewInfo, String> {
-    let mut db = state.0.lock().map_err(|e| e.to_string())?;
-    db.ensure_synced()?;
-    let rows = db.new_info(&session)?.unwrap_or_default();
+fn new_info_sections(info: &NewInfo) -> [(&'static str, &'static str, &TableData); 6] {
+    [
+        ("characters", "Персонажи", &info.characters),
+        ("guilds", "Гильдии", &info.guilds),
+        ("names", "Ники", &info.names),
+        ("classes", "Классы", &info.classes),
+        ("clans", "Кланы", &info.clans),
+        ("changes", "Изменения", &info.changes),
+    ]
+}
+
+fn build_new_info(db: &mut store::Db, session: &str) -> Result<NewInfo, String> {
+    let rows = db.new_info(session)?.unwrap_or_default();
+    let source = Path::new(session)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "запись".to_string());
+    let started = store::recording_started_at(Path::new(session), &source);
     Ok(NewInfo {
         characters: table_data(
             &["id", "Ник", "Класс", "Уровень", "ID клана", "Клан", "Должность", "Доблесть"],
@@ -460,11 +476,76 @@ fn new_info(state: tauri::State<DbState>, session: String) -> Result<NewInfo, St
             rows.clans,
         ),
         changes: table_data(
-            &["Объект", "ID", "Имя", "Поле", "Было", "Стало"],
+            &["Объект", "ID", "Имя", "Поле", "Было", "Стало", "Дата"],
             rows.changes,
         ),
-        note: "Показано, что эта запись добавила к базе по сравнению с более ранними записями. Повторные значения и уже известные объекты не считаются новыми; технические поля пакета (время, тип) в изменения не попадают.".into(),
+        note: "Показано, что эта запись добавила к базе по сравнению с более ранними записями. Повторные значения и уже известные объекты не считаются новыми; технические поля пакета (время, тип) в изменения не попадают. Дата — начало записи: отдельного времени у наблюдения нет.".into(),
+        source,
+        started,
     })
+}
+
+/// Что запись добавила к базе по сравнению с более ранними записями.
+#[tauri::command]
+fn new_info(state: tauri::State<DbState>, session: String) -> Result<NewInfo, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    build_new_info(&mut db, &session)
+}
+
+/// Выгрузить все разделы «Новой информации» в CSV и один Markdown.
+///
+/// В каждой строке CSV есть колонка «Источник», чтобы файл не терял
+/// происхождение после пересылки.
+#[tauri::command]
+fn new_info_export(
+    state: tauri::State<DbState>,
+    session: String,
+) -> Result<Vec<String>, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    let info = build_new_info(&mut db, &session)?;
+    let dir = data_root()
+        .join("отчёты")
+        .join("Новая информация")
+        .join(&info.source);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
+    let mut files = Vec::new();
+    let mut md = format!(
+        "# Новая информация\n\nИсточник: `{}`\n\nНачало записи: {}\n\n{}\n",
+        info.source,
+        if info.started > 0 {
+            format!("{} МСК", msk_date(info.started))
+        } else {
+            "неизвестно".to_string()
+        },
+        info.note
+    );
+    for (id, title, data) in new_info_sections(&info) {
+        let mut header = data.header.clone();
+        header.push("Источник".into());
+        let rows = data
+            .rows
+            .iter()
+            .map(|r| {
+                let mut row = r.clone();
+                row.push(info.source.clone());
+                row
+            })
+            .collect::<Vec<_>>();
+        let csv = dir.join(format!("{id}.csv"));
+        write_csv(&csv, &header, &rows)?;
+        files.push(csv.display().to_string());
+        md.push_str(&format!("\n## {title}\n\n"));
+        let head = header.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+        md.push_str(&gvg::md_table(&head, &rows));
+    }
+    let md_path = dir.join("новая_информация.md");
+    std::fs::write(&md_path, md)
+        .map_err(|e| format!("не удалось записать {}: {e}", md_path.display()))?;
+    files.push(md_path.display().to_string());
+    Ok(files)
 }
 
 #[derive(Serialize)]
@@ -920,6 +1001,16 @@ fn msk_stamp() -> String {
     let rem = secs % 86_400;
     let (y, m, d) = civil_from_days(days);
     format!("{d:02}-{m:02}-{y} {:02}-{:02}", rem / 3600, (rem % 3600) / 60)
+}
+
+/// Дата по Москве из Unix-секунд: `ДД.ММ.ГГГГ`.
+pub(crate) fn msk_date(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let days = (ts + 3 * 3600) / 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!("{d:02}.{m:02}.{y}")
 }
 
 /// Гражданская дата из числа дней с 1970-01-01 (алгоритм Хиннанта).
@@ -2632,7 +2723,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, table, chat, characters, guilds, merit_clan, merit_unity, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -2892,6 +2983,13 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("не дала пакетов"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn msk_date_formats_changes() {
+        assert_eq!(msk_date(0), "");
+        // 06.12.2026 20:17:10 МСК = 1_796_577_430.
+        assert_eq!(msk_date(1_796_577_430), "06.12.2026");
     }
 
     #[test]

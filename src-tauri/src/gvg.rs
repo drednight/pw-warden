@@ -1399,7 +1399,7 @@ fn kk(n: u64) -> String {
     format!("{:.2}кк", n as f64 / 1_000_000.0)
 }
 
-fn md_table(head: &[&str], rows: &[Vec<String>]) -> String {
+pub(crate) fn md_table(head: &[&str], rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     out.push_str("| ");
     out.push_str(&head.iter().map(|h| md_esc(h)).collect::<Vec<_>>().join(" | "));
