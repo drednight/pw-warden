@@ -2,7 +2,7 @@
 import { meritClan, meritUnity } from "../api";
 import { mountGrid } from "../components/grid";
 import type { MeritPoint, PageResult, UnityPoint } from "../types";
-import { esc } from "../util";
+import { esc, num } from "../util";
 
 const DAY_MS = 86_400_000;
 const WEEKDAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
@@ -181,13 +181,16 @@ export async function renderMerit(): Promise<PageResult> {
       <div class="tabs" id="merit-tabs">
         <button data-mtab="clan" class="on">Мой клан</button>
         <button data-mtab="unity">Единство</button>
+        <button data-mtab="roster">Состав</button>
       </div>
       <div id="merit-controls" style="margin-bottom:8px"></div>
       <div id="merit-grid"></div>`,
     mount: (root) => {
-      let tab: "clan" | "unity" = "clan";
+      let tab: "clan" | "unity" | "roster" = "clan";
       let week = "";
       let month = "";
+      let weekA = "";
+      let weekB = "";
       let sortKey = "total";
       let sortDir = "desc";
       let filterDay = 0;
@@ -196,6 +199,8 @@ export async function renderMerit(): Promise<PageResult> {
       const months = Array.from(new Set(unity.map((p) => unityMonthKey(p.ts)))).sort();
       week = weeks[0] ?? "";
       month = months[months.length - 1] ?? "";
+      weekB = weeks[0] ?? "";
+      weekA = weeks[1] ?? weeks[0] ?? "";
 
       const draw = () => {
         root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((b) => {
@@ -218,15 +223,26 @@ export async function renderMerit(): Promise<PageResult> {
             (v) => { sortDir = v; draw(); },
             (v) => { filterDay = v; draw(); },
           );
-        } else {
+        } else if (tab === "unity") {
           drawUnity(controls, grid, months, month, unity, icons, (m) => { month = m; draw(); });
+        } else {
+          drawRoster(
+            controls,
+            grid,
+            weeks,
+            weekA,
+            weekB,
+            clan,
+            (v) => { weekA = v; draw(); },
+            (v) => { weekB = v; draw(); },
+          );
         }
       };
 
       root.addEventListener("click", (e) => {
         const b = (e.target as HTMLElement).closest<HTMLElement>("[data-mtab]");
         if (!b) return;
-        tab = b.dataset.mtab as "clan" | "unity";
+        tab = b.dataset.mtab as "clan" | "unity" | "roster";
         draw();
       });
 
@@ -353,6 +369,105 @@ function drawClan(
       defaultWrap: true,
       noFilter: Array.from({ length: 3 + days.length + 1 }, (_, i) => i),
     },
+  );
+}
+
+/** Состав клана на неделю: последняя запись каждого персонажа. */
+function weekRoster(
+  points: MeritPoint[],
+  week: string,
+): Map<number, { nick: string; merit: number; ts: number }> {
+  const map = new Map<number, { nick: string; merit: number; ts: number }>();
+  for (const p of points) {
+    if (weekStartOf(p.ts) !== week) continue;
+    const old = map.get(p.id);
+    if (!old || p.ts >= old.ts) {
+      map.set(p.id, { nick: p.nick || old?.nick || "", merit: p.merit, ts: p.ts });
+    }
+  }
+  return map;
+}
+
+function drawRoster(
+  controls: HTMLElement,
+  grid: HTMLElement,
+  weeks: string[],
+  weekA: string,
+  weekB: string,
+  points: MeritPoint[],
+  onA: (v: string) => void,
+  onB: (v: string) => void,
+): void {
+  if (weeks.length < 2) {
+    controls.innerHTML = "";
+    grid.innerHTML = `<div class="empty"><b>Недостаточно недель</b>Для сравнения состава нужны записи минимум за две недели.</div>`;
+    return;
+  }
+  const before = weekRoster(points, weekA);
+  const after = weekRoster(points, weekB);
+  const rows: string[][] = [];
+  let arrived = 0;
+  let left = 0;
+  let changed = 0;
+  for (const [id, cur] of after) {
+    const old = before.get(id);
+    if (!old) {
+      arrived += 1;
+      rows.push(["пришёл", String(id), cur.nick, "—", num(cur.merit), "—"]);
+    } else if (old.merit !== cur.merit) {
+      changed += 1;
+      rows.push([
+        "остался",
+        String(id),
+        cur.nick,
+        num(old.merit),
+        num(cur.merit),
+        delta(cur.merit - old.merit),
+      ]);
+    }
+  }
+  for (const [id, old] of before) {
+    if (after.has(id)) continue;
+    left += 1;
+    rows.push(["ушёл", String(id), old.nick, num(old.merit), "—", "—"]);
+  }
+  const order = new Map([
+    ["пришёл", 0],
+    ["ушёл", 1],
+    ["остался", 2],
+  ]);
+  rows.sort(
+    (a, b) =>
+      (order.get(a[0]) ?? 9) - (order.get(b[0]) ?? 9) || a[2].localeCompare(b[2]),
+  );
+
+  const options = (current: string) =>
+    weeks
+      .map((w) => `<option value="${w}"${w === current ? " selected" : ""}>${weekLabel(w)}</option>`)
+      .join("");
+  controls.innerHTML = `<div class="row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label class="muted" style="font-size:12px">Было:</label>
+    <select id="roster-a" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${options(weekA)}</select>
+    <label class="muted" style="font-size:12px">Стало:</label>
+    <select id="roster-b" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${options(weekB)}</select>
+    <span class="chip ok-text">пришли: ${arrived}</span>
+    <span class="chip warn-text">ушли: ${left}</span>
+    <span class="chip">изменили доблесть: ${changed}</span>
+  </div>`;
+  controls.querySelector<HTMLSelectElement>("#roster-a")!.onchange = (e) =>
+    onA((e.target as HTMLSelectElement).value);
+  controls.querySelector<HTMLSelectElement>("#roster-b")!.onchange = (e) =>
+    onB((e.target as HTMLSelectElement).value);
+
+  grid.innerHTML = `<div class="mchart"><div class="mchart-title">Состав клана: ${weekLabel(weekA)} → ${weekLabel(weekB)}</div>
+      <div class="muted" style="font-size:11px">Показаны пришедшие, ушедшие и изменившие доблесть. Остальные не выводятся.</div></div>
+    <div data-gridbox="merit-roster"></div>`;
+  mountGrid(
+    grid,
+    "merit-roster",
+    ["Статус", "id", "Ник", "Доблесть было", "Доблесть стало", "Изменение"],
+    rows,
+    { defaultWrap: true, noFilter: [1] },
   );
 }
 
