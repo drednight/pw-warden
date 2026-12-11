@@ -91,6 +91,8 @@ export async function renderAnalysis(): Promise<PageResult> {
           autoTimer = undefined;
         }
       };
+      // Записи, которые авто-режим уже пытался расшифровать.
+      const autoTried = new Set<string>();
       const autoTick = async (list: HTMLElement) => {
         if (!state.autoRefresh || !list.isConnected) {
           autoTimer = undefined;
@@ -109,6 +111,26 @@ export async function renderAnalysis(): Promise<PageResult> {
             state.gvgPick = undefined;
             dropGvgCaches(state);
             await draw();
+          }
+          // Новая присланная запись с pcap и ключами расшифровывается сама.
+          const next = fresh.find(
+            (r) =>
+              r.incoming &&
+              !r.decoded &&
+              r.has_pcap &&
+              r.has_keys !== false &&
+              !autoTried.has(r.path),
+          );
+          if (next && !state.decoding) {
+            autoTried.add(next.path);
+            state.decoding = true;
+            void draw();
+            void decodePending()
+              .catch(() => undefined)
+              .finally(() => {
+                state.decoding = false;
+                void draw();
+              });
           }
         } catch {
           /* следующая попытка через 10 секунд */
@@ -551,7 +573,7 @@ function recStatus(r: Recording): string {
 
 function recList(s: State): string {
   const vis = visibleRecs(s);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span></div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
@@ -576,7 +598,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   const vis = visibleRecs(s);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span>
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px"></span>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>
