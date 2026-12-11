@@ -2716,6 +2716,31 @@ mod tests {
         assert_eq!(parse_rec_name("мусор"), None);
     }
 
+    fn rebuild_fingerprint(db: &Db) -> Vec<(String, i64)> {
+        let mut out = Vec::new();
+        for (name, sql) in [
+            ("characters", "SELECT count(*) FROM characters"),
+            ("character_ids", "SELECT coalesce(sum(id),0) FROM characters"),
+            (
+                "character_names",
+                "SELECT count(*) FROM character_names",
+            ),
+            ("character_names_len", "SELECT coalesce(sum(length(nickname)),0) FROM character_names"),
+            ("guilds", "SELECT count(*) FROM guilds"),
+            ("guild_ids", "SELECT coalesce(sum(id),0) FROM guilds"),
+            ("chat", "SELECT count(*) FROM chat_messages"),
+            ("damage", "SELECT count(*) FROM damage_hits"),
+            ("observations", "SELECT count(*) FROM observations"),
+            ("membership", "SELECT count(*) FROM guild_membership"),
+            ("manual", "SELECT count(*) FROM manual_overrides"),
+            ("hidden", "SELECT count(*) FROM hidden_entities"),
+        ] {
+            let n: i64 = db.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+            out.push((name.to_string(), n));
+        }
+        out
+    }
+
     #[test]
     fn rebuild_works_on_real_copy() {
         let Ok(path) = std::env::var("PW_REAL_DB") else {
@@ -2731,6 +2756,12 @@ mod tests {
         assert!(s.characters > 0);
         assert!(s.guilds > 0);
         assert!(s.sessions > 0);
+
+        // Повторная пересборка не должна менять содержимое.
+        let before = rebuild_fingerprint(&db);
+        db.rebuild_without_excluded().unwrap();
+        let after = rebuild_fingerprint(&db);
+        assert_eq!(before, after, "пересборка не идемпотентна");
     }
 
     #[test]
