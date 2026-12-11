@@ -29,8 +29,10 @@ jobs:
       - name: Recorder check
         run: cargo check --manifest-path recorder/src-tauri/Cargo.toml
 
-      - name: Tauri build (no bundle)
-        run: npx tauri build --no-bundle
+      # gvg_report.exe собирается только в релизе (PyInstaller), поэтому
+      # обычную сборку делаем через cargo, без упаковки ресурсов.
+      - name: App build
+        run: cargo build --manifest-path src-tauri/Cargo.toml
 
       - name: Recorder build (no bundle)
         working-directory: recorder

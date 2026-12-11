@@ -20,6 +20,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # exe генератора отчёта не хранится в git: собираем его здесь.
+      - name: Build report generator
+        run: |
+          pip install pyinstaller reportlab matplotlib
+          python -m PyInstaller --noconfirm --clean --onefile --name gvg_report `
+            --distpath src-tauri/resources --workpath build/pyi --specpath build/pyi `
+            tools/gvg_report_app.py
+
       - name: Build installer
         run: |
           npm ci
