@@ -89,7 +89,8 @@ function decodeProgressText(p: DecodeProgress): string {
     const err = p.error ? `: ${p.error}` : "";
     return `ошибка · ${p.name}${err}`;
   }
-  return `${p.done}/${p.total}${queued} · ${p.name} · ${stages[p.status] ?? p.status}`;
+  const pct = p.percent != null ? ` ${p.percent}%` : "";
+  return `${p.done}/${p.total}${queued} · ${p.name} · ${stages[p.status] ?? p.status}${pct}`;
 }
 
 export async function renderAnalysis(): Promise<PageResult> {

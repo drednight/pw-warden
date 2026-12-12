@@ -1429,6 +1429,8 @@ struct DecodeProgress {
     status: String,
     /// Текст ошибки текущей записи, если этап завершился неудачно.
     error: String,
+    /// Процент внутри этапа расшифровки (по прочитанным байтам pcap).
+    percent: Option<u8>,
     /// Идёт ли задача прямо сейчас (для восстановления текста на странице).
     running: bool,
 }
@@ -1494,7 +1496,7 @@ fn start_decode_worker(
             let remaining = queue.lock().map(|q| q.len()).unwrap_or(0);
             let done_now = done;
             let total = done_now + 1 + remaining;
-            let emit = |status: &str, err: &str| {
+            let emit = |status: &str, percent: Option<u8>, err: &str| {
                 emit_decode_progress(
                     &app,
                     &progress,
@@ -1505,16 +1507,17 @@ fn start_decode_worker(
                         name: next.name.clone(),
                         status: status.into(),
                         error: err.into(),
+                        percent,
                         running: true,
                     },
                 );
             };
-            emit("keys", "");
+            emit("keys", None, "");
             let res = decode_to_with_progress(
                 Some(db.as_ref()),
                 next.pcap.display().to_string(),
                 Some(next.dir.display().to_string()),
-                &|stage| emit(stage, ""),
+                &|stage, pct| emit(stage, pct, ""),
                 Some(cancel.as_ref()),
             );
             done += 1;
@@ -1524,7 +1527,7 @@ fn start_decode_worker(
                     summaries.push(format!("{}: остановлено", next.name));
                 }
                 Err(e) => {
-                    emit("error", &e);
+                    emit("error", None, &e);
                     summaries.push(format!("{}: {e}", next.name));
                 }
             }
@@ -2198,14 +2201,14 @@ fn decode_to(
     path: String,
     out_dir: Option<String>,
 ) -> Result<String, String> {
-    decode_to_with_progress(db, path, out_dir, &|_| {}, None)
+    decode_to_with_progress(db, path, out_dir, &|_, _| {}, None)
 }
 
 /// Расшифровка с сообщением об этапе: ключи → расшифровка → таблицы → база.
 ///
 /// `cancel` проверяется в цикле чтения pcap, поэтому «Стоп» останавливает и
 /// одну длинную запись, а не только очередь между записями.
-fn decode_to_with_progress<F: Fn(&str)>(
+fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
     db: Option<&Mutex<store::Db>>,
     path: String,
     out_dir: Option<String>,
@@ -2219,7 +2222,7 @@ fn decode_to_with_progress<F: Fn(&str)>(
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let streams = out.join("расшифровка");
     std::fs::create_dir_all(&streams).map_err(|e| e.to_string())?;
-    on_stage("keys");
+    on_stage("keys", None);
     let keys = paths::keys_path();
     if let Some(parent) = keys.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -2248,7 +2251,7 @@ fn decode_to_with_progress<F: Fn(&str)>(
             .collect::<Vec<_>>();
         let _ = merge_key_lines(&keys, lines);
     }
-    on_stage("decode");
+    on_stage("decode", Some(0));
     let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
     let mut engine = pwcap::Engine::new(Some(store), 29000);
     let packets = Arc::new(Mutex::new(0u64));
@@ -2261,12 +2264,22 @@ fn decode_to_with_progress<F: Fn(&str)>(
     }));
     let mut rd = PcapInput::open(&path)?;
     let linktype = rd.linktype();
+    let pcap_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mut read = 0u64;
     let mut frames = 0u64;
     while let Some((ts, data)) = rd.next().map_err(|e| e.to_string())? {
         frames += 1;
-        if frames % 4096 == 0 && cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-            engine.close();
-            return Err("расшифровка отменена".into());
+        // 16 байт заголовка записи pcap + сами данные: приблизительный процент.
+        read += 16 + data.len() as u64;
+        if frames % 4096 == 0 {
+            if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+                engine.close();
+                return Err("расшифровка отменена".into());
+            }
+            if pcap_size > 0 {
+                let pct = ((read * 100) / pcap_size).min(100) as u8;
+                on_stage("decode", Some(pct));
+            }
         }
         if let Some(seg) = pwcap::net::parse_frame(&data, linktype, ts) {
             engine.feed_segment(&seg);
@@ -2288,10 +2301,10 @@ fn decode_to_with_progress<F: Fn(&str)>(
         ));
     }
     let times = times.lock().map(|t| t.clone()).unwrap_or_default();
-    on_stage("tables");
+    on_stage("tables", None);
     let parsed = match parse::process(&out, &times) {
         Ok(report) => {
-            on_stage("db");
+            on_stage("db", None);
             if let Some(db) = db {
                 if let Ok(mut db) = db.lock() {
                     let _ = db.ingest_session(&out);
@@ -3749,7 +3762,7 @@ mod tests {
             None,
             pcap.display().to_string(),
             Some(dir.join("out").display().to_string()),
-            &|stage| stages.lock().unwrap().push(stage.to_string()),
+            &|stage, _pct| stages.lock().unwrap().push(stage.to_string()),
             None,
         )
         .unwrap_err();

@@ -473,6 +473,8 @@ export interface DecodeProgress {
   status: "start" | "keys" | "decode" | "tables" | "db" | "done" | "cancelled" | "error";
   /** Текст ошибки текущей записи. */
   error?: string;
+  /** Процент внутри этапа расшифровки (по прочитанным байтам pcap). */
+  percent?: number | null;
   /** Идёт ли задача прямо сейчас. */
   running?: boolean;
 }
