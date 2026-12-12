@@ -81,14 +81,15 @@ function decodeProgressText(p: DecodeProgress): string {
     tables: "таблицы",
     db: "база",
   };
-  if (p.status === "start") return p.total ? `очередь: 0/${p.total}` : "новых записей нет";
+  const queued = p.queued ? ` · в очереди ${p.queued}` : "";
+  if (p.status === "start") return p.total ? `очередь: 0/${p.total}${queued}` : "новых записей нет";
   if (p.status === "done") return `готово: ${p.done}/${p.total}`;
   if (p.status === "cancelled") return `остановлено: ${p.done}/${p.total}`;
   if (p.status === "error") {
     const err = p.error ? `: ${p.error}` : "";
     return `ошибка · ${p.name}${err}`;
   }
-  return `${p.done}/${p.total} · ${p.name} · ${stages[p.status] ?? p.status}`;
+  return `${p.done}/${p.total}${queued} · ${p.name} · ${stages[p.status] ?? p.status}`;
 }
 
 export async function renderAnalysis(): Promise<PageResult> {
@@ -159,12 +160,12 @@ export async function renderAnalysis(): Promise<PageResult> {
             state.decoding = true;
             state.decodeText = "авто: подготовка…";
             void draw();
-            void decodePending()
-              .catch(() => undefined)
-              .finally(() => {
-                state.decoding = false;
-                void draw();
-              });
+            // Состояние «идёт» снимется событием decode-done: задачи идут
+            // в очереди, а команда возвращается сразу.
+            void decodePending().catch(() => {
+              state.decoding = false;
+              void draw();
+            });
           }
         } catch {
           /* следующая попытка через 10 секунд */
@@ -248,12 +249,18 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.decoding = true;
           state.decodeText = "подготовка…";
           void draw();
-          void decodePending().catch((e) => {
-            state.decoding = false;
-            state.decodeText = `ошибка: ${e}`;
-            void draw();
-            alert(String(e));
-          });
+          void decodePending()
+            .then((msg) => {
+              state.decodeText = msg.split("\n")[0];
+              const el = document.getElementById("decode-status");
+              if (el) el.textContent = state.decodeText;
+            })
+            .catch((e) => {
+              state.decoding = false;
+              state.decodeText = `ошибка: ${e}`;
+              void draw();
+              alert(String(e));
+            });
           return;
         }
         if (t.closest("[data-import-zip]")) {
@@ -360,12 +367,18 @@ export async function renderAnalysis(): Promise<PageResult> {
           state.decodeText = `переразбор · ${cur.name}`;
           void draw();
           // Итог и обновление списка придут событием `decode-done`.
-          void reparseRecording(cur.path).catch((e) => {
-            state.decoding = false;
-            state.decodeText = `ошибка: ${e}`;
-            void draw();
-            alert(String(e));
-          });
+          void reparseRecording(cur.path)
+            .then((msg) => {
+              state.decodeText = msg;
+              const el = document.getElementById("decode-status");
+              if (el) el.textContent = msg;
+            })
+            .catch((e) => {
+              state.decoding = false;
+              state.decodeText = `ошибка: ${e}`;
+              void draw();
+              alert(String(e));
+            });
           return;
         }
         if (t.closest("[data-exclude-rec]")) {

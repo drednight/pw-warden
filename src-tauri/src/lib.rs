@@ -1362,10 +1362,22 @@ struct CaptureState(Mutex<Option<CaptureHandle>>);
 /// Своя база: один писатель, чтение через те же команды.
 struct DbState(Arc<Mutex<store::Db>>);
 
-/// Фоновая расшифровка: не больше одной задачи, флаг отмены и последний
-/// прогресс. Прогресс хранится, чтобы вернувшаяся страница показала не только
-/// «идёт», но и текущий этап.
+/// Одна задача разбора: папка записи и её pcap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecodeJob {
+    dir: PathBuf,
+    pcap: PathBuf,
+    name: String,
+}
+
+/// Очередь фоновых задач: одна выполняется, остальные ждут.
+///
+/// Раньше одновременно разрешалась только одна задача, и переразбор во время
+/// пакетной расшифровки отклонялся. Теперь задачи встают в очередь.
 struct DecodeState {
+    queue: Arc<Mutex<std::collections::VecDeque<DecodeJob>>>,
+    /// Папка записи, которую обрабатывают прямо сейчас.
+    current: Arc<Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<DecodeProgress>>,
@@ -1374,6 +1386,8 @@ struct DecodeState {
 impl Default for DecodeState {
     fn default() -> Self {
         Self {
+            queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            current: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(DecodeProgress::default())),
@@ -1385,6 +1399,8 @@ impl Default for DecodeState {
 struct DecodeProgress {
     done: usize,
     total: usize,
+    /// Сколько задач ещё ждёт в очереди.
+    queued: usize,
     name: String,
     /// Этап: start, keys, decode, tables, db, done, cancelled, error.
     status: String,
@@ -1392,6 +1408,136 @@ struct DecodeProgress {
     error: String,
     /// Идёт ли задача прямо сейчас (для восстановления текста на странице).
     running: bool,
+}
+
+/// Поставить задачи в очередь без повторов.
+///
+/// Задача, которая уже выполняется или ждёт, второй раз не добавляется.
+fn enqueue_decode_jobs(job: &DecodeState, jobs: Vec<DecodeJob>) -> usize {
+    let current = job.current.lock().ok().and_then(|c| c.clone());
+    let Ok(mut q) = job.queue.lock() else {
+        return 0;
+    };
+    for j in jobs {
+        let path = j.dir.display().to_string();
+        if current.as_deref() == Some(path.as_str()) || q.iter().any(|x| x.dir == j.dir) {
+            continue;
+        }
+        q.push_back(j);
+    }
+    q.len()
+}
+
+/// Запустить обработчик очереди, если он ещё не идёт.
+///
+/// `running` снимается под замком очереди: новая задача, добавленная в этот
+/// момент, не потеряется между проверкой «пусто» и сбросом флага.
+fn start_decode_worker(
+    app: &tauri::AppHandle,
+    db: &Arc<Mutex<store::Db>>,
+    job: &DecodeState,
+) {
+    if job.running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    job.cancel.store(false, Ordering::SeqCst);
+    let app = app.clone();
+    let db = db.clone();
+    let queue = job.queue.clone();
+    let current = job.current.clone();
+    let running = job.running.clone();
+    let cancel = job.cancel.clone();
+    let progress = job.progress.clone();
+    std::thread::spawn(move || {
+        let mut done = 0usize;
+        let mut summaries: Vec<String> = Vec::new();
+        loop {
+            let next = {
+                let Ok(mut q) = queue.lock() else { break };
+                match q.pop_front() {
+                    Some(j) => j,
+                    None => {
+                        running.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            };
+            if cancel.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Ok(mut c) = current.lock() {
+                *c = Some(next.dir.display().to_string());
+            }
+            let remaining = queue.lock().map(|q| q.len()).unwrap_or(0);
+            let done_now = done;
+            let total = done_now + 1 + remaining;
+            let emit = |status: &str, err: &str| {
+                emit_decode_progress(
+                    &app,
+                    &progress,
+                    DecodeProgress {
+                        done: done_now,
+                        total,
+                        queued: remaining,
+                        name: next.name.clone(),
+                        status: status.into(),
+                        error: err.into(),
+                        running: true,
+                    },
+                );
+            };
+            emit("keys", "");
+            let res = decode_to_with_progress(
+                Some(db.as_ref()),
+                next.pcap.display().to_string(),
+                Some(next.dir.display().to_string()),
+                &|stage| emit(stage, ""),
+                Some(cancel.as_ref()),
+            );
+            done += 1;
+            match res {
+                Ok(msg) => summaries.push(msg),
+                Err(_) if cancel.load(Ordering::SeqCst) => {
+                    summaries.push(format!("{}: остановлено", next.name));
+                }
+                Err(e) => {
+                    emit("error", &e);
+                    summaries.push(format!("{}: {e}", next.name));
+                }
+            }
+            if let Ok(mut c) = current.lock() {
+                *c = None;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                if let Ok(mut q) = queue.lock() {
+                    q.clear();
+                }
+            }
+        }
+        let cancelled = cancel.load(Ordering::SeqCst);
+        emit_decode_progress(
+            &app,
+            &progress,
+            DecodeProgress {
+                done,
+                total: done,
+                name: String::new(),
+                status: if cancelled { "cancelled" } else { "done" }.into(),
+                running: false,
+                ..Default::default()
+            },
+        );
+        let msg = if summaries.is_empty() {
+            "очередь разбора пуста".to_string()
+        } else {
+            let mut m = summaries.join("\n");
+            if cancelled {
+                m.push_str("\n(остановлено)");
+            }
+            m
+        };
+        let _ = app.emit("decode-done", msg);
+    });
 }
 
 /// Запомнить прогресс и отправить его в интерфейс.
@@ -1806,8 +1952,7 @@ fn decode_pcap(
 
 /// Переразобрать запись: заново расшифровать pcap и обновить базу.
 ///
-/// Работа идёт в фоне с тем же прогрессом, что и пакетная расшифровка:
-/// страница не блокируется, этапы видны в строке состояния.
+/// Если очередь уже идёт, задача встаёт в неё, а не отклоняется.
 #[tauri::command]
 fn reparse_recording(
     app: tauri::AppHandle,
@@ -1820,106 +1965,29 @@ fn reparse_recording(
         return Err(format!("нет папки записи: {path}"));
     }
     let pcap = pcap_in(&dir).ok_or_else(|| format!("в папке нет pcap/pcapng: {path}"))?;
-    if job.running.swap(true, Ordering::SeqCst) {
-        return Err("расшифровка уже идёт".into());
+    if job.running.load(Ordering::SeqCst) && job.cancel.load(Ordering::SeqCst) {
+        return Err("очередь останавливается: дождитесь окончания".into());
     }
-    job.cancel.store(false, Ordering::SeqCst);
-    let db = state.0.clone();
-    let running = job.running.clone();
-    let cancel = job.cancel.clone();
-    let progress = job.progress.clone();
-    let app2 = app.clone();
-    let name = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "запись".to_string());
-    std::thread::spawn(move || {
-        let emit = |status: &str, done: usize| {
-            emit_decode_progress(
-                &app2,
-                &progress,
-                DecodeProgress {
-                    done,
-                    total: 1,
-                    name: name.clone(),
-                    status: status.into(),
-                    running: true,
-                    ..Default::default()
-                },
-            );
-        };
-        let summary = if cancel.load(Ordering::SeqCst) {
-            emit("cancelled", 0);
-            "переразбор отменён".to_string()
-        } else {
-            emit("keys", 0);
-            match decode_to_with_progress(
-                Some(db.as_ref()),
-                pcap.display().to_string(),
-                Some(dir.display().to_string()),
-                &|stage| emit(stage, 0),
-                Some(cancel.as_ref()),
-            ) {
-                Ok(msg) => {
-                    emit("done", 1);
-                    msg
-                }
-                Err(_) if cancel.load(Ordering::SeqCst) => {
-                    emit("cancelled", 0);
-                    "переразбор остановлен".to_string()
-                }
-                Err(e) => {
-                    emit("error", 0);
-                    format!("переразбор не выполнен: {e}")
-                }
-            }
-        };
-        if let Ok(mut cur) = progress.lock() {
-            cur.running = false;
-        }
-        let _ = app2.emit("decode-done", summary);
-        running.store(false, Ordering::SeqCst);
-    });
-    Ok("переразбор запущен".into())
+    let name = recording_label(&dir);
+    let added = enqueue_decode_jobs(
+        &job,
+        vec![DecodeJob {
+            dir,
+            pcap,
+            name: name.clone(),
+        }],
+    );
+    start_decode_worker(&app, &state.0, &job);
+    Ok(if added > 0 {
+        format!("в очереди: переразбор {name}")
+    } else {
+        format!("{name} уже в очереди")
+    })
 }
 
-/// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
-///
-/// Работа идёт в фоне: команда сразу возвращает управление, прогресс
-/// приходит событиями `decode-progress`, итог — `decode-done`.
-#[tauri::command]
-fn decode_pending(
-    app: tauri::AppHandle,
-    state: tauri::State<DbState>,
-    job: tauri::State<DecodeState>,
-) -> Result<String, String> {
-    if job.running.swap(true, Ordering::SeqCst) {
-        return Err("расшифровка уже идёт".into());
-    }
-    job.cancel.store(false, Ordering::SeqCst);
-    let db = state.0.clone();
-    let running = job.running.clone();
-    let cancel = job.cancel.clone();
-    let progress = job.progress.clone();
-    let app2 = app.clone();
-    std::thread::spawn(move || {
-        let summary = decode_pending_inner(&db, &app2, &cancel, &progress);
-        if let Ok(mut cur) = progress.lock() {
-            cur.running = false;
-        }
-        let _ = app2.emit("decode-done", summary);
-        running.store(false, Ordering::SeqCst);
-    });
-    Ok("расшифровка запущена".into())
-}
-
-fn decode_pending_inner(
-    db: &Arc<Mutex<store::Db>>,
-    app: &tauri::AppHandle,
-    cancel: &Arc<AtomicBool>,
-    progress: &Arc<Mutex<DecodeProgress>>,
-) -> String {
-    let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+/// Собрать задачи расшифровки: записи с pcap, без разбора и не копирующиеся.
+fn collect_pending_jobs() -> (Vec<DecodeJob>, usize, usize, Vec<String>) {
+    let mut jobs = Vec::new();
     let mut skipped = 0usize;
     let mut waiting = 0usize;
     let mut errors = Vec::new();
@@ -1943,106 +2011,56 @@ fn decode_pending_inner(
                 continue;
             }
         }
-        jobs.push((dir, pcap, name));
+        jobs.push(DecodeJob { dir, pcap, name });
     }
-    let total = jobs.len();
-    let mut done = 0usize;
-    emit_decode_progress(
-        app,
-        progress,
-        DecodeProgress {
-            done: 0,
-            total,
-            name: String::new(),
-            status: "start".into(),
-            running: true,
-            ..Default::default()
-        },
-    );
-    let mut cancelled = false;
-    for (i, (dir, pcap, name)) in jobs.into_iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-        let stage = |status: &str| {
-            emit_decode_progress(
-                app,
-                progress,
-                DecodeProgress {
-                    done: i,
-                    total,
-                    name: name.clone(),
-                    status: status.into(),
-                    running: true,
-                    ..Default::default()
-                },
-            );
-        };
-        stage("keys");
-        match decode_to_with_progress(
-            Some(db.as_ref()),
-            pcap.display().to_string(),
-            Some(dir.display().to_string()),
-            &stage,
-            Some(cancel.as_ref()),
-        ) {
-            Ok(_) => done += 1,
-            Err(_) if cancel.load(Ordering::SeqCst) => {
-                cancelled = true;
-                break;
-            }
-            Err(e) => {
-                emit_decode_progress(
-                    app,
-                    progress,
-                    DecodeProgress {
-                        done: i,
-                        total,
-                        name: name.clone(),
-                        status: "error".into(),
-                        error: e.clone(),
-                        running: true,
-                    },
-                );
-                errors.push(format!("{name}: {e}"));
-            }
-        }
+    (jobs, skipped, waiting, errors)
+}
+
+/// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
+///
+/// Задачи встают в общую очередь; прогресс приходит событиями
+/// `decode-progress`, итог — `decode-done`.
+#[tauri::command]
+fn decode_pending(
+    app: tauri::AppHandle,
+    state: tauri::State<DbState>,
+    job: tauri::State<DecodeState>,
+) -> Result<String, String> {
+    if job.running.load(Ordering::SeqCst) && job.cancel.load(Ordering::SeqCst) {
+        return Err("очередь останавливается: дождитесь окончания".into());
     }
-    emit_decode_progress(
-        app,
-        progress,
-        DecodeProgress {
-            done,
-            total,
-            name: String::new(),
-            status: if cancelled { "cancelled" } else { "done" }.into(),
-            running: false,
-            ..Default::default()
-        },
-    );
-    let mut msg = if cancelled {
-        format!("остановлено: расшифровано {done} из {total}")
+    let (jobs, skipped, waiting, errors) = collect_pending_jobs();
+    let added = enqueue_decode_jobs(&job, jobs);
+    // Даже пустая очередь запускает обработчик: он пришлёт итог `decode-done`,
+    // и интерфейс не останется в состоянии «идёт».
+    start_decode_worker(&app, &state.0, &job);
+    let mut msg = if added > 0 {
+        format!("в очереди задач: {added}")
     } else {
-        let mut msg = format!("расшифровано новых: {done}; уже было: {skipped}");
-        if waiting > 0 {
-            msg.push_str(&format!("; ещё копируются: {waiting}"));
-        }
-        msg
+        "новых записей для расшифровки нет".to_string()
     };
+    if skipped > 0 {
+        msg.push_str(&format!("; уже разобрано: {skipped}"));
+    }
+    if waiting > 0 {
+        msg.push_str(&format!("; ещё копируются: {waiting}"));
+    }
     if !errors.is_empty() {
         msg.push_str(&format!("; ошибок: {}", errors.len()));
         for e in errors.iter().take(5) {
             msg.push_str(&format!("\n• {e}"));
         }
     }
-    msg
+    Ok(msg)
 }
 
-/// Попросить фоновую расшифровку остановиться после текущей записи.
+/// Попросить фоновую расшифровку остановиться и очистить очередь.
 #[tauri::command]
 fn cancel_decode(job: tauri::State<DecodeState>) -> bool {
     job.cancel.store(true, Ordering::SeqCst);
+    if let Ok(mut q) = job.queue.lock() {
+        q.clear();
+    }
     job.running.load(Ordering::SeqCst)
 }
 
@@ -2062,6 +2080,7 @@ fn decode_progress(job: tauri::State<DecodeState>) -> DecodeProgress {
         .map(|p| p.clone())
         .unwrap_or_default();
     p.running = job.running.load(Ordering::SeqCst);
+    p.queued = job.queue.lock().map(|q| q.len()).unwrap_or(0);
     p
 }
 
@@ -3640,6 +3659,30 @@ mod tests {
         assert_eq!(merged.rows[0][0], "1");
         assert_eq!(merged.rows[0][2], "Новое");
         assert_eq!(merged.rows[1][1], "7");
+    }
+
+    #[test]
+    fn decode_queue_dedups_jobs() {
+        let job = DecodeState::default();
+        let a = DecodeJob {
+            dir: PathBuf::from("a"),
+            pcap: PathBuf::from("a/запись.pcap"),
+            name: "a".into(),
+        };
+        let b = DecodeJob {
+            dir: PathBuf::from("b"),
+            pcap: PathBuf::from("b/запись.pcap"),
+            name: "b".into(),
+        };
+        assert_eq!(enqueue_decode_jobs(&job, vec![a.clone(), b.clone(), a.clone()]), 2);
+        assert_eq!(enqueue_decode_jobs(&job, vec![a.clone()]), 2);
+        // Текущая задача тоже не дублируется.
+        *job.current.lock().unwrap() = Some("a".to_string());
+        assert_eq!(enqueue_decode_jobs(&job, vec![a]), 2);
+        // Отмена очищает очередь.
+        job.cancel.store(true, Ordering::SeqCst);
+        job.queue.lock().unwrap().clear();
+        assert_eq!(job.queue.lock().unwrap().len(), 0);
     }
 
     #[test]

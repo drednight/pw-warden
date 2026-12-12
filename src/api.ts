@@ -466,6 +466,8 @@ export async function decodePending(): Promise<string> {
 export interface DecodeProgress {
   done: number;
   total: number;
+  /** Сколько задач ещё ждёт в очереди. */
+  queued?: number;
   name: string;
   /** Этап: подготовка, ключи, расшифровка, таблицы, база, итог. */
   status: "start" | "keys" | "decode" | "tables" | "db" | "done" | "cancelled" | "error";
