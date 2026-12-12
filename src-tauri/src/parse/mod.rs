@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 0.3";
+pub const PARSER_VERSION: &str = "pw-warden-parse 0.4";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -139,6 +139,7 @@ fn clear_old_tables(tables_dir: &Path) {
         "guild_events.csv",
         "diplomacy.csv",
         "cards.csv",
+        "card_items.csv",
     ] {
         let _ = std::fs::remove_file(tables_dir.join(name));
         let _ = std::fs::remove_file(tables_dir.join(name.replace(".csv", ".provenance.jsonl")));

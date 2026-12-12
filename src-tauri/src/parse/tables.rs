@@ -480,9 +480,85 @@ fn parse_diplomacy(b: &[u8], p: &Pkt, out: &mut Table, guilds: &BTreeMap<u32, St
 
 // ─────────────────────────────── общий разбор ───────────────────────────────
 
-/// Карточки игроков 30504: ID персонажа и ID гильдии (хвост −4).
-fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table) {
-    if p.opcode != 30504 || b.len() < 8 {
+/// Предмет экипировки из карточки 30504.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardItem {
+    pub slot: u32,
+    pub id: u32,
+    pub durability: u32,
+    pub max_durability: u32,
+}
+
+fn le16_at(b: &[u8], p: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(p)?, *b.get(p + 1)?]))
+}
+
+/// Строка UTF-16LE ровно на `len` байт: без нулей и суррогатов.
+fn utf16_exact(b: &[u8], p: usize, len: usize) -> Option<String> {
+    if len < 4 || len % 2 != 0 || p + len > b.len() {
+        return None;
+    }
+    let mut units = Vec::with_capacity(len / 2);
+    for i in (p..p + len).step_by(2) {
+        let u = u16::from_le_bytes([b[i], b[i + 1]]);
+        if u == 0 || (0xD800..=0xDFFF).contains(&u) {
+            return None;
+        }
+        units.push(u);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Предметы из карточки.
+///
+/// Запись предмета заканчивается строкой имени владельца:
+/// `?? 00 04 <len>` + UTF-16LE. Перед ней лежат:
+/// `−36` ID предмета, `−32` слот (старший байт u32), `−8` прочность,
+/// `−4` максимальная прочность. Проверки отсеивают случайные совпадения.
+pub fn card_items(b: &[u8]) -> Vec<CardItem> {
+    let mut out: Vec<CardItem> = Vec::new();
+    for i in 40..b.len().saturating_sub(4) {
+        if b[i + 2] != 4 {
+            continue;
+        }
+        let len = b[i + 3] as usize;
+        if utf16_exact(b, i + 4, len).is_none() {
+            continue;
+        }
+        let Some(slot_word) = le32(b, i - 32) else { continue };
+        let Some(durability) = le32(b, i - 8) else { continue };
+        let Some(max_durability) = le32(b, i - 4) else { continue };
+        let Some(id) = le32(b, i - 36) else { continue };
+        let Some(level) = le16_at(b, i - 20) else { continue };
+        let slot = slot_word >> 8;
+        if slot_word & 0xFF != 0
+            || !(1..=100).contains(&slot)
+            || id == 0
+            || level >= 200
+            || durability == 0
+            || durability > max_durability
+            || max_durability >= 2_000_000
+        {
+            continue;
+        }
+        let item = CardItem {
+            slot,
+            id,
+            durability,
+            max_durability,
+        };
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|x| (x.slot, x.id));
+    out
+}
+
+/// Карточки игроков 30504: ID персонажа, ID гильдии (хвост −4), worldtag
+/// (+14, тот же u24, что в пакете 4) и число предметов.
+fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table, items: &mut Table) {
+    if p.opcode != 30504 || b.len() < 18 {
         return;
     }
     let Some(id) = be32(b, 4) else { return };
@@ -490,9 +566,40 @@ fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table) {
     if id == 0 {
         return;
     }
+    let worldtag = ((b[14] as u32) << 16) | ((b[15] as u32) << 8) | b[16] as u32;
+    let equipped = card_items(b);
+    for item in &equipped {
+        items.rows.push(Row {
+            cells: vec![
+                cell_num(id as u64, id.to_string(), p.body + 4, 4),
+                cell_num(item.slot as u64, item.slot.to_string(), p.body, 1),
+                cell_num(item.id as u64, item.id.to_string(), p.body, 4),
+                cell_num(
+                    item.durability as u64,
+                    item.durability.to_string(),
+                    p.body,
+                    4,
+                ),
+                cell_num(
+                    item.max_durability as u64,
+                    item.max_durability.to_string(),
+                    p.body,
+                    4,
+                ),
+            ],
+            packet_offset: p.offset,
+        });
+    }
     let mut cells = Vec::new();
     cells.push(cell_num(id as u64, id.to_string(), p.body + 4, 4));
     cells.push(cell_num(guild as u64, guild.to_string(), p.body + b.len() - 4, 4));
+    cells.push(cell_num(worldtag as u64, worldtag.to_string(), p.body + 14, 3));
+    cells.push(cell_num(
+        equipped.len() as u64,
+        equipped.len().to_string(),
+        p.body,
+        0,
+    ));
     out.rows.push(Row {
         cells,
         packet_offset: p.offset,
@@ -534,7 +641,17 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
         "diplomacy",
         &["смещение", "номер", "вид", "значение", "гильдия"],
     );
-    let mut cards = Table::new("cards", &["id", "Гильдия"]);
+    let mut cards = Table::new("cards", &["id", "Гильдия", "worldtag", "Предметов"]);
+    let mut card_items = Table::new(
+        "card_items",
+        &[
+            "id",
+            "Слот",
+            "ID предмета",
+            "Прочность",
+            "Макс. прочность",
+        ],
+    );
 
     parse_all(
         s2c,
@@ -563,13 +680,13 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
         }
         if p.opcode == 30504 {
             let body = &s2c[p.body..p.body + p.len];
-            parse_cards(body, p, &mut cards);
+            parse_cards(body, p, &mut cards, &mut card_items);
         }
     }
     let role_clan = role_clan(&rf, &guild_names);
 
     vec![
-        entities, classes, clan, guilds, rf, role_clan, events, dip, cards,
+        entities, classes, clan, guilds, rf, role_clan, events, dip, cards, card_items,
     ]
 }
 
@@ -676,6 +793,32 @@ fn dedup_by_col(table: &mut Table, col: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_items_reads_slot_durability() {
+        // Запись предмета: префикс 40 байт, затем маркер имени.
+        let mut b = vec![0u8; 40];
+        // i = 40: слот 2 в старшем байте, ID 12345, уровень 105.
+        b[40 - 32..40 - 28].copy_from_slice(&(2u32 << 8).to_le_bytes());
+        b[40 - 36..40 - 32].copy_from_slice(&12345u32.to_le_bytes());
+        b[40 - 20..40 - 18].copy_from_slice(&105u16.to_le_bytes());
+        b[40 - 8..40 - 4].copy_from_slice(&900u32.to_le_bytes());
+        b[40 - 4..40].copy_from_slice(&1000u32.to_le_bytes());
+        b.extend_from_slice(&[0x24, 0x00, 0x04, 8]);
+        let name: Vec<u16> = "Тест".encode_utf16().collect();
+        for u in name {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        let items = card_items(&b);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].slot, 2);
+        assert_eq!(items[0].id, 12345);
+        assert_eq!(items[0].durability, 900);
+        assert_eq!(items[0].max_durability, 1000);
+        // Испорченная прочность отсеивается.
+        b[40 - 8..40 - 4].copy_from_slice(&2000u32.to_le_bytes());
+        assert!(card_items(&b).is_empty());
+    }
 
     #[test]
     fn class_and_post_names() {
