@@ -7,16 +7,39 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Корень проекта: папка, в которой лежат `src-tauri`, `src`, `engine`.
+/// Корень приложения: рядом с ним лежит папка `Данные`.
+///
+/// `PW_APP` переопределяет всё. В тестах корень остаётся папкой проекта.
+/// Иначе берётся папка запущенного exe: вверх по дереву ищется ближайшая
+/// существующая `Данные` (так сборка из `target` находит корень проекта),
+/// а если её нет — данные создаются рядом с exe: `<папка exe>\Данные`.
 pub fn app_root() -> PathBuf {
-    std::env::var_os("PW_APP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
-        })
+    if let Some(path) = std::env::var_os("PW_APP") {
+        return PathBuf::from(path);
+    }
+    let project_root = || {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    if cfg!(test) {
+        return project_root();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let mut cur = Some(dir);
+            for _ in 0..5 {
+                let Some(p) = cur else { break };
+                if p.join("Данные").is_dir() {
+                    return p.to_path_buf();
+                }
+                cur = p.parent();
+            }
+            return dir.to_path_buf();
+        }
+    }
+    project_root()
 }
 
 /// Своя папка данных: база, ключи, настройки, бэкапы.
