@@ -211,22 +211,43 @@ function catalogPane(pane: HTMLElement): void {
   void run();
 }
 
+/**
+ * Названия серверов по типу мира из пакета 4.
+ *
+ * Привязка от пользователя: сервер 3 — Фенрир. Центавр и Цефей пока не
+ * встречались в записях, поэтому их номеров здесь нет. Инстансы (31/41)
+ * подписываются отдельно.
+ */
+const WORLD_SERVER: Record<number, string> = {
+  3: "Фенрир",
+};
+
+function worldTypeName(t: number): string {
+  if (t === 31 || t === 41) return `${t} - инстанс`;
+  const server = WORLD_SERVER[t];
+  return server ? `${t} - ${server}` : `${t} - неизвестно`;
+}
+
+/** «Регион·Зона» → две колонки; без разделителя регион пустой. */
+function splitLocation(label: string): [string, string] {
+  const i = label.indexOf("·");
+  if (i < 0) return ["", label.trim()];
+  return [label.slice(0, i).trim(), label.slice(i + 1).trim()];
+}
+
 /** Найденные runtime-миры и зоны, в которых клиент был в записях. */
 function worldTagsPane(pane: HTMLElement, tags: Record<string, WorldTag>): void {
-  const typeName = (t: number) =>
-    t === 3 ? "мир" : t === 31 || t === 41 ? "инстанс" : `тип ${t}`;
-  const rows = Object.entries(tags)
-    .sort(([a], [b]) => Number(a) - Number(b))
-    .map(([tag, t]) => [
-      tag,
-      typeName(t.type),
-      t.locations.join("; "),
-      t.recordings.join("; "),
-    ]);
+  const rows: string[][] = [];
+  for (const [tag, t] of Object.entries(tags).sort(([a], [b]) => Number(a) - Number(b))) {
+    for (const loc of t.locations) {
+      const [zone, location] = splitLocation(loc);
+      rows.push([tag, worldTypeName(t.type), zone, location, t.recordings.join("; ")]);
+    }
+  }
   pane.innerHTML = `
     <div class="toolbar">
       <span class="chip">worldtag → зоны</span>
-      <span class="muted" style="font-size:11px">зоны взяты из меток &lt;11&gt; в чате</span>
+      <span class="muted" style="font-size:11px">Зона и локация взяты из меток &lt;11&gt; в чате; сервер по типу мира</span>
       <span class="grow"></span>
       <span class="chip">${rows.length}</span>
     </div>
@@ -239,7 +260,7 @@ function worldTagsPane(pane: HTMLElement, tags: Record<string, WorldTag>): void 
   mountGrid(
     pane,
     "worldtags",
-    ["worldtag", "Тип", "Известные зоны", "Записи"],
+    ["worldtag", "Тип мира", "Зона", "Локация", "Записи"],
     rows,
     { defaultWrap: true, noFilter: [0, 1] },
   );
