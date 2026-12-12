@@ -549,8 +549,9 @@ impl Db {
         if self.synced {
             return self.stats();
         }
-        if self.meta("catalog_imported").is_none() && self.import_catalog()? {
-            self.set_meta("catalog_imported", "1")?;
+        // v2: каталог пересобран полной распаковкой записей elements.data.
+        if self.meta("catalog_imported_v2").is_none() && self.import_catalog()? {
+            self.set_meta("catalog_imported_v2", "1")?;
         }
         if self.meta("skills_imported_v2").is_none() && self.import_skill_names()? {
             self.set_meta("skills_imported_v2", "1")?;
@@ -709,6 +710,10 @@ impl Db {
             col(&h, "имя"),
         );
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        // Каталог приходит целиком из одного файла: старые строки другой
+        // версии клиента не должны остаться рядом с новыми.
+        tx.execute("DELETE FROM catalog_items", [])
+            .map_err(|e| e.to_string())?;
         for r in &rows {
             let Ok(id) = text(r, id_i).trim().parse::<i64>() else {
                 continue;

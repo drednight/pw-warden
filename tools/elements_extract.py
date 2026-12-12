@@ -183,10 +183,9 @@ def main() -> int:
                 mppc_decode_into(decoded, chunk)
             except ValueError:
                 continue
-            raw = bytes(decoded[start:])
-            names = utf16_strings(raw)
+            names = utf16_strings(bytes(decoded[start:]))
             if names:
-                rows.append((t, rid, len(raw), names[0]))
+                rows.append((t, rid, len(decoded) - start, names[0]))
     out = out_path or (Path(__file__).resolve().parent.parent / "docs" / "elements_data_строки_2026-12-11.csv")
     with out.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f, delimiter=";")
