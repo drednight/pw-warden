@@ -1,0 +1,82 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "PW Warden: собрать установщик",
+      "detail": "npm run tauri build → src-tauri\\target\\release\\bundle\\nsis",
+      "type": "shell",
+      "command": "npm run tauri build",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "PW Warden: dev",
+      "detail": "запуск с окном и горячей перезагрузкой",
+      "type": "shell",
+      "command": "npm run tauri dev",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "PW Warden: фронтенд",
+      "detail": "tsc --noEmit && vite build",
+      "type": "shell",
+      "command": "npm run build",
+      "problemMatcher": []
+    },
+    {
+      "label": "PW Warden: тесты Rust",
+      "detail": "cargo test --lib",
+      "type": "shell",
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+      "group": "test",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "PW Warden: тесты на реальных данных",
+      "detail": "cargo test --lib с PW_REAL=1 (нужны записи)",
+      "type": "shell",
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml --lib -- --nocapture",
+      "options": { "env": { "PW_REAL": "1" } },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Recorder: собрать установщик",
+      "detail": "tauri build в recorder/",
+      "type": "shell",
+      "command": "node ../node_modules/@tauri-apps/cli/tauri.js build",
+      "options": { "cwd": "${workspaceFolder}/recorder" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Recorder: dev",
+      "detail": "запуск Recorder с окном",
+      "type": "shell",
+      "command": "node ../node_modules/@tauri-apps/cli/tauri.js dev",
+      "options": { "cwd": "${workspaceFolder}/recorder" },
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Recorder: cargo check",
+      "detail": "быстрая проверка компиляции",
+      "type": "shell",
+      "command": "cargo check --manifest-path recorder/src-tauri/Cargo.toml",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Собрать оба установщика",
+      "detail": "PW Warden + Recorder по очереди",
+      "dependsOrder": "sequence",
+      "dependsOn": ["PW Warden: собрать установщик", "Recorder: собрать установщик"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Полная проверка",
+      "detail": "фронтенд + тесты Rust + cargo check Recorder",
+      "dependsOrder": "sequence",
+      "dependsOn": ["PW Warden: фронтенд", "PW Warden: тесты Rust", "Recorder: cargo check"],
+      "problemMatcher": []
+    }
+  ]
+}
