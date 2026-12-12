@@ -294,14 +294,26 @@ function cardHtml(
             const dur = `${(e.durability / 100).toFixed(2)}/${(e.max_durability / 100).toFixed(2)}`;
             const pct = e.max_durability ? Math.round((100 * e.durability) / e.max_durability) : 0;
             const stones = e.stones ?? [];
+            // Одинаковые камни в четырёх гнёздах подписываем «×4».
+            const grouped = new Map<number, { name: string; count: number }>();
+            for (const s of stones) {
+              const g = grouped.get(s.id) ?? { name: s.name, count: 0 };
+              g.count += 1;
+              grouped.set(s.id, g);
+            }
             return `<div class="equip-cell">
               <div class="equip-icon" title="Слот ${e.slot}">${e.slot}</div>
               <div class="equip-body">
                 <div class="equip-title">ID ${e.item}</div>
                 <div class="equip-dur"><span class="muted">прочность</span> ${dur} <span class="muted">(${pct}%)</span></div>
-                ${stones.length ? `<div class="equip-stones">${stones
-                  .map((s) => `<span class="stone" title="${esc(s.name)} (${s.id})">${esc(s.name || "#" + s.id)}</span>`)
-                  .join("")}</div>` : ""}
+                ${grouped.size
+                  ? `<div class="equip-stones">${[...grouped.entries()]
+                      .map(
+                        ([id, g]) =>
+                          `<span class="stone" title="ID камня ${id}">${esc(g.name || "#" + id)}${g.count > 1 ? ` ×${g.count}` : ""}</span>`,
+                      )
+                      .join("")}</div>`
+                  : ""}
               </div>
             </div>`;
           })

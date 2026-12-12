@@ -487,7 +487,7 @@ pub struct CardItem {
     pub id: u32,
     pub durability: u32,
     pub max_durability: u32,
-    /// ID камней в гнёздах (без повторов и нулей).
+    /// ID камней в гнёздах по порядку (нули пропускаются, повторы остаются).
     pub stones: Vec<u32>,
 }
 
@@ -543,13 +543,14 @@ pub fn card_items(b: &[u8]) -> Vec<CardItem> {
         {
             continue;
         }
-        // После имени владельца идут четыре поля камней (по 4 байта).
-        // В проверенных карточках они одинаковые; нули — пустые гнёзда.
+        // После имени владельца идут четыре поля камней (по 4 байта) —
+        // четыре гнезда подряд. Обычно во всех гнёздах один и тот же камень,
+        // но это именно четыре слота, поэтому повторы сохраняются.
         let name_end = i + 4 + len;
         let mut stones: Vec<u32> = Vec::new();
         for k in 0..4 {
             if let Some(v) = le32(b, name_end + 40 + k * 4) {
-                if v != 0 && !stones.contains(&v) {
+                if v != 0 {
                     stones.push(v);
                 }
             }
@@ -845,7 +846,7 @@ mod tests {
         assert_eq!(items[0].id, 12345);
         assert_eq!(items[0].durability, 900);
         assert_eq!(items[0].max_durability, 1000);
-        assert_eq!(items[0].stones, vec![68156]);
+        assert_eq!(items[0].stones, vec![68156, 68156, 68156, 68156]);
         // Испорченная прочность отсеивается.
         b[40 - 8..40 - 4].copy_from_slice(&2000u32.to_le_bytes());
         assert!(card_items(&b).is_empty());
