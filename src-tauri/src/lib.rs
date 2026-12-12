@@ -1328,9 +1328,12 @@ fn pick_files(filters: Vec<String>) -> Vec<String> {
 /// Идущая запись трафика в pcap.
 struct LiveKeys {
     keys: usize,
-    attempts: usize,
+    /// Фоновый поиск ключей уже запущен: второй раз не запускаем.
+    scanning: bool,
     last_size: u64,
     last_check: Instant,
+    /// Пауза до следующего поиска: растёт до 60 секунд.
+    interval: f64,
 }
 
 struct CaptureHandle {
@@ -1766,9 +1769,10 @@ fn start_capture(
         started,
         live: Arc::new(Mutex::new(LiveKeys {
             keys: 0,
-            attempts: 0,
+            scanning: false,
             last_size: 0,
             last_check: Instant::now(),
+            interval: 10.0,
         })),
     });
     Ok(pcap.display().to_string())
@@ -1828,19 +1832,31 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
     if let Some(h) = guard.as_ref() {
         let mut live = h.live.lock().map_err(|e| e.to_string())?;
         // Рукопожатие может случиться позже первых минут (долгий вход), а
-        // pcap быстро растёт. Поэтому проверяем регулярно, читая только
-        // начало файла, и не сдаёмся по счётчику попыток.
-        if live.keys == 0 && live.last_check.elapsed().as_secs_f64() >= 5.0 {
+        // pcap быстро растёт: в реальной записи 12.12 ключи нашлись только
+        // после 64 МБ. Поэтому читаем файл целиком, но в отдельном потоке и с
+        // растущей паузой, чтобы не тормозить окно и не гонять диск каждые 2 с.
+        if live.keys == 0
+            && !live.scanning
+            && live.last_check.elapsed().as_secs_f64() >= live.interval
+        {
             if let Ok(mut w) = h.writer.lock() {
                 let _ = w.flush();
             }
             let size = std::fs::metadata(&h.pcap).map(|m| m.len()).unwrap_or(0);
-            if size > 24 && (size != live.last_size || live.attempts == 0) {
-                let derived = pwkeys::derive_limited(&h.pcap, 32 * 1024 * 1024);
-                live.keys = derived.len();
-                live.attempts += 1;
+            if size > 24 && size != live.last_size {
+                live.scanning = true;
                 live.last_size = size;
                 live.last_check = Instant::now();
+                live.interval = (live.interval * 2.0).min(60.0);
+                let pcap = h.pcap.clone();
+                let live2 = h.live.clone();
+                std::thread::spawn(move || {
+                    let derived = pwkeys::derive(&pcap);
+                    if let Ok(mut l) = live2.lock() {
+                        l.keys = derived.len();
+                        l.scanning = false;
+                    }
+                });
             }
         }
         let keys = live.keys;
