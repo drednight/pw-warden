@@ -503,7 +503,7 @@ fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table) {
 pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
     let mut entities = Table::new(
         "entities",
-        &["id", "Никнейм", "Пакет", "Время", "Цель"],
+        &["id", "Никнейм", "Пакет", "Время", "Время МСК", "Цель"],
     );
     let mut classes = Table::new("classes", &["id", "Никнейм", "Класс"]);
     let mut clan = Table::new(
@@ -609,6 +609,11 @@ fn parse_all(
                 cells.push(cell_text(&nick, rec + 14, body.len().saturating_sub(pos + 14)));
                 cells.push(cell_num(92, "92".into(), p.offset, 0));
                 cells.push(cell_num(time as u64, time.to_string(), p.body + end - 18, 4));
+                cells.push(cell_text(
+                    &crate::msk_datetime(time as i64),
+                    p.body + end - 18,
+                    0,
+                ));
                 cells.push(cell_num(target as u64, target.to_string(), p.body + end - 12, 4));
                 entities.rows.push(Row {
                     cells,
@@ -621,6 +626,7 @@ fn parse_all(
                 cells.push(cell_num(id as u64, id.to_string(), rec + 9, 4));
                 cells.push(cell_text(&nick, rec + 15, body.len().saturating_sub(pos + 15)));
                 cells.push(cell_num(108, "108".into(), p.offset, 0));
+                cells.push(cell_text("", rec, 0));
                 cells.push(cell_text("", rec, 0));
                 cells.push(cell_text("", rec, 0));
                 entities.rows.push(Row {

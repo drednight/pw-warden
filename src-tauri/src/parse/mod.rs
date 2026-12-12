@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 0.2";
+pub const PARSER_VERSION: &str = "pw-warden-parse 0.3";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -151,15 +151,17 @@ fn write_chat(path: &Path, lines: &[chat::ChatLine], base_ts: f64) -> Result<(),
         return Ok(());
     }
     let mut text = String::from("\u{feff}");
-    text.push_str("время;тип;канал;набор;id;автор;текст;смещение\n");
+    text.push_str("время;Время МСК;тип;канал;набор;id;автор;текст;смещение\n");
     for line in lines {
         let time = line
             .ts
             .map(|ts| format!("{:.3}", (ts - base_ts).max(0.0)))
             .unwrap_or_default();
+        let msk = line.ts.map(crate::msk_datetime_ms).unwrap_or_default();
         let id = line.author_id.map(|v| v.to_string()).unwrap_or_default();
         let cells = vec![
             time,
+            msk,
             chat::kind_name(line.kind).to_string(),
             line.channel.to_string(),
             line.emotion.to_string(),

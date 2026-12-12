@@ -1442,6 +1442,38 @@ pub(crate) fn msk_date(ts: i64) -> String {
     format!("{d:02}.{m:02}.{y}")
 }
 
+/// Дата и время по Москве из Unix-секунд: `ДД.ММ.ГГГГ ЧЧ:ММ:СС`.
+pub(crate) fn msk_datetime(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let secs = ts + 3 * 3600;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{d:02}.{m:02}.{y} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// То же с миллисекундами: `ДД.ММ.ГГГГ ЧЧ:ММ:СС.ммм`.
+pub(crate) fn msk_datetime_ms(ts: f64) -> String {
+    if !ts.is_finite() || ts <= 0.0 {
+        return String::new();
+    }
+    let whole = ts.floor() as i64;
+    let ms = ((ts - whole as f64) * 1000.0).round() as i64;
+    let base = msk_datetime(whole);
+    if ms > 0 {
+        format!("{base}.{ms:03}")
+    } else {
+        base
+    }
+}
+
 /// Гражданская дата из числа дней с 1970-01-01 (алгоритм Хиннанта).
 pub(crate) fn civil_from_days(z0: i64) -> (i64, u32, u32) {
     let z = z0 + 719_468;
@@ -3676,6 +3708,14 @@ mod tests {
         assert!(has_any, "после разбора нет ни одной таблицы: {}", tables.display());
         assert!(out.join("покрытие.csv").is_file());
         assert!(out.join("разбор.json").is_file());
+        if let Ok(head) = std::fs::read_to_string(tables.join("entities.csv")) {
+            let first = head.lines().next().unwrap_or("");
+            assert!(first.contains("Время МСК"), "нет колонки времени МСК: {first}");
+        }
+        if let Ok(head) = std::fs::read_to_string(out.join("чат_весь.csv")) {
+            let first = head.lines().next().unwrap_or("");
+            assert!(first.contains("Время МСК"), "нет колонки времени МСК: {first}");
+        }
     }
 
     #[test]

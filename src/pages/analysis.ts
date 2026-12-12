@@ -1189,31 +1189,34 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
   }
   const c = s.chatRows;
   await loadSmileys();
-  const channels = [...new Set(c.rows.map((r) => r[2]).filter(Boolean))];
+  const channels = [...new Set(c.rows.map((r) => r[3]).filter(Boolean))];
   const pickedCount = s.chatPick?.length ?? allMerge.length;
   list.innerHTML = `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">${s.chatMergeAll ? "Чат · несколько записей" : "Каналы"}</span>
       <button class="btn sm ${s.chatMergeAll ? "pri" : ""}" data-chat-merge title="Собрать чат из нескольких записей">Все записи</button>
       ${s.chatMergeAll ? `<button class="btn sm ${s.chatPickOpen ? "pri" : ""}" data-chat-pick-open title="Выбрать записи">Записи · ${pickedCount}</button>` : ""}</div>
     <div class="row ${s.channel === "все" ? "on" : ""}" data-channel="все"><div class="l1">Все каналы</div></div>` +
     channels.map((ch) => `<div class="row ${s.channel === ch ? "on" : ""}" data-channel="${esc(ch)}">
-      <div class="l1">Канал ${esc(ch)}</div><div class="l2"><span>${c.rows.filter((r) => r[2] === ch).length} сообщений</span></div></div>`).join("");
-  const indexes = c.rows.map((_, i) => i).filter((i) => s.channel === "все" || c.rows[i][2] === s.channel);
+      <div class="l1">Канал ${esc(ch)}</div><div class="l2"><span>${c.rows.filter((r) => r[3] === ch).length} сообщений</span></div></div>`).join("");
+  const indexes = c.rows.map((_, i) => i).filter((i) => s.channel === "все" || c.rows[i][3] === s.channel);
   const rows = indexes.map((i) => c.rows[i]);
   let chatPersona = "";
   const drawInsp = () => {
+    const msg = s.row !== undefined ? (rows[s.row]?.[7] ?? "") : "";
+    const smileys = smileyList(msg);
     insp.innerHTML = `<h3>Сообщение${
-      s.row !== undefined && s.myNick && (rows[s.row]?.[5] ?? "").toLowerCase() === s.myNick.toLowerCase()
+      s.row !== undefined && s.myNick && (rows[s.row]?.[6] ?? "").toLowerCase() === s.myNick.toLowerCase()
         ? ' <span class="chip">это вы</span>'
         : ""
     }</h3>` + (s.row !== undefined && rows[s.row]
       ? `<div class="kv">${c.header.map((h, i) => `<span class="k">${esc(h)}</span><span class="v">${esc(rows[s.row!][i] ?? "")}</span>`).join("")}</div>
-         <div class="chatmsg">${renderChat(rows[s.row!][6] ?? "")}</div>
+         <div class="chatmsg">${renderChat(msg)}</div>
+         ${smileys ? `<div class="mini"><div class="t">Смайлы</div><div class="row"><span>Набор</span><b>${esc(rows[s.row!][4] ?? "")}</b></div><div class="row"><span>Использованы</span><b>${esc(smileys)}</b></div></div>` : ""}
          <div data-chat-persona>${chatPersona}</div>`
       : `<div class="muted" style="font-size:12px">Выберите сообщение в таблице.</div>`);
   };
   const loadChatPersona = async (rowIndex: number) => {
     if (rowIndex !== s.row) return;
-    const id = Number(rows[rowIndex]?.[4] ?? 0);
+    const id = Number(rows[rowIndex]?.[5] ?? 0);
     if (!id) { chatPersona = ""; drawInsp(); return; }
     chatPersona = `<div class="muted" style="font-size:12px">ищу автора в базе…</div>`;
     drawInsp();
@@ -1239,7 +1242,7 @@ async function drawChat(s: State, rec: Recording, list: HTMLElement, pane: HTMLE
   mountGrid(pane, "chat", c.header, rows, {
     selected: s.row ?? -1,
     rowClass: (_i, r) =>
-      s.myNick && (r[5] ?? "").toLowerCase() === s.myNick.toLowerCase() ? "mine" : "",
+      s.myNick && (r[6] ?? "").toLowerCase() === s.myNick.toLowerCase() ? "mine" : "",
     onSelect: (i) => { s.row = i; chatPersona = ""; drawInsp(); void loadChatPersona(i); },
     ...(editable
       ? {
@@ -1848,6 +1851,18 @@ async function loadSmileys(): Promise<void> {
   } catch {
     // без манифеста оставляем код смайла
   }
+}
+
+/** Смайлы в тексте: `2:33 — На велосипеде`. */
+function smileyList(text: string): string {
+  const out: string[] = [];
+  for (const m of text.matchAll(/<0><(\d+):(\d+)>/g)) {
+    const set = Number(m[1]);
+    const index = Number(m[2]);
+    const name = smileyNames?.get(`${set}_${index}`) ?? `смайл ${set}:${index}`;
+    out.push(`${set}:${index} — ${name}`);
+  }
+  return out.join("; ");
 }
 
 function renderChat(text: string): string {
