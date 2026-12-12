@@ -1827,14 +1827,16 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(h) = guard.as_ref() {
         let mut live = h.live.lock().map_err(|e| e.to_string())?;
-        if live.keys == 0 && live.attempts < 60 && live.last_check.elapsed().as_secs_f64() >= 2.0 {
+        // Рукопожатие может случиться позже первых минут (долгий вход), а
+        // pcap быстро растёт. Поэтому проверяем регулярно, читая только
+        // начало файла, и не сдаёмся по счётчику попыток.
+        if live.keys == 0 && live.last_check.elapsed().as_secs_f64() >= 5.0 {
             if let Ok(mut w) = h.writer.lock() {
                 let _ = w.flush();
             }
             let size = std::fs::metadata(&h.pcap).map(|m| m.len()).unwrap_or(0);
-            if size > 24 && size < 64 * 1024 * 1024 && (size != live.last_size || live.attempts == 0)
-            {
-                let derived = pwkeys::derive(&h.pcap);
+            if size > 24 && (size != live.last_size || live.attempts == 0) {
+                let derived = pwkeys::derive_limited(&h.pcap, 32 * 1024 * 1024);
                 live.keys = derived.len();
                 live.attempts += 1;
                 live.last_size = size;

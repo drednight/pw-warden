@@ -28,12 +28,31 @@ pub fn hex(b: &[u8]) -> String {
 
 /// Собрать ключи сессии из записанного pcap.
 pub fn derive(path: &Path) -> Vec<DerivedKey> {
+    derive_inner(path, None)
+}
+
+/// То же, но читать не больше `max_bytes` трафика.
+///
+/// Рукопожатие идёт в начале соединений, поэтому для живой записи большого
+/// pcap достаточно начала файла: это дешевле, чем каждый раз читать всё.
+pub fn derive_limited(path: &Path, max_bytes: u64) -> Vec<DerivedKey> {
+    derive_inner(path, Some(max_bytes))
+}
+
+fn derive_inner(path: &Path, max_bytes: Option<u64>) -> Vec<DerivedKey> {
     let Ok(mut rd) = PcapInput::open(&path.display().to_string()) else {
         return Vec::new();
     };
     let linktype = rd.linktype();
     let mut sessions: HashMap<([u8; 4], u16, [u8; 4], u16), Session> = HashMap::new();
+    let mut read = 0u64;
     while let Ok(Some((ts, data))) = rd.next() {
+        read += data.len() as u64;
+        if let Some(max) = max_bytes {
+            if read > max {
+                break;
+            }
+        }
         let Some(seg) = parse_frame(&data, linktype, ts) else {
             continue;
         };
@@ -392,6 +411,16 @@ mod tests {
         assert!(!keys.is_empty(), "ключи не выведены");
         for k in &keys {
             println!("{} ident={} kc={} ks={}", k.conn, k.ident, hex(&k.kc), hex(&k.ks));
+        }
+        // Ограничение чтения не должно менять результат, если файл меньше лимита.
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+        if size <= 32 * 1024 * 1024 {
+            let limited = derive_limited(Path::new(&path), 32 * 1024 * 1024);
+            assert_eq!(
+                keys.iter().map(|k| (&k.conn, hex(&k.kc))).collect::<Vec<_>>(),
+                limited.iter().map(|k| (&k.conn, hex(&k.kc))).collect::<Vec<_>>(),
+                "derive_limited отличается при размере {size}"
+            );
         }
     }
 }
