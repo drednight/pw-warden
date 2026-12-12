@@ -108,7 +108,16 @@ def location_markers(recording: Path) -> list[tuple[int, str]]:
 
 
 def main() -> int:
-    roots = sys.argv[1:] or [str(Path(__file__).resolve().parent.parent / "Запись")]
+    args = sys.argv[1:]
+    json_path: Path | None = None
+    if "--json" in args:
+        i = args.index("--json")
+        if i + 1 >= len(args):
+            print("после --json нужен путь", file=sys.stderr)
+            return 2
+        json_path = Path(args[i + 1])
+        del args[i : i + 2]
+    roots = args or [str(Path(__file__).resolve().parent.parent / "Запись")]
     recordings: list[Path] = []
     for root in roots:
         p = Path(root)
@@ -139,6 +148,24 @@ def main() -> int:
             key = (tag, typ)
             by_tag[key]["locations"].add(label)
             by_tag[key]["recordings"].add(rec.name)
+
+    if json_path:
+        import json
+
+        data = {
+            str(tag): {
+                "type": typ,
+                "locations": sorted(v["locations"]),
+                "recordings": sorted(v["recordings"]),
+            }
+            for (tag, typ), v in sorted(by_tag.items())
+        }
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return 0
 
     w = csv.writer(sys.stdout, delimiter=";", lineterminator="\n")
     w.writerow(["worldtag", "type", "locations", "recordings"])

@@ -19,6 +19,12 @@ interface Atlas {
   names: string[];
 }
 
+interface WorldTag {
+  type: number;
+  locations: string[];
+  recordings: string[];
+}
+
 /** Элемент страницы иконок; index — позиция в исходном каталоге (кадр атласа, ID гильдии). */
 interface PagedItem {
   name: string;
@@ -205,11 +211,46 @@ function catalogPane(pane: HTMLElement): void {
   void run();
 }
 
+/** Найденные runtime-миры и зоны, в которых клиент был в записях. */
+function worldTagsPane(pane: HTMLElement, tags: Record<string, WorldTag>): void {
+  const typeName = (t: number) =>
+    t === 3 ? "мир" : t === 31 || t === 41 ? "инстанс" : `тип ${t}`;
+  const rows = Object.entries(tags)
+    .sort(([a], [b]) => Number(a) - Number(b))
+    .map(([tag, t]) => [
+      tag,
+      typeName(t.type),
+      t.locations.join("; "),
+      t.recordings.join("; "),
+    ]);
+  pane.innerHTML = `
+    <div class="toolbar">
+      <span class="chip">worldtag → зоны</span>
+      <span class="muted" style="font-size:11px">зоны взяты из меток &lt;11&gt; в чате</span>
+      <span class="grow"></span>
+      <span class="chip">${rows.length}</span>
+    </div>
+    <div data-gridbox="worldtags"></div>`;
+  if (!rows.length) {
+    pane.querySelector<HTMLElement>('[data-gridbox="worldtags"]')!.innerHTML =
+      `<div class="empty"><b>Пока нет сопоставлений</b>Запустите tools\\worldtag_map.py на записях с метками &lt;11&gt;.</div>`;
+    return;
+  }
+  mountGrid(
+    pane,
+    "worldtags",
+    ["worldtag", "Тип", "Известные зоны", "Записи"],
+    rows,
+    { defaultWrap: true, noFilter: [0, 1] },
+  );
+}
+
 export async function renderResources(): Promise<PageResult> {
-  const [smileys, guildIcons, classIcons] = await Promise.all([
+  const [smileys, guildIcons, classIcons, worldTags] = await Promise.all([
     loadJson<Smiley[]>("/smileys.json", []),
     loadJson<Record<string, string[]>>("/guild_icons.json", {}),
     loadJson<Record<string, string>>("/class_icons.json", {}),
+    loadJson<Record<string, WorldTag>>("/worldtags.json", {}),
   ]);
   const sets = [...new Set(smileys.map((s) => s.set))].sort((a, b) => a - b);
   const atlases = Object.keys(ATLAS_TITLE);
@@ -221,6 +262,7 @@ export async function renderResources(): Promise<PageResult> {
           <div class="head"><span class="t">Ресурсы</span></div>
           <div class="row on" data-res="guilds"><div class="l1">Иконки гильдий из базы</div><div class="l2"><span>${Object.keys(guildIcons).length} кланов</span></div></div>
           <div class="row" data-res="catalog"><div class="l1">Каталог ID → имя</div><div class="l2"><span>elements.data</span></div></div>
+          <div class="row" data-res="worldtags"><div class="l1">Миры и локации</div><div class="l2"><span>${Object.keys(worldTags).length} миров</span></div></div>
           <div class="row" data-res="classes"><div class="l1">Иконки классов</div><div class="l2"><span>${Object.keys(classIcons).length}</span></div></div>
           ${atlases.map((k) => `<div class="row" data-res="atlas-${k}"><div class="l1">${ATLAS_TITLE[k]}</div><div class="l2"><span>цельный DDS-атлас</span></div></div>`).join("")}
           ${sets.map((n) => `<div class="row" data-res="set-${n}"><div class="l1">Смайлы · набор ${n}</div><div class="l2"><span>${smileys.filter((s) => s.set === n).length} шт.</span></div></div>`).join("")}
@@ -241,6 +283,8 @@ export async function renderResources(): Promise<PageResult> {
           classesPane(pane, classIcons);
         } else if (key === "catalog") {
           catalogPane(pane);
+        } else if (key === "worldtags") {
+          worldTagsPane(pane, worldTags);
         } else if (key.startsWith("atlas-")) {
           await fillAtlas(pane, key.slice(6));
         } else {

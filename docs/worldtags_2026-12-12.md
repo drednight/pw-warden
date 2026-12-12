@@ -57,6 +57,24 @@ worldtag;type;locations;recordings
 
 Полный CSV: [worldtags_2026-12-12.csv](worldtags_2026-12-12.csv).
 
+## Где смотреть в приложении
+
+«Игровые ресурсы» → **«Миры и локации»**. Таблица показывает:
+
+```text
+worldtag | Тип | Известные зоны | Записи
+```
+
+Данные берутся из `public/worldtags.json`. Обновить после новых записей:
+
+```powershell
+python tools\worldtag_map.py "Z:\Projects\pw-warden\Запись" --json "public\worldtags.json"
+```
+
+Сервер по worldtag пока не определяется: в данных есть только runtime-мир и
+зоны. Межсерверные локации и инстансы будут отдельными worldtag/типами, когда
+попадутся в записях.
+
 ## Конфиги сервера
 
 В `root\pwserver\gamed\gs.conf` есть секции `World_*` и `Instance_*`:
