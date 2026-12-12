@@ -105,11 +105,19 @@ pub struct TableData {
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Stone {
+    pub(crate) id: u32,
+    pub(crate) name: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct EquipmentItem {
     pub(crate) slot: u32,
     pub(crate) item: u32,
     pub(crate) durability: u32,
     pub(crate) max_durability: u32,
+    /// Камни в гнёздах с названиями из каталога.
+    pub(crate) stones: Vec<Stone>,
     /// Запись, из которой взята экипировка.
     pub(crate) session: String,
 }

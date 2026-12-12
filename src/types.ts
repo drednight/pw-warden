@@ -34,12 +34,21 @@ export interface TableData {
   rows: string[][];
 }
 
+/** Камень в гнезде предмета. */
+export interface Stone {
+  id: number;
+  name: string;
+}
+
 /** Предмет экипировки из карточки 30504. */
 export interface EquipmentItem {
   slot: number;
   item: number;
+  /** Прочность хранится в сотых долях: 28600 = 286.00. */
   durability: number;
   max_durability: number;
+  /** Камни в гнёздах с названиями из каталога. */
+  stones?: Stone[];
   /** Запись, из которой взята экипировка. */
   session: string;
 }

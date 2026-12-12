@@ -487,6 +487,8 @@ pub struct CardItem {
     pub id: u32,
     pub durability: u32,
     pub max_durability: u32,
+    /// ID камней в гнёздах (без повторов и нулей).
+    pub stones: Vec<u32>,
 }
 
 fn le16_at(b: &[u8], p: usize) -> Option<u16> {
@@ -541,11 +543,23 @@ pub fn card_items(b: &[u8]) -> Vec<CardItem> {
         {
             continue;
         }
+        // После имени владельца идут четыре поля камней (по 4 байта).
+        // В проверенных карточках они одинаковые; нули — пустые гнёзда.
+        let name_end = i + 4 + len;
+        let mut stones: Vec<u32> = Vec::new();
+        for k in 0..4 {
+            if let Some(v) = le32(b, name_end + 40 + k * 4) {
+                if v != 0 && !stones.contains(&v) {
+                    stones.push(v);
+                }
+            }
+        }
         let item = CardItem {
             slot,
             id,
             durability,
             max_durability,
+            stones,
         };
         if !out.contains(&item) {
             out.push(item);
@@ -585,6 +599,16 @@ fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table, items: &mut Table) {
                     item.max_durability.to_string(),
                     p.body,
                     4,
+                ),
+                cell_num(
+                    item.stones.first().copied().unwrap_or(0) as u64,
+                    item.stones
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                    p.body,
+                    0,
                 ),
             ],
             packet_offset: p.offset,
@@ -650,6 +674,7 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
             "ID предмета",
             "Прочность",
             "Макс. прочность",
+            "Камни",
         ],
     );
 
@@ -809,12 +834,18 @@ mod tests {
         for u in name {
             b.extend_from_slice(&u.to_le_bytes());
         }
+        // Четыре поля камней после имени.
+        b.extend_from_slice(&[0u8; 40]);
+        for _ in 0..4 {
+            b.extend_from_slice(&68156u32.to_le_bytes());
+        }
         let items = card_items(&b);
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].slot, 2);
         assert_eq!(items[0].id, 12345);
         assert_eq!(items[0].durability, 900);
         assert_eq!(items[0].max_durability, 1000);
+        assert_eq!(items[0].stones, vec![68156]);
         // Испорченная прочность отсеивается.
         b[40 - 8..40 - 4].copy_from_slice(&2000u32.to_le_bytes());
         assert!(card_items(&b).is_empty());

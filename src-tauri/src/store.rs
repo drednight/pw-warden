@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::{Character, EquipmentItem, Guild, TableData};
+use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -154,6 +154,15 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
         // Таблица card_items создаётся идемпотентно в основной схеме
         // (CREATE TABLE IF NOT EXISTS), отдельный ALTER не нужен.
         version = 4;
+    }
+    if version < 5 {
+        ensure_column(
+            conn,
+            "card_items",
+            "stones",
+            "ALTER TABLE card_items ADD COLUMN stones TEXT NOT NULL DEFAULT '';",
+        )?;
+        version = 5;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -487,6 +496,7 @@ impl Db {
                     item_id INTEGER NOT NULL DEFAULT 0,
                     durability INTEGER NOT NULL DEFAULT 0,
                     max_durability INTEGER NOT NULL DEFAULT 0,
+                    stones TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (session_id, character_id, slot)
                  );
                  CREATE INDEX IF NOT EXISTS card_items_character ON card_items(character_id);
@@ -1277,15 +1287,16 @@ impl Db {
                     continue;
                 }
                 tx.execute(
-                    "INSERT OR REPLACE INTO card_items(session_id,character_id,slot,item_id,durability,max_durability)
-                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    "INSERT OR REPLACE INTO card_items(session_id,character_id,slot,item_id,durability,max_durability,stones)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
                     params![
                         sid,
                         character_id,
                         text(r, col(&h, "Слот")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "ID предмета")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "Прочность")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "Макс. прочность")).parse::<i64>().unwrap_or(0)
+                        text(r, col(&h, "Макс. прочность")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Камни"))
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1421,12 +1432,22 @@ impl Db {
             }
         }
         // Экипировка из последней карточки 30504 каждого персонажа.
+        let stone_names: BTreeMap<u32, String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id,name FROM catalog_items WHERE section=36")
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
         let mut equipment: BTreeMap<u32, Vec<EquipmentItem>> = BTreeMap::new();
         {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT c.character_id,c.slot,c.item_id,c.durability,c.max_durability,s.name
+                    "SELECT c.character_id,c.slot,c.item_id,c.durability,c.max_durability,c.stones,s.name
                      FROM card_items c JOIN sessions s ON s.id=c.session_id
                      WHERE s.id = (
                        SELECT s2.id FROM card_items c2 JOIN sessions s2 ON s2.id=c2.session_id
@@ -1437,6 +1458,15 @@ impl Db {
                 .map_err(|e| e.to_string())?;
             let it = stmt
                 .query_map([], |r| {
+                    let stones: Vec<Stone> = r
+                        .get::<_, String>(5)?
+                        .split(';')
+                        .filter_map(|s| s.trim().parse::<u32>().ok())
+                        .map(|id| Stone {
+                            id,
+                            name: stone_names.get(&id).cloned().unwrap_or_default(),
+                        })
+                        .collect();
                     Ok((
                         r.get::<_, i64>(0)? as u32,
                         EquipmentItem {
@@ -1444,7 +1474,8 @@ impl Db {
                             item: r.get::<_, i64>(2)? as u32,
                             durability: r.get::<_, i64>(3)? as u32,
                             max_durability: r.get::<_, i64>(4)? as u32,
-                            session: r.get::<_, String>(5)?,
+                            stones,
+                            session: r.get::<_, String>(6)?,
                         },
                     ))
                 })
@@ -3068,6 +3099,8 @@ mod tests {
             "CREATE TABLE sessions (id INTEGER PRIMARY KEY, path TEXT);
              CREATE TABLE character_names (character_id INTEGER, nickname TEXT);
              CREATE TABLE guild_membership (character_id INTEGER, guild_id INTEGER);
+             CREATE TABLE card_items (session_id INTEGER, character_id INTEGER, slot INTEGER,
+                                      item_id INTEGER, durability INTEGER, max_durability INTEGER);
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -3168,8 +3201,16 @@ mod tests {
             .unwrap();
         db.conn
             .execute(
-                "INSERT INTO card_items(session_id,character_id,slot,item_id,durability,max_durability) VALUES
-                 (1,7,2,111,10,20),(2,7,3,222,30,40),(2,7,2,333,50,60)",
+                "INSERT INTO catalog_items(section,id,name) VALUES(36,68156,'Камень гор')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO card_items(session_id,character_id,slot,item_id,durability,max_durability,stones) VALUES
+                 (1,7,2,111,10,20,''),
+                 (2,7,3,222,30,40,''),
+                 (2,7,2,333,50,60,'68156')",
                 [],
             )
             .unwrap();
@@ -3180,6 +3221,9 @@ mod tests {
         assert_eq!(c.equipment[0].item, 333);
         assert_eq!(c.equipment[1].slot, 3);
         assert_eq!(c.equipment[0].session, "новая");
+        assert_eq!(c.equipment[0].stones.len(), 1);
+        assert_eq!(c.equipment[0].stones[0].id, 68156);
+        assert_eq!(c.equipment[0].stones[0].name, "Камень гор");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

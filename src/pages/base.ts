@@ -4,7 +4,7 @@ import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc } from "../util";
 
-const CARD_TABS = ["Личность", "Предметы", "Чат"] as const;
+const CARD_TABS = ["Личность", "Снаряжение", "Предметы", "Чат"] as const;
 
 const CLASS_COLOR: Record<string, string> = {
   Воин: "#f87171", Маг: "#a78bfa", Шаман: "#fb923c", Друид: "#4ade80",
@@ -282,19 +282,35 @@ function cardHtml(
        ${c.class_history.length ? `<div class="row"><span>Предыдущие классы</span><b>${c.class_history.map(esc).join("; ")}</b></div>` : ""}
        ${c.prev_nicks.length ? `<div class="row"><span>Предыдущие ники</span><b>${c.prev_nicks.map(esc).join("; ")}</b></div>` : ""}
      </div>`,
-    c.equipment?.length
-      ? `<div class="mini"><div class="t">Экипировка · ${esc(c.equipment[0].session)}</div>
-          ${c.equipment
-            .map(
-              (e) =>
-                `<div class="row"><span>Слот ${e.slot}</span><b>ID ${e.item} · прочность ${e.durability}/${e.max_durability}</b></div>`,
-            )
-            .join("")}
-        </div>
-        <div class="muted" style="font-size:11px;margin-top:6px">Из карточки 30504. Названия предметов пока не сопоставлены.</div>`
-      : `<div class="empty" style="padding:18px"><b>Экипировки нет</b><span class="muted" style="font-size:12px">В записях не было карточки 30504 этого персонажа.</span></div>`,
+    (() => {
+      const list = c.equipment ?? [];
+      if (!list.length) {
+        return `<div class="empty" style="padding:18px"><b>Экипировки нет</b><span class="muted" style="font-size:12px">В записях не было карточки 30504 этого персонажа.</span></div>`;
+      }
+      return `<div class="equip-head">Экипировка · ${esc(list[0].session)}</div>
+        <div class="equip-grid">${list
+          .map((e) => {
+            // Прочность на проводе в сотых: 28600 = 286.00.
+            const dur = `${(e.durability / 100).toFixed(2)}/${(e.max_durability / 100).toFixed(2)}`;
+            const pct = e.max_durability ? Math.round((100 * e.durability) / e.max_durability) : 0;
+            const stones = e.stones ?? [];
+            return `<div class="equip-cell">
+              <div class="equip-icon" title="Слот ${e.slot}">${e.slot}</div>
+              <div class="equip-body">
+                <div class="equip-title">ID ${e.item}</div>
+                <div class="equip-dur"><span class="muted">прочность</span> ${dur} <span class="muted">(${pct}%)</span></div>
+                ${stones.length ? `<div class="equip-stones">${stones
+                  .map((s) => `<span class="stone" title="${esc(s.name)} (${s.id})">${esc(s.name || "#" + s.id)}</span>`)
+                  .join("")}</div>` : ""}
+              </div>
+            </div>`;
+          })
+          .join("")}</div>
+        <div class="muted" style="font-size:11px;margin-top:6px">Из карточки 30504. Иконки предметов и названия пока не сопоставлены: в записи есть ID, прочность и камни.</div>`;
+    })(),
+    `<div class="empty" style="padding:18px"><b>Предметы</b><span class="muted" style="font-size:12px">Инвентарь появится, когда ядро будет его разбирать.</span></div>`,
     chat && chat.rows.length
-      ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
+      ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[7] ?? r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
       : `<div class="muted" style="font-size:12px">Реплик этого игрока в записях нет.</div>`,
   ];
   return `
