@@ -104,6 +104,16 @@ pub struct TableData {
     pub(crate) rows: Vec<Vec<String>>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct EquipmentItem {
+    pub(crate) slot: u32,
+    pub(crate) item: u32,
+    pub(crate) durability: u32,
+    pub(crate) max_durability: u32,
+    /// Запись, из которой взята экипировка.
+    pub(crate) session: String,
+}
+
 #[derive(Serialize, Default)]
 pub struct Character {
     pub(crate) id: u32,
@@ -120,6 +130,8 @@ pub struct Character {
     pub(crate) class_history: Vec<String>,
     /// Гильдии, в которых персонаж встречался (ID и название).
     pub(crate) clan_history: Vec<String>,
+    /// Экипировка из последней карточки 30504.
+    pub(crate) equipment: Vec<EquipmentItem>,
 }
 
 #[derive(Serialize)]

@@ -282,7 +282,17 @@ function cardHtml(
        ${c.class_history.length ? `<div class="row"><span>Предыдущие классы</span><b>${c.class_history.map(esc).join("; ")}</b></div>` : ""}
        ${c.prev_nicks.length ? `<div class="row"><span>Предыдущие ники</span><b>${c.prev_nicks.map(esc).join("; ")}</b></div>` : ""}
      </div>`,
-    `<div class="empty" style="padding:18px"><b>Предметы</b><span class="muted" style="font-size:12px">Здесь появятся предметы персонажа, когда ядро будет отдавать инвентарь.</span></div>`,
+    c.equipment?.length
+      ? `<div class="mini"><div class="t">Экипировка · ${esc(c.equipment[0].session)}</div>
+          ${c.equipment
+            .map(
+              (e) =>
+                `<div class="row"><span>Слот ${e.slot}</span><b>ID ${e.item} · прочность ${e.durability}/${e.max_durability}</b></div>`,
+            )
+            .join("")}
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:6px">Из карточки 30504. Названия предметов пока не сопоставлены.</div>`
+      : `<div class="empty" style="padding:18px"><b>Экипировки нет</b><span class="muted" style="font-size:12px">В записях не было карточки 30504 этого персонажа.</span></div>`,
     chat && chat.rows.length
       ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
       : `<div class="muted" style="font-size:12px">Реплик этого игрока в записях нет.</div>`,

@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::{Character, Guild, TableData};
+use crate::{Character, EquipmentItem, Guild, TableData};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -149,6 +149,11 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
             ensure_column(conn, table, column, ddl)?;
         }
         version = 3;
+    }
+    if version < 4 {
+        // Таблица card_items создаётся идемпотентно в основной схеме
+        // (CREATE TABLE IF NOT EXISTS), отдельный ALTER не нужен.
+        version = 4;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -475,6 +480,16 @@ impl Db {
                     direction INTEGER NOT NULL DEFAULT 2,
                     packet INTEGER NOT NULL DEFAULT 0
                  );
+                 CREATE TABLE IF NOT EXISTS card_items (
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    character_id INTEGER NOT NULL,
+                    slot INTEGER NOT NULL DEFAULT 0,
+                    item_id INTEGER NOT NULL DEFAULT 0,
+                    durability INTEGER NOT NULL DEFAULT 0,
+                    max_durability INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, character_id, slot)
+                 );
+                 CREATE INDEX IF NOT EXISTS card_items_character ON card_items(character_id);
                  CREATE TABLE IF NOT EXISTS catalog_items (
                     section INTEGER NOT NULL DEFAULT 0,
                     id INTEGER NOT NULL,
@@ -613,6 +628,7 @@ impl Db {
             .execute_batch(
                 "DELETE FROM observations;
                  DELETE FROM chat_messages;
+                 DELETE FROM card_items;
                  DELETE FROM clan_members;
                  DELETE FROM guild_membership;
                  DELETE FROM guild_events;
@@ -1254,6 +1270,28 @@ impl Db {
             }
         }
 
+        if let Some((h, rows)) = read_table(&tables.join("card_items.csv")) {
+            for r in &rows {
+                let character_id = text(r, col(&h, "id")).parse::<i64>().unwrap_or(0);
+                if character_id == 0 {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO card_items(session_id,character_id,slot,item_id,durability,max_durability)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        sid,
+                        character_id,
+                        text(r, col(&h, "Слот")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "ID предмета")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Прочность")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "Макс. прочность")).parse::<i64>().unwrap_or(0)
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1382,6 +1420,39 @@ impl Db {
                 }
             }
         }
+        // Экипировка из последней карточки 30504 каждого персонажа.
+        let mut equipment: BTreeMap<u32, Vec<EquipmentItem>> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT c.character_id,c.slot,c.item_id,c.durability,c.max_durability,s.name
+                     FROM card_items c JOIN sessions s ON s.id=c.session_id
+                     WHERE s.id = (
+                       SELECT s2.id FROM card_items c2 JOIN sessions s2 ON s2.id=c2.session_id
+                       WHERE c2.character_id=c.character_id
+                       ORDER BY s2.started_at DESC, s2.id DESC LIMIT 1)
+                     ORDER BY c.character_id,c.slot",
+                )
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        EquipmentItem {
+                            slot: r.get::<_, i64>(1)? as u32,
+                            item: r.get::<_, i64>(2)? as u32,
+                            durability: r.get::<_, i64>(3)? as u32,
+                            max_durability: r.get::<_, i64>(4)? as u32,
+                            session: r.get::<_, String>(5)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (id, item) in it.flatten() {
+                equipment.entry(id).or_default().push(item);
+            }
+        }
         let mut overrides: BTreeMap<(u32, String), String> = BTreeMap::new();
         {
             let mut stmt = self
@@ -1420,6 +1491,7 @@ impl Db {
                     prev_nicks: Vec::new(),
                     class_history: Vec::new(),
                     clan_history: Vec::new(),
+                    equipment: Vec::new(),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1512,6 +1584,7 @@ impl Db {
                     hist_value(&name, seen)
                 })
                 .collect();
+            c.equipment = equipment.get(&c.id).cloned().unwrap_or_default();
             out.push(c);
         }
         Ok(out)
@@ -3072,6 +3145,43 @@ mod tests {
         db.rebuild_without_excluded().unwrap();
         let after = rebuild_fingerprint(&db);
         assert_eq!(before, after, "пересборка не идемпотентна");
+    }
+
+    #[test]
+    fn card_items_reach_character() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-equip-{}-{}",
+            std::process::id(),
+            now_iso()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO sessions(id,path,name,started_at) VALUES
+                 (1,'/a','старая',100),(2,'/b','новая',200)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute("INSERT INTO characters(id,nickname) VALUES(7,'Тест')", [])
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO card_items(session_id,character_id,slot,item_id,durability,max_durability) VALUES
+                 (1,7,2,111,10,20),(2,7,3,222,30,40),(2,7,2,333,50,60)",
+                [],
+            )
+            .unwrap();
+        let chars = db.characters().unwrap();
+        let c = chars.iter().find(|c| c.id == 7).unwrap();
+        assert_eq!(c.equipment.len(), 2, "берётся только последняя запись");
+        assert_eq!(c.equipment[0].slot, 2);
+        assert_eq!(c.equipment[0].item, 333);
+        assert_eq!(c.equipment[1].slot, 3);
+        assert_eq!(c.equipment[0].session, "новая");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

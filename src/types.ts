@@ -34,6 +34,16 @@ export interface TableData {
   rows: string[][];
 }
 
+/** Предмет экипировки из карточки 30504. */
+export interface EquipmentItem {
+  slot: number;
+  item: number;
+  durability: number;
+  max_durability: number;
+  /** Запись, из которой взята экипировка. */
+  session: string;
+}
+
 export interface Character {
   id: number;
   nick: string;
@@ -49,6 +59,8 @@ export interface Character {
   class_history: string[];
   /** Гильдии, в которых персонаж встречался: «Название (ID) · дата». */
   clan_history: string[];
+  /** Экипировка из последней карточки 30504. */
+  equipment?: EquipmentItem[];
 }
 
 export interface Guild {
