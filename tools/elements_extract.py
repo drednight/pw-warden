@@ -56,11 +56,14 @@ class Bits:
         return ok
 
 
-def mppc_decode(packed: bytes) -> bytes:
-    """Распаковать один поток MPPC до конца (длина результата неизвестна заранее)."""
+def mppc_decode_into(out: bytearray, packed: bytes) -> None:
+    """Распаковать поток MPPC, дописав в `out`.
+
+    Секции elements.data сжаты как последовательность потоков одной записи
+    за другой, но история MPPC не сбрасывается между записями. Поэтому
+    декодировать записи по отдельности нельзя: нужно передавать общий буфер.
+    """
     bits = Bits(packed)
-    out = bytearray()
-    hist = 0
     while bits.remaining > 0:
         if bits.remaining <= 31 and bits.rest_zero():
             break
@@ -82,7 +85,6 @@ def mppc_decode(packed: bytes) -> bytes:
             dist = bits.read(6)
         if dist == 0:
             bits.align()
-            hist = len(out)
             continue
         ones = 0
         while bits.read(1) != 0:
@@ -90,10 +92,16 @@ def mppc_decode(packed: bytes) -> bytes:
             if ones > 11:
                 raise ValueError("неверный префикс длины MPPC")
         length = 3 if ones == 0 else (1 << (ones + 1)) + bits.read(ones + 1)
-        if dist > 8191 or dist > len(out) - hist:
+        if dist > 8191 or dist > len(out):
             raise ValueError(f"ссылка MPPC вне истории: {dist} при {len(out)}")
         for _ in range(length):
             out.append(out[-dist])
+
+
+def mppc_decode(packed: bytes) -> bytes:
+    """Распаковать один самостоятельный поток MPPC до конца."""
+    out = bytearray()
+    mppc_decode_into(out, packed)
     return bytes(out)
 
 
@@ -165,13 +173,17 @@ def main() -> int:
         if only is not None and t not in only:
             continue
         off = 0
+        # История MPPC общая для всех записей секции.
+        decoded = bytearray()
         for rid, csize in recs:
             chunk = block[off:off + csize]
             off += csize
+            start = len(decoded)
             try:
-                raw = mppc_decode(chunk)
+                mppc_decode_into(decoded, chunk)
             except ValueError:
                 continue
+            raw = bytes(decoded[start:])
             names = utf16_strings(raw)
             if names:
                 rows.append((t, rid, len(raw), names[0]))
