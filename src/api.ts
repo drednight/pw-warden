@@ -578,6 +578,8 @@ export interface CaptureStatus {
   pcap: string;
   packets: number;
   bytes: number;
+  /** Пакеты посторонних программ, которые не пишутся в pcap. */
+  skipped: number;
   seconds: number;
   /** 1 — рукопожатие поймано, 0 — нет. */
   handshakes: number;
@@ -587,7 +589,7 @@ export interface CaptureStatus {
 
 /** Текущее состояние записи. */
 export async function captureStatus(): Promise<CaptureStatus> {
-  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, seconds: 0, handshakes: 0, keys: 0 };
+  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, skipped: 0, seconds: 0, handshakes: 0, keys: 0 };
   return invoke<CaptureStatus>("capture_status");
 }
 

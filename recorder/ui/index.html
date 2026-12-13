@@ -173,7 +173,8 @@
         const s = await invoke("capture_status");
         if (s.running) {
           $("nums").textContent =
-            s.packets.toLocaleString("ru-RU") + " пакетов · " + fmtBytes(s.bytes) + " · " + fmtTime(s.seconds);
+            s.packets.toLocaleString("ru-RU") + " пакетов · " + fmtBytes(s.bytes) + " · " + fmtTime(s.seconds) +
+            (s.skipped > 0 ? " · отфильтровано " + s.skipped.toLocaleString("ru-RU") : "");
           $("path").textContent = s.folder;
           $("lamp-hs").className = s.handshakes > 0 ? "ok" : "";
           $("lamp-keys").className = s.keys > 0 ? "ok" : "";

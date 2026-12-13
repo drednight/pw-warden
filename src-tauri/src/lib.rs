@@ -1363,6 +1363,8 @@ struct CaptureHandle {
     pcap: PathBuf,
     packets: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    /// Сколько пакетов отброшено фильтром чужих протоколов/портов.
+    skipped: Arc<AtomicU64>,
     started: Instant,
     live: Arc<Mutex<LiveKeys>>,
 }
@@ -1374,6 +1376,8 @@ struct CaptureStatus {
     pcap: String,
     packets: u64,
     bytes: u64,
+    /// Пакеты посторонних программ, которые не записываются.
+    skipped: u64,
     seconds: f64,
     handshakes: usize,
     keys: usize,
@@ -1758,6 +1762,7 @@ fn start_capture(
     let stop = Arc::new(AtomicBool::new(false));
     let packets = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
+    let skipped = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
     let mut threads = Vec::new();
     for mut cap in caps {
@@ -1765,11 +1770,18 @@ fn start_capture(
         let stop = stop.clone();
         let packets = packets.clone();
         let bytes = bytes.clone();
+        let skipped = skipped.clone();
         threads.push(std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
             while !stop.load(Ordering::SeqCst) {
                 match cap.recv(&mut buf) {
                     Ok(Some(n)) => {
+                        // SIO_RCVALL видит весь трафик адаптера. Пишем только
+                        // игру, иначе запись за день вырастает на гигабайты.
+                        if !pwcap::capture::is_game_packet(&buf[..n]) {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         packets.fetch_add(1, Ordering::Relaxed);
                         bytes.fetch_add(n as u64, Ordering::Relaxed);
                         if let Ok(mut w) = writer.lock() {
@@ -1789,6 +1801,7 @@ fn start_capture(
         pcap: pcap.clone(),
         packets,
         bytes,
+        skipped,
         started,
         live: Arc::new(Mutex::new(LiveKeys {
             keys: 0,
@@ -1888,6 +1901,7 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             pcap: h.pcap.display().to_string(),
             packets: h.packets.load(Ordering::Relaxed),
             bytes: h.bytes.load(Ordering::Relaxed),
+            skipped: h.skipped.load(Ordering::Relaxed),
             seconds: h.started.elapsed().as_secs_f64(),
             handshakes: if keys > 0 { 1 } else { 0 },
             keys,
@@ -1898,6 +1912,7 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             pcap: String::new(),
             packets: 0,
             bytes: 0,
+            skipped: 0,
             seconds: 0.0,
             handshakes: 0,
             keys: 0,

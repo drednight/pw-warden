@@ -85,6 +85,43 @@ impl Firewall {
 /// Выставляется обработчиком Ctrl+C.
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
+/// TCP-порт игрового сервера Perfect World.
+///
+/// Raw-сокет с `SIO_RCVALL` отдаёт **весь** IPv4-трафик адаптера: браузер,
+/// Discord, обновления, облака. Без фильтра запись за день вырастает до
+/// гигабайт и почти целиком состоит из посторонних данных. Для расшифровки
+/// нужен только TCP-поток игры, он всегда идёт через этот порт.
+pub const GAME_PORT: u16 = 29000;
+
+/// Относится ли сырой IPv4-пакет (linktype RAW, без Ethernet-заголовка)
+/// к TCP-потоку игры. Всё остальное записывать не нужно.
+pub fn is_game_packet(pkt: &[u8]) -> bool {
+    matches!(tcp_ports(pkt), Some((sp, dp)) if sp == GAME_PORT || dp == GAME_PORT)
+}
+
+/// Порты TCP-пакета. `None` — это не IPv4/TCP или пакет обрезан.
+fn tcp_ports(pkt: &[u8]) -> Option<(u16, u16)> {
+    if pkt.len() < 20 || pkt[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 4 {
+        return None;
+    }
+    // Ненулевое смещение — не первый фрагмент: TCP-заголовка и портов в нём нет.
+    let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+    if frag & 0x1fff != 0 {
+        return None;
+    }
+    if pkt[9] != 6 {
+        // Не TCP (UDP, ICMP, служебные протоколы).
+        return None;
+    }
+    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    Some((sport, dport))
+}
+
 /// Адрес интерфейса, через который идёт трафик наружу (пакеты не отправляются).
 pub fn default_route_ip() -> Option<[u8; 4]> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -508,6 +545,58 @@ mod tests {
         // Готовое правило — тоже с пояснением, что входящие кадры доходят.
         assert!(Firewall::Ready.hint().contains("входящие"));
         assert!(Firewall::Unknown.hint().contains("захват"));
+    }
+
+    fn ipv4_tcp(sport: u16, dport: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45; // IPv4, IHL = 5
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[8] = 64; // TTL
+        p[9] = 6; // TCP
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[92, 38, 244, 101]);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn keeps_only_game_tcp() {
+        assert!(is_game_packet(&ipv4_tcp(50000, GAME_PORT)));
+        assert!(is_game_packet(&ipv4_tcp(GAME_PORT, 50000)));
+
+        // Браузер, Discord и прочий фон в запись не попадают.
+        assert!(!is_game_packet(&ipv4_tcp(50000, 443)));
+        assert!(!is_game_packet(&ipv4_tcp(80, 50000)));
+    }
+
+    #[test]
+    fn ignores_non_tcp_and_broken_packets() {
+        // UDP на том же порту — не игра.
+        let mut udp = ipv4_tcp(50000, GAME_PORT);
+        udp[9] = 17;
+        assert!(!is_game_packet(&udp));
+
+        // Не первый фрагмент: портов в нём нет.
+        let mut frag = ipv4_tcp(50000, GAME_PORT);
+        frag[7] = 0x01;
+        assert!(!is_game_packet(&frag));
+
+        // Обрезанные и чужие версии IP.
+        assert!(!is_game_packet(&[]));
+        assert!(!is_game_packet(&[0x45, 0, 0]));
+        assert!(!is_game_packet(&[0x60; 40]));
+    }
+
+    #[test]
+    fn understands_ip_options() {
+        // IHL = 6: после IP-заголовка идут 4 байта опций.
+        let mut p = ipv4_tcp(50000, GAME_PORT);
+        p[0] = 0x46;
+        p[20..24].copy_from_slice(&[1, 1, 0, 0]);
+        p[24..26].copy_from_slice(&50000u16.to_be_bytes());
+        p[26..28].copy_from_slice(&GAME_PORT.to_be_bytes());
+        assert!(is_game_packet(&p));
     }
 
     #[test]

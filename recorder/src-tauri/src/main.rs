@@ -31,6 +31,8 @@ struct CaptureHandle {
     nick: String,
     packets: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    /// Пакеты посторонних программ, отброшенные фильтром.
+    skipped: Arc<AtomicU64>,
     started: Instant,
     live: Arc<Mutex<LiveKeys>>,
 }
@@ -42,6 +44,7 @@ struct Status {
     running: bool,
     packets: u64,
     bytes: u64,
+    skipped: u64,
     seconds: f64,
     folder: String,
     nick: String,
@@ -231,6 +234,7 @@ fn start_capture(
     let stop = Arc::new(AtomicBool::new(false));
     let packets = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
+    let skipped = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
 
     pwcap::capture::refresh_firewall_rule();
@@ -258,11 +262,19 @@ fn start_capture(
         let stop = stop.clone();
         let packets = packets.clone();
         let bytes = bytes.clone();
+        let skipped = skipped.clone();
         threads.push(std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
             while !stop.load(Ordering::SeqCst) {
                 match cap.recv(&mut buf) {
                     Ok(Some(n)) => {
+                        // SIO_RCVALL видит весь трафик адаптера: браузер, Discord,
+                        // обновления. В pcap пишем только TCP-поток игры, иначе
+                        // запись за день вырастает до гигабайт.
+                        if !pwcap::capture::is_game_packet(&buf[..n]) {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         packets.fetch_add(1, Ordering::Relaxed);
                         bytes.fetch_add(n as u64, Ordering::Relaxed);
                         if let Ok(mut w) = writer.lock() {
@@ -284,6 +296,7 @@ fn start_capture(
         nick: nick.clone(),
         packets,
         bytes,
+        skipped,
         started,
         live: Arc::new(Mutex::new(LiveKeys {
             keys: 0,
@@ -326,13 +339,14 @@ fn finish(app: &tauri::AppHandle, h: CaptureHandle) -> Result<StopInfo, String> 
         "Ключи выведены из рукопожатия и лежат в ключи.txt.\n"
     };
     let info = format!(
-        "PW Warden Recorder\nНик: {}\nНачало: {}\nДлительность: {} мин {} с\nПакетов: {}\nБайт: {}\n{}\nФайлы для отправки: запись.pcap, ключи.txt, session_start.txt, описание.txt\n",
+        "PW Warden Recorder\nНик: {}\nНачало: {}\nДлительность: {} мин {} с\nПакетов игры: {}\nБайт игры: {}\nОтфильтровано посторонних пакетов: {}\n{}\nФайлы для отправки: запись.pcap, ключи.txt, session_start.txt, описание.txt\n",
         h.nick,
         h.folder.file_name().unwrap_or_default().to_string_lossy(),
         seconds / 60,
         seconds % 60,
         h.packets.load(Ordering::Relaxed),
         h.bytes.load(Ordering::Relaxed),
+        h.skipped.load(Ordering::Relaxed),
         note,
     );
     std::fs::write(h.folder.join("описание.txt"), info).map_err(|e| e.to_string())?;
@@ -378,6 +392,7 @@ fn capture_status(state: State<CaptureState>) -> Result<Status, String> {
                 running: true,
                 packets: h.packets.load(Ordering::Relaxed),
                 bytes: h.bytes.load(Ordering::Relaxed),
+                skipped: h.skipped.load(Ordering::Relaxed),
                 seconds: h.started.elapsed().as_secs_f64(),
                 folder: h.folder.display().to_string(),
                 nick: h.nick.clone(),
@@ -389,6 +404,7 @@ fn capture_status(state: State<CaptureState>) -> Result<Status, String> {
             running: false,
             packets: 0,
             bytes: 0,
+            skipped: 0,
             seconds: 0.0,
             folder: String::new(),
             nick: String::new(),

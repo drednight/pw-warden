@@ -59,7 +59,8 @@ export function renderCapture(): PageResult {
           const hsText = root.querySelector<HTMLElement>("#cap-hs");
           const keysText = root.querySelector<HTMLElement>("#cap-keys");
           if (st.running) {
-            statusEl.textContent = `● запись: ${st.packets} пакетов · ${(st.bytes / 1024 / 1024).toFixed(1)} МБ · ${Math.floor(st.seconds)} с`;
+            const skipped = st.skipped > 0 ? ` · отфильтровано ${st.skipped}` : "";
+            statusEl.textContent = `● запись: ${st.packets} пакетов · ${(st.bytes / 1024 / 1024).toFixed(1)} МБ · ${Math.floor(st.seconds)} с${skipped}`;
             statusEl.className = "ok-text";
           } else {
             statusEl.textContent = "запись не идёт";
