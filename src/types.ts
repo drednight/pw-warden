@@ -273,6 +273,8 @@ export interface GvgDragon {
   n: number;
   title: string;
   name: string;
+  /** WID дракона: по нему ищутся позиции на карте. */
+  mob: number;
   event: string;
   date: string;
   start: string;
@@ -346,6 +348,34 @@ export interface GvgReport {
   session: string;
   events: GvgEvent[];
   summary: GvgSummary;
+  note: string;
+}
+
+export interface GvgMapCell {
+  x: number;
+  z: number;
+  n: number;
+}
+
+export interface GvgMapTrack {
+  id: number;
+  nick: string;
+  guild: string;
+  kind: string;
+  /** [время Unix, X, Z] */
+  points: [number, number, number][];
+}
+
+export interface GvgMap {
+  min_x: number;
+  max_x: number;
+  min_z: number;
+  max_z: number;
+  heat: GvgMapCell[];
+  tracks: GvgMapTrack[];
+  dragons: GvgMapTrack[];
+  players: number;
+  points: number;
   note: string;
 }
 

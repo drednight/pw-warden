@@ -10,7 +10,7 @@
 //! Кланы определяются по базе; неизвестные остаются «неизвестно», а не
 //! приписываются второй стороне.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +84,8 @@ pub struct GvgDragon {
     pub n: usize,
     pub title: String,
     pub name: String,
+    /// WID цели-дракона: по нему находятся позиции на карте.
+    pub mob: u32,
     pub event: String,
     pub date: String,
     pub start: String,
@@ -183,6 +185,190 @@ pub struct GvgReport {
     pub events: Vec<GvgEvent>,
     pub summary: GvgSummary,
     pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MapCell {
+    pub x: u16,
+    pub z: u16,
+    pub n: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MapTrack {
+    pub id: u32,
+    pub nick: String,
+    pub guild: String,
+    pub kind: String,
+    /// [время Unix, X, Z]
+    pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgMap {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+    pub heat: Vec<MapCell>,
+    pub tracks: Vec<MapTrack>,
+    pub dragons: Vec<MapTrack>,
+    pub players: usize,
+    pub points: usize,
+    pub note: String,
+}
+
+/// Карта ГВГ: тепловая сетка и треки игроков/драконов из `positions`.
+pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> {
+    let conn = db.connection();
+    let sid: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE path=?1",
+            params![session_path],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
+    let report = build(db, session_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.character_id,p.x,p.z,p.time,
+                    COALESCE(c.nickname,''),COALESCE(g.name,'')
+             FROM positions p
+             LEFT JOIN characters c ON c.id=p.character_id
+             LEFT JOIN guilds g ON g.id=c.guild_id
+             WHERE p.session_id=?1 AND p.time IS NOT NULL
+             ORDER BY p.time",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut by_id: BTreeMap<u32, (String, String, Vec<[f64; 3]>)> = BTreeMap::new();
+    let mut xs: Vec<f32> = Vec::new();
+    let mut zs: Vec<f32> = Vec::new();
+    let it = stmt
+        .query_map(params![sid], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u32,
+                r.get::<_, f64>(1)? as f32,
+                r.get::<_, f64>(2)? as f32,
+                r.get::<_, f64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut total = 0usize;
+    for row in it {
+        let (id, x, z, t, nick, guild) = row.map_err(|e| e.to_string())?;
+        if !in_period(t, period) {
+            continue;
+        }
+        xs.push(x);
+        zs.push(z);
+        total += 1;
+        by_id
+            .entry(id)
+            .or_insert_with(|| (nick, guild, Vec::new()))
+            .2
+            .push([t, x as f64, z as f64]);
+    }
+    if xs.is_empty() {
+        return Ok(GvgMap {
+            min_x: 0.0,
+            max_x: 1.0,
+            min_z: 0.0,
+            max_z: 1.0,
+            heat: Vec::new(),
+            tracks: Vec::new(),
+            dragons: Vec::new(),
+            players: 0,
+            points: 0,
+            note: "в записи нет позиций за выбранный период".into(),
+        });
+    }
+    let min_x = xs.iter().cloned().fold(f32::INFINITY, f32::min);
+    let max_x = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let min_z = zs.iter().cloned().fold(f32::INFINITY, f32::min);
+    let max_z = zs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let span_x = (max_x - min_x).max(1.0);
+    let span_z = (max_z - min_z).max(1.0);
+
+    // Сетка 96×72: этого достаточно для тепловой карты и не грузит UI.
+    let (gw, gh) = (96u16, 72u16);
+    let mut heat: BTreeMap<(u16, u16), u32> = BTreeMap::new();
+    for (_, _, pts) in by_id.values() {
+        for p in pts {
+            let gx = (((p[1] as f32 - min_x) / span_x) * (gw - 1) as f32).round() as u16;
+            let gz = (((p[2] as f32 - min_z) / span_z) * (gh - 1) as f32).round() as u16;
+            *heat.entry((gx, gz)).or_default() += 1;
+        }
+    }
+    let heat = heat
+        .into_iter()
+        .map(|((x, z), n)| MapCell { x, z, n })
+        .collect();
+
+    let mut dragon_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut dragons = Vec::new();
+    for d in report.events.iter().flat_map(|e| e.dragons.iter()) {
+        if d.mob == 0 || !dragon_ids.insert(d.mob) {
+            continue;
+        }
+        if let Some((_, _, pts)) = by_id.get(&d.mob) {
+            dragons.push(MapTrack {
+                id: d.mob,
+                nick: d.name.clone(),
+                guild: String::new(),
+                kind: "dragon".into(),
+                points: downsample(pts),
+            });
+        }
+    }
+
+    let mut tracks = Vec::new();
+    for (id, (nick, guild, pts)) in by_id {
+        if dragon_ids.contains(&id) || is_nonplayer(id) {
+            continue;
+        }
+        tracks.push(MapTrack {
+            id,
+            nick: if nick.is_empty() { format!("id {id}") } else { nick },
+            guild,
+            kind: "player".into(),
+            points: downsample(&pts),
+        });
+    }
+    let players = tracks.len();
+    let dragon_count = dragons.len();
+    tracks.sort_by(|a, b| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()));
+    Ok(GvgMap {
+        min_x,
+        max_x,
+        min_z,
+        max_z,
+        heat,
+        tracks,
+        dragons,
+        players,
+        points: total,
+        note: format!(
+            "Точек: {total}; игроков: {players}; драконов: {dragon_count}."
+        ),
+    })
+}
+
+/// Не больше ~240 точек на трек: карте не нужна каждая сетевая точка.
+fn downsample(points: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    if points.len() <= 240 {
+        return points.to_vec();
+    }
+    let mut out = Vec::with_capacity(240);
+    let step = points.len() as f64 / 239.0;
+    for i in 0..239 {
+        out.push(points[(i as f64 * step) as usize]);
+    }
+    out.push(*points.last().unwrap());
+    out
 }
 
 /// Собрать отчёт по нескольким записям без двойного счёта.
@@ -1113,6 +1299,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             n,
             title: format!("Дракон {n} ({name})"),
             name,
+            mob: *mob,
             event: msk_event(first),
             date: msk_date(first),
             start: msk_time(first),
@@ -3076,6 +3263,7 @@ mod tests {
             n: 0,
             title: String::new(),
             name: name.to_string(),
+            mob: 0,
             event: "20:00".to_string(),
             date: "13.12.2026".to_string(),
             start: start.to_string(),

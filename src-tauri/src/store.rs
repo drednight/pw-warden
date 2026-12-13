@@ -105,9 +105,23 @@ fn change_value(conn: &Connection, entity: &str, field: &str, value: &str) -> St
 }
 
 fn dir_modified(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
+    // Важно смотреть самый новый файл, а не mtime папки: переразбор
+    // перезаписывает positions.csv/damage.csv, но сама папка не меняется.
+    fn newest(p: &Path) -> Option<std::time::SystemTime> {
+        let meta = std::fs::metadata(p).ok()?;
+        let own = meta.modified().ok();
+        if !meta.is_dir() {
+            return own;
+        }
+        let mut best = own;
+        for e in std::fs::read_dir(p).ok()?.flatten() {
+            if let Some(t) = newest(&e.path()) {
+                best = Some(best.map_or(t, |b| b.max(t)));
+            }
+        }
+        best
+    }
+    newest(path)
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)

@@ -1,7 +1,7 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime, num } from "../util";
 
@@ -12,6 +12,7 @@ const VIEWS = [
   ["chat", "✉", "Чат"],
   ["damage", "⚔", "Бой"],
   ["gvg", "♞", "Драконы ГВГ"],
+  ["gvg_map", "⌖", "Карта ГВГ"],
   ["gvg_focus", "☄", "ГВГ · по игроку"],
   ["gvg_all", "♛", "Всё ГВГ"],
   ["zone", "◎", "Монитор зоны"],
@@ -56,6 +57,11 @@ interface State {
   myNick: string;
   gvg?: GvgReport;
   gvgRec?: string;
+  mapData?: GvgMap;
+  mapKey?: string;
+  mapPeriod?: string;
+  mapPlayer?: number;
+  redraw?: () => Promise<void>;
   gvgAll?: GvgHistory;
   gvgAllKey?: string;
   focusData?: GvgFocus;
@@ -126,6 +132,7 @@ export async function renderAnalysis(): Promise<PageResult> {
         });
         await drawView(root, state);
       };
+      state.redraw = draw;
       let autoTimer: number | undefined;
       const stopAuto = () => {
         if (autoTimer !== undefined) {
@@ -840,6 +847,8 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
     await drawDamage(s, list, pane, insp);
   } else if (s.view === "gvg") {
     await drawGvg(s, rec, list, pane, insp);
+  } else if (s.view === "gvg_map") {
+    await drawMap(s, rec, list, pane, insp);
   } else if (s.view === "gvg_focus") {
     await drawGvgFocus(root, s, rec, list, pane, insp);
   } else if (s.view === "cats") {
@@ -1821,6 +1830,303 @@ async function drawCats(
   pane.innerHTML = `<div class="card" style="margin:0"><div class="hd"><span class="t">Владение катами</span></div>
     <div class="empty"><b>Пока пусто</b>Информации о катах в записях ещё нет: раздел зарезервирован.</div></div>`;
   insp.innerHTML = `<h3>Владение катами</h3><div class="muted" style="font-size:12px">Появится, когда будет разобран соответствующий пакет.</div>`;
+}
+
+async function drawMap(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  const period = s.mapPeriod ?? "";
+  const key = `${rec.path}|${period}`;
+  if (!s.mapData || s.mapKey !== key) {
+    s.mapData = await gvgMap(rec.path, period);
+    s.mapKey = key;
+    s.mapPlayer = undefined;
+  }
+  const m = s.mapData;
+  if (!m.points) {
+    pane.innerHTML = `<div class="empty"><b>Позиций нет</b>${esc(m.note || "В записи нет координат X/Z.")}</div>`;
+    insp.innerHTML = `<h3>Карта ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
+    return;
+  }
+  const selected = m.tracks.find((t) => t.id === s.mapPlayer);
+  const dist = selected ? mapDistance(selected, m.dragons) : undefined;
+  const periods: [string, string][] = [
+    ["", "всё ГВГ"],
+    ["20:00", "20:00"],
+    ["22:00", "22:00"],
+  ];
+  pane.innerHTML = `
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      ${periods
+        .map(
+          ([p, label]) =>
+            `<button class="btn sm ${period === p ? "pri" : ""}" data-map-period="${p}">${label}</button>`,
+        )
+        .join("")}
+      <span style="flex:1"></span>
+      <select id="map-player" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px">
+        <option value="">все игроки</option>
+        ${m.tracks
+          .map(
+            (t) =>
+              `<option value="${t.id}" ${t.id === s.mapPlayer ? "selected" : ""}>${esc(t.nick)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
+          )
+          .join("")}
+      </select>
+    </div>
+    <div style="position:relative;background:#11141a;border:1px solid var(--border);border-radius:10px;overflow:hidden">
+      <canvas id="gvg-map" width="960" height="620" style="display:block;width:100%;height:auto"></canvas>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px;display:flex;gap:14px;flex-wrap:wrap">
+      <span><b style="color:#6aa0f0">━</b> Eternals</span>
+      <span><b style="color:#f05a60">━</b> Aura</span>
+      <span><b style="color:#8a93a0">━</b> другие</span>
+      <span><b style="color:#f0ba62">━</b> дракон</span>
+      <span>${esc(m.note)}</span>
+    </div>
+    ${
+      selected
+        ? `<div style="margin-top:8px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 10px">
+             <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px">
+               <b>${esc(selected.nick)}</b>
+               <span>${esc(selected.guild || "гильдия неизвестна")}</span>
+               <span>точек: ${selected.points.length}</span>
+               ${dist ? `<span>до дракона: мин <b>${dist.min.toFixed(1)}</b>, средняя <b>${dist.avg.toFixed(1)}</b></span>` : ""}
+             </div>
+             <canvas id="map-dist" width="960" height="100" style="display:block;width:100%;height:auto;margin-top:6px"></canvas>
+           </div>`
+        : `<div class="muted" style="font-size:12px;margin-top:8px">Выбери игрока — покажу его трек и дистанцию до дракона по времени.</div>`
+    }`;
+  insp.innerHTML = `
+    <h3>Карта ГВГ</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Точек</span><span class="v">${m.points}</span>
+      <span class="k">Игроков</span><span class="v">${m.players}</span>
+      <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
+    </div>
+    <div class="muted" style="font-size:11px;margin-top:8px;word-break:break-word">X ${m.min_x.toFixed(0)}…${m.max_x.toFixed(0)} · Z ${m.min_z.toFixed(0)}…${m.max_z.toFixed(0)}</div>
+    <div style="margin-top:10px;font-size:12px;color:var(--muted)">Больше всего точек:</div>
+    <div style="margin-top:4px">
+      ${m.tracks
+        .slice()
+        .sort((a, b) => b.points.length - a.points.length)
+        .slice(0, 12)
+        .map(
+          (t) =>
+            `<div class="file" style="cursor:pointer" data-map-pick="${t.id}">
+               <span style="color:${guildColor(t.guild)}">●</span>
+               <span class="nm">${esc(t.nick)}</span>
+               <span class="sz">${t.points.length}</span>
+             </div>`,
+        )
+        .join("")}
+    </div>`;
+  const canvas = pane.querySelector<HTMLCanvasElement>("#gvg-map")!;
+  drawMapCanvas(canvas, m, selected);
+  if (selected) {
+    const dc = pane.querySelector<HTMLCanvasElement>("#map-dist");
+    if (dc && dist) drawDistance(dc, selected, m.dragons);
+  }
+  pane.querySelectorAll<HTMLElement>("[data-map-period]").forEach((b) => {
+    b.onclick = () => {
+      s.mapPeriod = b.dataset.mapPeriod || "";
+      s.mapKey = undefined;
+      void s.redraw?.();
+    };
+  });
+  pane.querySelector<HTMLSelectElement>("#map-player")!.onchange = (e) => {
+    const v = (e.target as HTMLSelectElement).value;
+    s.mapPlayer = v ? Number(v) : undefined;
+    void s.redraw?.();
+  };
+  insp.querySelectorAll<HTMLElement>("[data-map-pick]").forEach((b) => {
+    b.onclick = () => {
+      s.mapPlayer = Number(b.dataset.mapPick);
+      void s.redraw?.();
+    };
+  });
+}
+
+function guildColor(name: string): string {
+  const n = name.trim().toLowerCase();
+  if (n === "eternals") return "#6aa0f0";
+  if (n === "aura") return "#f05a60";
+  return "#8a93a0";
+}
+
+function drawMapCanvas(canvas: HTMLCanvasElement, m: GvgMap, selected?: { id: number }): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const W = canvas.width;
+  const H = canvas.height;
+  const pad = 26;
+  const iw = W - pad * 2;
+  const ih = H - pad * 2;
+  const spanX = m.max_x - m.min_x || 1;
+  const spanZ = m.max_z - m.min_z || 1;
+  const px = (x: number) => pad + ((x - m.min_x) / spanX) * iw;
+  const pz = (z: number) => H - pad - ((z - m.min_z) / spanZ) * ih;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#11141a";
+  ctx.fillRect(0, 0, W, H);
+  // Тепловая карта.
+  const maxN = Math.max(1, ...m.heat.map((c) => c.n));
+  const cw = iw / 96;
+  const ch = ih / 72;
+  for (const c of m.heat) {
+    const a = 0.04 + 0.46 * Math.sqrt(c.n / maxN);
+    ctx.fillStyle = `rgba(240,125,70,${a.toFixed(3)})`;
+    ctx.fillRect(pad + c.x * cw, pad + c.z * ch, cw + 0.5, ch + 0.5);
+  }
+  ctx.strokeStyle = "rgba(255,255,255,.08)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pad, pad, iw, ih);
+  // Треки игроков: фоном.
+  for (const t of m.tracks) {
+    if (selected && t.id === selected.id) continue;
+    ctx.strokeStyle = guildColor(t.guild) + "44";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    t.points.forEach((p, i) => {
+      const x = px(p[1]), z = pz(p[2]);
+      if (i === 0) ctx.moveTo(x, z);
+      else ctx.lineTo(x, z);
+    });
+    ctx.stroke();
+  }
+  // Драконы.
+  for (const d of m.dragons) {
+    ctx.strokeStyle = "#f0ba62";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    d.points.forEach((p, i) => {
+      const x = px(p[1]), z = pz(p[2]);
+      if (i === 0) ctx.moveTo(x, z);
+      else ctx.lineTo(x, z);
+    });
+    ctx.stroke();
+    const last = d.points[d.points.length - 1];
+    if (last) {
+      ctx.fillStyle = "#f0ba62";
+      ctx.beginPath();
+      ctx.arc(px(last[1]), pz(last[2]), 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // Выбранный игрок.
+  const cur = selected ? m.tracks.find((t) => t.id === selected.id) : undefined;
+  if (cur) {
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    cur.points.forEach((p, i) => {
+      const x = px(p[1]), z = pz(p[2]);
+      if (i === 0) ctx.moveTo(x, z);
+      else ctx.lineTo(x, z);
+    });
+    ctx.stroke();
+    const first = cur.points[0];
+    const last = cur.points[cur.points.length - 1];
+    if (first) {
+      ctx.fillStyle = "#5cc896";
+      ctx.beginPath();
+      ctx.arc(px(first[1]), pz(first[2]), 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (last) {
+      ctx.fillStyle = guildColor(cur.guild);
+      ctx.beginPath();
+      ctx.arc(px(last[1]), pz(last[2]), 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.fillStyle = "rgba(214,219,226,.65)";
+  ctx.font = "12px Segoe UI";
+  ctx.fillText(`X ${m.min_x.toFixed(0)}`, pad, H - 8);
+  ctx.fillText(`X ${m.max_x.toFixed(0)}`, W - pad - 60, H - 8);
+  ctx.fillText(`Z ${m.max_z.toFixed(0)}`, 4, pad + 10);
+  ctx.fillText(`Z ${m.min_z.toFixed(0)}`, 4, H - pad);
+}
+
+function nearestDragon(
+  t: number,
+  x: number,
+  z: number,
+  dragons: { points: [number, number, number][] }[],
+): number {
+  let best = Infinity;
+  for (const d of dragons) {
+    // Неподвижный дракон может иметь одну точку — она годится для всего боя.
+    if (d.points.length === 1) {
+      best = Math.min(best, Math.hypot(d.points[0][1] - x, d.points[0][2] - z));
+      continue;
+    }
+    for (const p of d.points) {
+      if (Math.abs(p[0] - t) > 5) continue;
+      best = Math.min(best, Math.hypot(p[1] - x, p[2] - z));
+    }
+  }
+  return best;
+}
+
+function mapDistance(
+  track: { points: [number, number, number][] },
+  dragons: { points: [number, number, number][] }[],
+): { min: number; avg: number } | undefined {
+  if (!dragons.some((d) => d.points.length)) return undefined;
+  let min = Infinity;
+  let sum = 0;
+  let n = 0;
+  for (const p of track.points) {
+    const best = nearestDragon(p[0], p[1], p[2], dragons);
+    if (best < Infinity) {
+      min = Math.min(min, best);
+      sum += best;
+      n++;
+    }
+  }
+  return n ? { min, avg: sum / n } : undefined;
+}
+
+function drawDistance(
+  canvas: HTMLCanvasElement,
+  track: { points: [number, number, number][] },
+  dragons: { points: [number, number, number][] }[],
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const W = canvas.width, H = canvas.height, pad = 14;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#151920";
+  ctx.fillRect(0, 0, W, H);
+  const vals: [number, number][] = [];
+  for (const p of track.points) {
+    const best = nearestDragon(p[0], p[1], p[2], dragons);
+    if (best < Infinity) vals.push([p[0], best]);
+  }
+  if (vals.length < 2) return;
+  const t0 = vals[0][0], t1 = vals[vals.length - 1][0] || t0 + 1;
+  const maxD = Math.max(...vals.map((v) => v[1]), 1);
+  ctx.strokeStyle = "#f0ba62";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  vals.forEach(([t, d], i) => {
+    const x = pad + ((t - t0) / (t1 - t0 || 1)) * (W - pad * 2);
+    const y = H - pad - (d / maxD) * (H - pad * 2);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.fillStyle = "rgba(214,219,226,.6)";
+  ctx.font = "11px Segoe UI";
+  ctx.fillText(`0`, 2, H - 2);
+  ctx.fillText(`${Math.round(maxD)}`, 2, 12);
 }
 
 async function drawZone(

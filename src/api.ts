@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgFocus, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -261,6 +261,17 @@ export async function searchDb(query: string): Promise<TableData> {
 export async function gvgReport(session: string): Promise<GvgReport> {
   if (!inTauri()) return { session, events: [], summary: { dragons: [], clans: [] }, note: "отчёт ГВГ доступен только в приложении PW Warden" };
   return invoke<GvgReport>("gvg_report", { session });
+}
+
+/** Карта ГВГ по позициям X/Z. */
+export async function gvgMap(session: string, period?: string): Promise<GvgMap> {
+  if (!inTauri()) {
+    return {
+      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [],
+      players: 0, points: 0, note: "карта доступна только в приложении PW Warden",
+    };
+  }
+  return invoke<GvgMap>("gvg_map", { session, period: period ?? null });
 }
 
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
