@@ -274,6 +274,12 @@ export async function gvgMap(session: string, period?: string): Promise<GvgMap> 
   return invoke<GvgMap>("gvg_map", { session, period: period ?? null });
 }
 
+/** Сохранить PNG карты ГВГ. `base64` — данные canvas без префикса data:. */
+export async function saveMapPng(base64: string, name: string): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("save_map_png", { base64, name });
+}
+
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
 export async function gvgFocus(session: string, id: number, period?: string): Promise<GvgFocus> {
   if (!inTauri()) {

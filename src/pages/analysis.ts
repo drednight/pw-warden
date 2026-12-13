@@ -1,5 +1,5 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, saveMapPng, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -61,6 +61,7 @@ interface State {
   mapKey?: string;
   mapPeriod?: string;
   mapPlayer?: number;
+  mapGuild?: string;
   mapTime?: number;
   mapTimer?: number;
   redraw?: () => Promise<void>;
@@ -1859,6 +1860,15 @@ async function drawMap(
     insp.innerHTML = `<h3>Карта ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
     return;
   }
+  const guildFilter = s.mapGuild ?? "all";
+  const visible = m.tracks.filter((t) => {
+    const g = t.guild.trim().toLowerCase();
+    if (guildFilter === "eternals") return g === "eternals";
+    if (guildFilter === "aura") return g === "aura";
+    if (guildFilter === "other") return g !== "eternals" && g !== "aura";
+    return true;
+  });
+  const view: GvgMap = guildFilter === "all" ? m : { ...m, tracks: visible };
   if (s.mapTimer) {
     window.clearInterval(s.mapTimer);
     s.mapTimer = undefined;
@@ -1877,9 +1887,9 @@ async function drawMap(
   }
   if (s.mapTime === undefined || s.mapTime < tMin || s.mapTime > tMax) s.mapTime = tMax;
   const cutoff = s.mapTime;
-  const selected = m.tracks.find((t) => t.id === s.mapPlayer);
+  const selected = visible.find((t) => t.id === s.mapPlayer);
   const dist = selected ? mapDistance(selected, m.dragons) : undefined;
-  const closest = m.tracks
+  const closest = visible
     .map((t) => ({ t, d: mapDistance(t, m.dragons) }))
     .filter((x): x is { t: (typeof m.tracks)[number]; d: { min: number; avg: number } } => !!x.d)
     .sort((a, b) => a.d.avg - b.d.avg)
@@ -1900,13 +1910,28 @@ async function drawMap(
       <span style="flex:1"></span>
       <select id="map-player" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px">
         <option value="">все игроки</option>
-        ${m.tracks
+        ${visible
           .map(
             (t) =>
               `<option value="${t.id}" ${t.id === s.mapPlayer ? "selected" : ""}>${esc(t.nick)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
           )
           .join("")}
       </select>
+      <button class="btn sm" id="map-png" title="Сохранить карту в PNG">PNG</button>
+      <span id="map-png-status" class="muted" style="font-size:11px"></span>
+    </div>
+    <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">
+      ${[
+        ["all", "Все"],
+        ["eternals", "Eternals"],
+        ["aura", "Aura"],
+        ["other", "Другие"],
+      ]
+        .map(
+          ([id, label]) =>
+            `<button class="btn sm ${guildFilter === id ? "pri" : ""}" data-map-guild="${id}">${label}</button>`,
+        )
+        .join("")}
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
       <button class="btn sm" id="map-play" title="Проиграть бой">▶</button>
@@ -1941,7 +1966,7 @@ async function drawMap(
     <div class="kv">
       <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
       <span class="k">Точек</span><span class="v">${m.points}</span>
-      <span class="k">Игроков</span><span class="v">${m.players}</span>
+      <span class="k">Игроков</span><span class="v">${visible.length}${guildFilter === "all" ? "" : ` из ${m.players}`}</span>
       <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
     </div>
     <div class="muted" style="font-size:11px;margin-top:8px;word-break:break-word">X ${m.min_x.toFixed(0)}…${m.max_x.toFixed(0)} · Z ${m.min_z.toFixed(0)}…${m.max_z.toFixed(0)}</div>
@@ -1964,7 +1989,7 @@ async function drawMap(
     }
     <div style="margin-top:10px;font-size:12px;color:var(--muted)">Больше всего точек:</div>
     <div style="margin-top:4px">
-      ${m.tracks
+      ${visible
         .slice()
         .sort((a, b) => b.points.length - a.points.length)
         .slice(0, 12)
@@ -1984,9 +2009,9 @@ async function drawMap(
   const redrawAt = (v: number) => {
     s.mapTime = v;
     timeLabel.textContent = mapClock(v);
-    drawMapCanvas(canvas, m, selected, v);
+    drawMapCanvas(canvas, view, selected, v);
   };
-  drawMapCanvas(canvas, m, selected, cutoff);
+  drawMapCanvas(canvas, view, selected, cutoff);
   if (selected) {
     const dc = pane.querySelector<HTMLCanvasElement>("#map-dist");
     if (dc && dist) drawDistance(dc, selected, m.dragons);
@@ -2023,6 +2048,23 @@ async function drawMap(
     const v = (e.target as HTMLSelectElement).value;
     s.mapPlayer = v ? Number(v) : undefined;
     void s.redraw?.();
+  };
+  pane.querySelectorAll<HTMLElement>("[data-map-guild]").forEach((b) => {
+    b.onclick = () => {
+      s.mapGuild = b.dataset.mapGuild;
+      s.mapPlayer = undefined;
+      void s.redraw?.();
+    };
+  });
+  pane.querySelector<HTMLElement>("#map-png")!.onclick = async () => {
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    try {
+      const b64 = canvas.toDataURL("image/png").split(",")[1] ?? "";
+      const path = await saveMapPng(b64, `${rec.name} — карта ГВГ.png`);
+      if (status) status.textContent = path ? "сохранено: " + path : "отменено";
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
   };
   insp.querySelectorAll<HTMLElement>("[data-map-pick]").forEach((b) => {
     b.onclick = () => {

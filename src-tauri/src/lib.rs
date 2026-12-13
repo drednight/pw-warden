@@ -2864,6 +2864,47 @@ fn gvg_report(state: tauri::State<DbState>, session: String) -> Result<gvg::GvgR
     gvg::build(&db, &session)
 }
 
+/// Декодер base64 для PNG из canvas (без внешних крейтов).
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut val = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        val = (val << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((val >> bits) as u8);
+            val &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Сохранить карту (canvas → PNG) через диалог проводника.
+#[tauri::command]
+fn save_map_png(base64: String, name: String) -> Result<String, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(&name)
+        .add_filter("PNG", &["png"])
+        .save_file()
+    else {
+        return Ok(String::new());
+    };
+    let data = b64_decode(&base64)?;
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// Карта ГВГ по позициям X/Z.
 #[tauri::command]
 fn gvg_map(
@@ -3859,7 +3900,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, save_map_png, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
