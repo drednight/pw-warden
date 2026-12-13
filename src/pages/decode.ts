@@ -14,7 +14,7 @@ export async function renderDecode(): Promise<PageResult> {
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
         <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></div>
       <div class="card"><div class="hd"><span class="t">Сторонние файлы и ключи</span></div><div class="bd">
-        <div class="filelist" id="ext-list"><div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником.</div></div>
+        <div class="filelist" id="ext-list"><div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником; ZIP — кнопкой выше.</div></div>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
           <button class="btn" id="add-pcap">Добавить записи…</button>
           <button class="btn" id="add-keys">Добавить ключи…</button>
@@ -215,7 +215,7 @@ export async function renderDecode(): Promise<PageResult> {
       const drawExt = () => {
         root.querySelector<HTMLElement>("#ext-list")!.innerHTML = ext.length
           ? ext.map((f) => `<div class="file"><span>▣</span><span class="nm">${esc(f)}</span></div>`).join("")
-          : `<div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником.</div>`;
+          : `<div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником; ZIP — кнопкой выше.</div>`;
       };
       root.querySelector("#add-pcap")?.addEventListener("click", async () => {
         ext.push(...(await pickFiles(["pcap", "pcapng"])));
