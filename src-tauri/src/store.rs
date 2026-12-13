@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -163,6 +163,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
             "ALTER TABLE card_items ADD COLUMN stones TEXT NOT NULL DEFAULT '';",
         )?;
         version = 5;
+    }
+    if version < 6 {
+        // Таблица positions создаётся идемпотентно в основной схеме.
+        version = 6;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -489,6 +493,18 @@ impl Db {
                     direction INTEGER NOT NULL DEFAULT 2,
                     packet INTEGER NOT NULL DEFAULT 0
                  );
+                 CREATE TABLE IF NOT EXISTS positions (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    character_id INTEGER NOT NULL,
+                    x REAL NOT NULL DEFAULT 0,
+                    y REAL NOT NULL DEFAULT 0,
+                    z REAL NOT NULL DEFAULT 0,
+                    time REAL,
+                    packet_offset INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS positions_session ON positions(session_id, time);
+                 CREATE INDEX IF NOT EXISTS positions_character ON positions(character_id, time);
                  CREATE TABLE IF NOT EXISTS card_items (
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     character_id INTEGER NOT NULL,
@@ -644,6 +660,7 @@ impl Db {
                  DELETE FROM guild_events;
                  DELETE FROM diplomacy;
                  DELETE FROM damage_hits;
+                 DELETE FROM positions;
                  DELETE FROM character_names;
                  DELETE FROM guild_names;
                  DELETE FROM characters;
@@ -1029,6 +1046,7 @@ impl Db {
             "guild_events",
             "diplomacy",
             "damage_hits",
+            "positions",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), params![sid])
                 .map_err(|e| e.to_string())?;
@@ -1292,6 +1310,31 @@ impl Db {
                         text(r, col(&h, "пакет")).parse::<i64>().unwrap_or(0)
                     ],
                 )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("positions.csv")) {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO positions(session_id,character_id,x,y,z,time,packet_offset)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                let Ok(character_id) = text(r, col(&h, "id")).parse::<i64>() else { continue };
+                if character_id == 0 {
+                    continue;
+                }
+                stmt.execute(params![
+                    sid,
+                    character_id,
+                    text(r, col(&h, "X")).parse::<f64>().unwrap_or(0.0),
+                    text(r, col(&h, "Y")).parse::<f64>().unwrap_or(0.0),
+                    text(r, col(&h, "Z")).parse::<f64>().unwrap_or(0.0),
+                    text(r, col(&h, "время")).parse::<f64>().ok(),
+                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
+                ])
                 .map_err(|e| e.to_string())?;
             }
         }
@@ -3156,6 +3199,7 @@ mod tests {
             ("guild_ids", "SELECT coalesce(sum(id),0) FROM guilds"),
             ("chat", "SELECT count(*) FROM chat_messages"),
             ("damage", "SELECT count(*) FROM damage_hits"),
+            ("positions", "SELECT count(*) FROM positions"),
             ("observations", "SELECT count(*) FROM observations"),
             ("membership", "SELECT count(*) FROM guild_membership"),
             ("membership_seen", "SELECT coalesce(sum(length(seen_at)),0) FROM guild_membership"),
