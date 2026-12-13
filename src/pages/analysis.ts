@@ -1,5 +1,5 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -452,6 +452,27 @@ export async function renderAnalysis(): Promise<PageResult> {
             })
             .catch((e) => {
               if (out) out.textContent = `ошибка: ${e}`;
+            });
+          return;
+        }
+        if (t.closest("[data-focus-export]")) {
+          const cur = state.recs[state.rec];
+          const id = state.focusData?.id ?? 0;
+          if (!cur || !id) return;
+          const out = document.getElementById("focus-export-status");
+          if (out) out.textContent = "выгружаю…";
+          void gvgFocusExport(cur.path, id, state.focusPeriod || undefined)
+            .then((files) => {
+              const el = document.getElementById("focus-export-status");
+              if (el) {
+                el.textContent = files.length
+                  ? `готово: ${files.find((x) => x.endsWith(".md")) ?? files[0]}`
+                  : "нечего выгружать";
+              }
+            })
+            .catch((e) => {
+              const el = document.getElementById("focus-export-status");
+              if (el) el.textContent = `ошибка: ${e}`;
             });
           return;
         }
@@ -1667,8 +1688,10 @@ async function drawGvgFocus(
           <select id="focus-select" style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">
             <option value="0">— выберите персонажа —</option>${options}
           </select>
+          <button class="btn sm" data-focus-export ${f.id ? "" : "disabled"} title="Сохранить разбор в CSV и Markdown">⇩ Выгрузить</button>
           <span class="muted" style="font-size:11px;max-width:320px">${esc(f.note)}</span>
         </div>
+        <div id="focus-export-status" class="muted" style="font-size:11px;word-break:break-all"></div>
       </div>
     </div>
     ${

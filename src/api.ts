@@ -288,6 +288,12 @@ export async function gvgFocus(session: string, id: number, period?: string): Pr
   return invoke<GvgFocus>("gvg_focus", { session, id, period: period ?? null });
 }
 
+/** Выгрузить разбор фокуса ГВГ в CSV + Markdown. */
+export async function gvgFocusExport(session: string, id: number, period?: string): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("gvg_focus_export", { session, id, period: period ?? null });
+}
+
 /** Удары между двумя персонажами: A по B и B по A. */
 export async function gvgDuel(
   session: string,

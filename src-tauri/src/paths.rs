@@ -36,6 +36,13 @@ pub fn app_root() -> PathBuf {
                 }
                 cur = p.parent();
             }
+            // Рядом с exe данных нет: если сборка шла из проекта с готовой
+            // папкой «Данные», продолжаем работать с ней, а не создаём
+            // пустую копию рядом с установленным приложением.
+            let project = project_root();
+            if project.join("Данные").is_dir() {
+                return project;
+            }
             return dir.to_path_buf();
         }
     }

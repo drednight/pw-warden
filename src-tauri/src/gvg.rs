@@ -2400,6 +2400,9 @@ pub fn focus(
     let mut buckets: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
     let mut outgoing_all: HashMap<u32, (u64, u64)> = HashMap::new();
     let mut participants: HashSet<u32> = HashSet::new();
+    // Границы всего боя в выбранном периоде: график рисуется на всём ГВГ,
+    // а не только на отрезке активности выбранного персонажа.
+    let mut span: Option<(f64, f64)> = None;
 
     let mut stmt = conn
         .prepare(
@@ -2430,6 +2433,12 @@ pub fn focus(
         let tgt = tgt as u32;
         let skill = skill as u32;
         let damage = damage.max(0) as u64;
+        if let Some(time) = time {
+            span = Some(match span {
+                None => (time, time),
+                Some((a, b)) => (a.min(time), b.max(time)),
+            });
+        }
         if att != 0 {
             participants.insert(att);
             let e = outgoing_all.entry(att).or_default();
@@ -2535,8 +2544,10 @@ pub fn focus(
     out.incoming_skills = make_skills(&skills_acc[0], out.total_in);
     out.outgoing_skills = make_skills(&skills_acc[1], out.total_out);
 
-    if let (Some(min), Some(max)) = (buckets.keys().min(), buckets.keys().max()) {
-        for t in *min..=*max {
+    if let Some((first, last)) = span {
+        let min = ((first - started as f64) / 30.0).floor().max(0.0) as i64;
+        let max = ((last - started as f64) / 30.0).floor().max(0.0) as i64;
+        for t in min..=max {
             let (incoming, outgoing) = buckets.get(&t).copied().unwrap_or((0, 0));
             out.timeline.push(FocusPoint {
                 t: t * 30,
@@ -2573,6 +2584,180 @@ pub fn focus(
     });
     out.players = players;
     Ok(out)
+}
+
+fn hms(sec: i64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        sec / 3600,
+        (sec % 3600) / 60,
+        sec % 60
+    )
+}
+
+/// Выгрузить разбор фокуса: время, игроки, навыки и сводку в Markdown.
+pub fn export_focus(
+    db: &Db,
+    session_path: &str,
+    id: u32,
+    period: &str,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let f = focus(db, session_path, id, period)?;
+    if f.id == 0 {
+        return Err("сначала выберите персонажа".into());
+    }
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let name = if f.nick.is_empty() {
+        format!("#{}", f.id)
+    } else {
+        f.nick.clone()
+    };
+    let head = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut files = Vec::new();
+
+    let p = out_dir.join("урон_по_времени.csv");
+    let rows = f
+        .timeline
+        .iter()
+        .map(|x| {
+            vec![
+                hms(x.t),
+                x.t.to_string(),
+                num(x.incoming),
+                num(x.outgoing),
+                (x.incoming as i64 - x.outgoing as i64).to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    crate::write_csv(&p, &head(&["время", "секунды", "били его", "бил он", "разница"]), &rows)?;
+    files.push(p);
+
+    let mut merged: BTreeMap<u32, (String, String, String, u64, u64)> = BTreeMap::new();
+    for x in &f.outgoing {
+        let e = merged
+            .entry(x.id)
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+        e.3 += x.damage;
+    }
+    for x in &f.incoming {
+        let e = merged
+            .entry(x.id)
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+        e.4 += x.damage;
+    }
+    let mut rows = merged
+        .into_iter()
+        .map(|(pid, (nick, class, guild, out, inc))| {
+            vec![
+                nick,
+                class,
+                guild,
+                pid.to_string(),
+                num(out),
+                num(inc),
+                (out as i64 - inc as i64).to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|r| {
+        std::cmp::Reverse(r[4].replace(' ', "").parse::<i64>().unwrap_or(0) + r[5].replace(' ', "").parse::<i64>().unwrap_or(0))
+    });
+    let p = out_dir.join("игроки.csv");
+    crate::write_csv(
+        &p,
+        &head(&["Персонаж", "Класс", "Гильдия", "ID", "Мой урон", "Его урон", "Разница"]),
+        &rows,
+    )?;
+    files.push(p);
+
+    let mut rows = Vec::new();
+    for (dir, list) in [("я бил", &f.outgoing_skills), ("меня били", &f.incoming_skills)] {
+        for k in list {
+            rows.push(vec![
+                dir.to_string(),
+                k.name.clone(),
+                k.id.to_string(),
+                k.hits.to_string(),
+                num(k.damage),
+            ]);
+        }
+    }
+    let p = out_dir.join("навыки.csv");
+    crate::write_csv(&p, &head(&["Направление", "Навык", "ID", "Ударов", "Урон"]), &rows)?;
+    files.push(p);
+
+    let mut md = format!(
+        "# ГВГ · фокус: {}\n\nПериод: {}\n\nЗапись: `{}`\n\n",
+        name,
+        if period.trim().is_empty() { "всё ГВГ" } else { period },
+        session_path
+    );
+    let _ = writeln!(
+        md,
+        "| Урон по нему | Урон от него | Удары по нему | Удары от него |\n|---:|---:|---:|---:|\n| {} | {} | {} | {} |\n",
+        num(f.total_in),
+        num(f.total_out),
+        f.hits_in,
+        f.hits_out
+    );
+    let _ = writeln!(md, "## Игроки\n");
+    let head_ref = ["Персонаж", "Класс", "Гильдия", "ID", "Мой урон", "Его урон", "Разница"];
+    let mut top = merged_rows_for_md(&f);
+    top.truncate(20);
+    md.push_str(&md_table(&head_ref, &top));
+    let _ = writeln!(md, "\n## Навыки\n");
+    let _ = writeln!(md, "### Чем бил он\n");
+    let head_ref = ["Навык", "Ударов", "Урон"];
+    let rows = f
+        .outgoing_skills
+        .iter()
+        .map(|k| vec![k.name.clone(), k.hits.to_string(), num(k.damage)])
+        .collect::<Vec<_>>();
+    md.push_str(&md_table(&head_ref, &rows));
+    let _ = writeln!(md, "\n### Чем били его\n");
+    let rows = f
+        .incoming_skills
+        .iter()
+        .map(|k| vec![k.name.clone(), k.hits.to_string(), num(k.damage)])
+        .collect::<Vec<_>>();
+    md.push_str(&md_table(&head_ref, &rows));
+    let p = out_dir.join("ГВГ_фокус.md");
+    std::fs::write(&p, md).map_err(|e| e.to_string())?;
+    files.push(p);
+    Ok(files)
+}
+
+fn merged_rows_for_md(f: &GvgFocus) -> Vec<Vec<String>> {
+    let mut merged: BTreeMap<u32, (String, String, String, u64, u64)> = BTreeMap::new();
+    for x in &f.outgoing {
+        let e = merged
+            .entry(x.id)
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+        e.3 += x.damage;
+    }
+    for x in &f.incoming {
+        let e = merged
+            .entry(x.id)
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+        e.4 += x.damage;
+    }
+    let mut rows = merged
+        .into_iter()
+        .map(|(pid, (nick, class, guild, out, inc))| {
+            vec![
+                nick,
+                class,
+                guild,
+                pid.to_string(),
+                num(out),
+                num(inc),
+                (out as i64 - inc as i64).to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|r| std::cmp::Reverse(r[4].replace(' ', "").parse::<i64>().unwrap_or(0) + r[5].replace(' ', "").parse::<i64>().unwrap_or(0)));
+    rows
 }
 
 /// Один удар между двумя игроками.
@@ -2762,6 +2947,11 @@ mod tests {
         assert_eq!(d.hits.len(), 3);
         assert_eq!(d.hits[0].outgoing, false);
         assert_eq!(d.hits[1].outgoing, true);
+        // Выгрузка пишет CSV и Markdown.
+        let files = export_focus(&db, "/rec", 10, "", &dir.join("отчёты")).unwrap();
+        assert!(files.iter().any(|p| p.ends_with("ГВГ_фокус.md")), "{files:?}");
+        assert!(files.iter().any(|p| p.ends_with("урон_по_времени.csv")), "{files:?}");
+        assert!(files.iter().any(|p| p.ends_with("игроки.csv")), "{files:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
