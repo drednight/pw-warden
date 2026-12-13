@@ -191,30 +191,47 @@ pub struct GvgReport {
 /// урон из всех записей, а не сумма; кланы/навыки пересчитываются из этого.
 pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
     let mut reports = Vec::new();
+    // Одна и та же запись может быть выбрана дважды или лежать под двумя
+    // именами (копия). Считаем её один раз: сначала по пути, затем по
+    // отпечатку pcap. Записи разных людей с разным трафиком не совпадут.
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_prints: HashSet<u64> = HashSet::new();
     for session in sessions {
+        if !seen_paths.insert(session.clone()) {
+            continue;
+        }
+        if let Some(fp) = session_fingerprint(session) {
+            if !seen_prints.insert(fp) {
+                continue;
+            }
+        }
         if let Ok(report) = build(db, session) {
             reports.push(report);
         }
     }
-    let mut groups: BTreeMap<(String, String), Vec<GvgDragon>> = BTreeMap::new();
-    for report in &reports {
+    // Внутри одной записи драконы не сливаются: разные WID могут быть
+    // разными драконами одного события. Сводим только драконов из разных
+    // записей, где тот же бой снят другим клиентом.
+    let mut groups: BTreeMap<(String, String), Vec<(usize, GvgDragon)>> = BTreeMap::new();
+    for (report_idx, report) in reports.iter().enumerate() {
         for event in &report.events {
             let key = (event.event.clone(), event.date.clone());
             let dragons = groups.entry(key).or_default();
             for dragon in &event.dragons {
-                if let Some(existing) = dragons
+                if let Some((_, existing)) = dragons
                     .iter_mut()
-                    .find(|d| d.name == dragon.name && starts_close(&d.start, &dragon.start))
+                    .find(|(src, d)| *src != report_idx && same_dragon(d, dragon))
                 {
                     merge_dragon(existing, dragon);
                 } else {
-                    dragons.push(dragon.clone());
+                    dragons.push((report_idx, dragon.clone()));
                 }
             }
         }
     }
     let mut events = Vec::new();
-    for ((event, date), mut dragons) in groups {
+    for ((event, date), mut entries) in groups {
+        let mut dragons: Vec<GvgDragon> = entries.drain(..).map(|(_, d)| d).collect();
         dragons.sort_by(|a, b| a.start.cmp(&b.start));
         for (i, d) in dragons.iter_mut().enumerate() {
             d.n = i + 1;
@@ -244,6 +261,28 @@ pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
     })
 }
 
+/// Отпечаток записи по первым 64 КБ pcap (или расшифрованного потока).
+///
+/// Нужен, чтобы копия той же записи под другим именем не считалась дважды.
+fn session_fingerprint(session: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let dir = Path::new(session);
+    let data = crate::pcap_in(dir)
+        .map(|p| crate::file_prefix(&p, 64 * 1024))
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            let b = crate::file_prefix(&dir.join("расшифровка").join("s2c.bin"), 64 * 1024);
+            if b.is_empty() {
+                None
+            } else {
+                Some(b)
+            }
+        })?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    Some(h.finish())
+}
+
 /// Секунды от начала суток для строки `ЧЧ:ММ:СС`.
 fn time_secs(s: &str) -> Option<i64> {
     let mut parts = s.split(':');
@@ -263,6 +302,60 @@ fn starts_close(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => (x - y).abs() <= 60,
         _ => a == b,
     }
+}
+
+/// Это один и тот же дракон в двух записях?
+///
+/// Имя может быть настоящим (`Древний дракон`) или временным WID (`0x87f05661`).
+/// У разных клиентов один и тот же моб получает разные WID, поэтому только по
+/// имени сравнивать нельзя. Если имена неизвестны, сравниваем время боя и
+/// пересечение атакующих: у одного дракона игроки общие, у двух разных —
+/// почти не пересекаются.
+fn same_dragon(a: &GvgDragon, b: &GvgDragon) -> bool {
+    let real = |name: &str| {
+        let n = name.trim();
+        !n.is_empty() && !n.to_ascii_lowercase().starts_with("0x")
+    };
+    let span = |d: &GvgDragon| {
+        time_secs(&d.start).map(|s| (s as f64, s as f64 + d.duration.max(1.0)))
+    };
+    let time_ok = match (span(a), span(b)) {
+        (Some((a0, a1)), Some((b0, b1))) => {
+            let overlap = a1.min(b1) - a0.max(b0);
+            overlap >= 15.0 || starts_close(&a.start, &b.start)
+        }
+        _ => a.start == b.start,
+    };
+    if !time_ok {
+        return false;
+    }
+
+    let an = a.name.trim();
+    let bn = b.name.trim();
+    // to_lowercase, а не eq_ignore_ascii_case: имена драконов кириллические.
+    if an.to_lowercase() == bn.to_lowercase() {
+        return true;
+    }
+    if real(an) && real(bn) {
+        return false; // разные настоящие имена — разные драконы
+    }
+
+    let ids = |d: &GvgDragon| -> std::collections::BTreeSet<u32> {
+        d.all_players
+            .iter()
+            .filter(|p| p.id != 0)
+            .map(|p| p.id)
+            .collect()
+    };
+    let (ia, ib) = (ids(a), ids(b));
+    if ia.is_empty() || ib.is_empty() {
+        return false;
+    }
+    let common = ia.intersection(&ib).count();
+    let smaller = ia.len().min(ib.len()).max(1);
+    // 3 общих игрока или треть меньшей стороны — достаточно, чтобы считать
+    // бой одним. Два дракона в разных логовах так не совпадают.
+    common >= 3 || common * 100 >= smaller * 30
 }
 
 fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
@@ -2963,5 +3056,90 @@ mod tests {
         assert!(!starts_close("10:00:00", "10:01:02"));
         assert!(!starts_close("мусор", "10:00:00"));
         assert!(starts_close("мусор", "мусор"));
+    }
+
+    fn sample_dragon(name: &str, start: &str, duration: f64, ids: &[u32]) -> GvgDragon {
+        GvgDragon {
+            n: 0,
+            title: String::new(),
+            name: name.to_string(),
+            event: "20:00".to_string(),
+            date: "13.12.2026".to_string(),
+            start: start.to_string(),
+            spawn: None,
+            win: None,
+            side: None,
+            duration,
+            total: 0,
+            pos: 0,
+            zero: 0,
+            caps: 0,
+            players: ids.len(),
+            clans: Vec::new(),
+            gods: Vec::new(),
+            top_players: Vec::new(),
+            skills: Vec::new(),
+            killer: String::new(),
+            location: None,
+            all_players: ids
+                .iter()
+                .map(|id| GvgPlayer {
+                    rank: 0,
+                    id: *id,
+                    nick: String::new(),
+                    class: String::new(),
+                    clan: String::new(),
+                    recs: 0,
+                    pos: 0,
+                    zero: 0,
+                    damage: 10,
+                    share: 0.0,
+                    caps: 0,
+                    skills: String::new(),
+                })
+                .collect(),
+            chart: Vec::new(),
+            chart_span: 0.0,
+        }
+    }
+
+    #[test]
+    fn same_dragon_matches_unknown_wids_by_players() {
+        // Один и тот же моб у двух клиентов имеет разные WID, но общих игроков.
+        let a = sample_dragon("0x87f05661", "20:16:58", 300.0, &[1, 2, 3, 4, 5]);
+        let b = sample_dragon("0x87f09123", "20:17:10", 280.0, &[1, 2, 3, 4, 99]);
+        assert!(same_dragon(&a, &b));
+
+        // Два дракона в разных логовах почти не делят атакующих.
+        let c = sample_dragon("0x87f05661", "20:16:58", 300.0, &[1, 2, 3, 4, 5]);
+        let d = sample_dragon("0x87f07777", "20:17:00", 300.0, &[10, 11, 12, 13, 14]);
+        assert!(!same_dragon(&c, &d));
+    }
+
+    #[test]
+    fn same_dragon_matches_by_real_name_and_time() {
+        let a = sample_dragon("Древний дракон", "20:23:00", 120.0, &[1, 2, 3]);
+        let b = sample_dragon("древний дракон", "20:24:00", 100.0, &[7, 8, 9]);
+        assert!(same_dragon(&a, &b));
+
+        let far = sample_dragon("Древний дракон", "21:30:00", 120.0, &[1, 2, 3]);
+        assert!(!same_dragon(&a, &far));
+    }
+
+    #[test]
+    fn merge_dragon_does_not_sum_duplicate_sessions() {
+        let mut a = sample_dragon("Древний дракон", "20:23:00", 120.0, &[1, 2]);
+        let mut b = sample_dragon("Древний дракон", "20:23:10", 120.0, &[1, 2]);
+        for p in &mut a.all_players {
+            p.damage = 500;
+        }
+        for p in &mut b.all_players {
+            p.damage = 500;
+        }
+        a.total = 1000;
+        b.total = 1000;
+        merge_dragon(&mut a, &b);
+        assert_eq!(a.total, 1000, "одни и те же удары не должны складываться");
+        assert_eq!(a.all_players[0].damage, 500);
     }
 }
