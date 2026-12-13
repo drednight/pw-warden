@@ -2288,6 +2288,8 @@ pub struct GvgFocus {
     pub nick: String,
     pub class: String,
     pub guild: String,
+    /// Выбранный период ГВГ: пусто, `20:00` или `22:00`.
+    pub period: String,
     pub total_in: u64,
     pub total_out: u64,
     pub hits_in: u64,
@@ -2304,11 +2306,29 @@ pub struct GvgFocus {
     pub note: String,
 }
 
+/// Час попадает в выбранный период ГВГ: `20:00` → [20:00, 22:00) МСК.
+fn in_period(time: f64, period: &str) -> bool {
+    if period.trim().is_empty() {
+        return true;
+    }
+    let Some(base) = period.split(':').next().and_then(|x| x.parse::<i64>().ok()) else {
+        return true;
+    };
+    let hour = ((time + 3.0 * 3600.0) as i64).rem_euclid(86_400) / 3600;
+    hour >= base && hour < base + 2
+}
+
 /// Разбор ГВГ по одному персонажу: входящие и исходящие удары, навыки, время.
-pub fn focus(db: &Db, session_path: &str, id: u32) -> Result<GvgFocus, String> {
+pub fn focus(
+    db: &Db,
+    session_path: &str,
+    id: u32,
+    period: &str,
+) -> Result<GvgFocus, String> {
     let conn = db.connection();
     let mut out = GvgFocus {
         id,
+        period: period.to_string(),
         note: "Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
                остальные показаны номером. Время — от начала записи."
             .to_string(),
@@ -2399,6 +2419,13 @@ pub fn focus(db: &Db, session_path: &str, id: u32) -> Result<GvgFocus, String> {
         })
         .map_err(|e| e.to_string())?;
     for (att, tgt, skill, damage, time) in it.flatten() {
+        if let Some(time) = time {
+            if !in_period(time, period) {
+                continue;
+            }
+        } else if !period.trim().is_empty() {
+            continue;
+        }
         let att = att.unwrap_or(0) as u32 & 0x7FFF_FFFF;
         let tgt = tgt as u32;
         let skill = skill as u32;
@@ -2548,6 +2575,121 @@ pub fn focus(db: &Db, session_path: &str, id: u32) -> Result<GvgFocus, String> {
     Ok(out)
 }
 
+/// Один удар между двумя игроками.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusHit {
+    /// Секунды от начала записи.
+    pub t: i64,
+    /// Время по Москве `ЧЧ:ММ:СС`.
+    pub time: String,
+    pub skill: String,
+    pub damage: u64,
+    /// true — бил выбранный игрок A, false — B бил A.
+    pub outgoing: bool,
+}
+
+/// Обмен ударами между двумя персонажами.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusDuel {
+    pub a: u32,
+    pub b: u32,
+    pub a_nick: String,
+    pub b_nick: String,
+    pub a_damage: u64,
+    pub b_damage: u64,
+    pub a_hits: u64,
+    pub b_hits: u64,
+    pub hits: Vec<FocusHit>,
+    pub note: String,
+}
+
+/// Удары между A и B: A по B и B по A, по порядку.
+pub fn duel(db: &Db, session_path: &str, a: u32, b: u32, period: &str) -> Result<FocusDuel, String> {
+    let conn = db.connection();
+    let mut out = FocusDuel {
+        a,
+        b,
+        ..Default::default()
+    };
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id,started_at FROM sessions WHERE path=?1",
+            params![session_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((sid, started)) = row else {
+        return Ok(out);
+    };
+    let skills = load_skill_names(db);
+    let nick = |cid: u32| -> String {
+        conn.query_row(
+            "SELECT nickname FROM characters WHERE id=?1",
+            params![cid as i64],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    };
+    out.a_nick = nick(a);
+    out.b_nick = nick(b);
+    let mut stmt = conn
+        .prepare(
+            "SELECT attacker,skill,damage,time FROM damage_hits
+             WHERE session_id=?1 AND ((attacker=?2 AND target=?3) OR (attacker=?3 AND target=?2))
+             ORDER BY \"offset\"",
+        )
+        .map_err(|e| e.to_string())?;
+    let it = stmt
+        .query_map(params![sid, a as i64, b as i64], |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for (att, skill, damage, time) in it.flatten() {
+        let Some(time) = time else { continue };
+        if !in_period(time, period) {
+            continue;
+        }
+        let att = att.unwrap_or(0) as u32 & 0x7FFF_FFFF;
+        let outgoing = att == a;
+        let damage = damage.max(0) as u64;
+        if outgoing {
+            out.a_hits += 1;
+            out.a_damage += damage;
+        } else {
+            out.b_hits += 1;
+            out.b_damage += damage;
+        }
+        out.hits.push(FocusHit {
+            t: (time - started as f64) as i64,
+            time: msk_time(time),
+            skill: if skill == 0 {
+                "авто".into()
+            } else {
+                skills
+                    .get(&(skill as u32))
+                    .cloned()
+                    .unwrap_or_else(|| format!("навык {skill}"))
+            },
+            damage,
+            outgoing,
+        });
+    }
+    if out.hits.len() > 5000 {
+        out.hits.truncate(5000);
+        out.note = "Показаны первые 5000 ударов: сузьте период.".into();
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2563,7 +2705,8 @@ mod tests {
         let db = Db::open_at(&dir.join("test.db")).unwrap();
         db.connection()
             .execute(
-                "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1000)",
+                // 06.12.2026 20:17:10 МСК: попадает в период ГВГ «20:00».
+                "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1796577430)",
                 [],
             )
             .unwrap();
@@ -2580,13 +2723,13 @@ mod tests {
         db.connection()
             .execute(
                 "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage) VALUES
-                 (1,10,1010.0,20,10,100,500),
-                 (1,20,1040.0,10,20,200,300),
-                 (1,30,1050.0,20,10,100,700)",
+                 (1,10,1796577440.0,20,10,100,500),
+                 (1,20,1796577470.0,10,20,200,300),
+                 (1,30,1796577480.0,20,10,100,700)",
                 [],
             )
             .unwrap();
-        let f = focus(&db, "/rec", 10).unwrap();
+        let f = focus(&db, "/rec", 10, "").unwrap();
         assert_eq!(f.total_in, 1200);
         assert_eq!(f.hits_in, 2);
         assert_eq!(f.total_out, 300);
@@ -2605,6 +2748,20 @@ mod tests {
         assert_eq!(f.timeline[1].incoming, 700);
         assert!(f.players.iter().any(|p| p.id == 20 && p.nick == "Враг"));
         assert_eq!(f.nick, "Герой");
+        // Период 20:00 включает удары, 22:00 — нет.
+        let p20 = focus(&db, "/rec", 10, "20:00").unwrap();
+        assert_eq!(p20.total_in, 1200);
+        let p22 = focus(&db, "/rec", 10, "22:00").unwrap();
+        assert_eq!(p22.total_in, 0);
+        // Обмен ударами между A и B.
+        let d = duel(&db, "/rec", 10, 20, "").unwrap();
+        assert_eq!(d.a_nick, "Герой");
+        assert_eq!(d.b_nick, "Враг");
+        assert_eq!((d.a_hits, d.a_damage), (1, 300));
+        assert_eq!((d.b_hits, d.b_damage), (2, 1200));
+        assert_eq!(d.hits.len(), 3);
+        assert_eq!(d.hits[0].outgoing, false);
+        assert_eq!(d.hits[1].outgoing, true);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

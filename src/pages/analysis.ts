@@ -1,7 +1,7 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime, num } from "../util";
 
@@ -61,6 +61,9 @@ interface State {
   focusData?: GvgFocus;
   focusRec?: string;
   focusId?: number;
+  focusPeriod?: string;
+  focusDuel?: FocusDuel;
+  focusDuelKey?: string;
   newInfo?: NewInfo;
   newInfoRec?: string;
   newTab?: string;
@@ -450,6 +453,15 @@ export async function renderAnalysis(): Promise<PageResult> {
             .catch((e) => {
               if (out) out.textContent = `ошибка: ${e}`;
             });
+          return;
+        }
+        const fp = t.closest<HTMLElement>("[data-focus-period]");
+        if (fp) {
+          state.focusPeriod = fp.dataset.focusPeriod || undefined;
+          state.focusData = undefined;
+          state.focusId = 0;
+          state.focusDuel = undefined;
+          void draw();
           return;
         }
         const nt = t.closest<HTMLElement>("[data-newtab]");
@@ -1599,12 +1611,16 @@ async function drawGvgFocus(
   insp: HTMLElement,
 ): Promise<void> {
   list.innerHTML = recList(s);
-  if (s.focusRec !== rec.path) {
+  const period = s.focusPeriod ?? "";
+  const focusKey = `${rec.path}|${period}`;
+  if (s.focusRec !== focusKey) {
     s.focusData = undefined;
     s.focusId = 0;
-    s.focusRec = rec.path;
+    s.focusRec = focusKey;
+    s.focusDuel = undefined;
+    s.focusDuelKey = undefined;
   }
-  if (!s.focusData) s.focusData = await gvgFocus(rec.path, s.focusId ?? 0);
+  if (!s.focusData) s.focusData = await gvgFocus(rec.path, s.focusId ?? 0, period || undefined);
   const f = s.focusData;
   const options = f.players
     .map(
@@ -1614,46 +1630,71 @@ async function drawGvgFocus(
         }${p.guild ? " · " + esc(p.guild) : ""}</option>`,
     )
     .join("");
-  const peerGrid = (box: string, head: string[], rows: string[][], onPick?: (i: number) => void) => {
-    mountGrid(pane, box, head, rows, onPick ? { onSelect: onPick } : {});
+  // Общий список: по каждому игроку урон в обе стороны.
+  const merged = new Map<
+    number,
+    { peer: FocusPeer; out: number; inc: number }
+  >();
+  const take = (p: FocusPeer, dir: "out" | "inc") => {
+    const e = merged.get(p.id) ?? { peer: p, out: 0, inc: 0 };
+    e[dir] += p.damage;
+    if (!e.peer.nick && p.nick) e.peer = p;
+    merged.set(p.id, e);
   };
-  const peerRows = (list: FocusPeer[]) =>
-    list.map((p) => [
-      p.nick || "#" + p.id,
-      p.class,
-      p.guild,
-      String(p.hits),
-      num(p.damage),
-      p.share.toFixed(1) + "%",
-      p.top_skill,
-    ]);
-  const skillRows = (list: FocusSkill[]) =>
-    list.map((k) => [k.name, String(k.hits), num(k.damage), k.share.toFixed(1) + "%"]);
+  for (const p of f.outgoing) take(p, "out");
+  for (const p of f.incoming) take(p, "inc");
+  const peers = [...merged.values()].sort((a, b) => b.out + b.inc - (a.out + a.inc));
+  const peerGridRows = peers.map((x) => [
+    x.peer.nick || "#" + x.peer.id,
+    x.peer.class,
+    x.peer.guild,
+    num(x.out),
+    num(x.inc),
+    "—",
+    x.peer.top_skill,
+  ]);
+  const periodBtn = (p: string, label: string) =>
+    `<button class="btn sm ${period === p ? "pri" : ""}" data-focus-period="${p}">${label}</button>`;
   pane.innerHTML = `
     <div class="card" style="margin:0 0 10px">
       <div class="hd"><span class="t">Фокус ГВГ</span><span class="right"><span class="chip">${f.players.length} участников</span></span></div>
-      <div class="bd" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <select id="focus-select" style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">
-          <option value="0">— выберите персонажа —</option>${options}
-        </select>
-        <span class="muted" style="font-size:11px;max-width:320px">${esc(f.note)}</span>
+      <div class="bd" style="display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="muted" style="font-size:11px">Период:</span>
+          ${periodBtn("", "Всё")}${periodBtn("20:00", "ГВГ 20:00")}${periodBtn("22:00", "ГВГ 22:00")}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="focus-select" style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">
+            <option value="0">— выберите персонажа —</option>${options}
+          </select>
+          <span class="muted" style="font-size:11px;max-width:320px">${esc(f.note)}</span>
+        </div>
       </div>
     </div>
     ${
       f.id
         ? `<div class="tiles">
-             <div class="tile w"><div class="k">Били его</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
-             <div class="tile t"><div class="k">Бил он</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
-             <div class="tile"><div class="k">Нападавших</div><div class="v">${f.incoming.length}</div><div class="s">уникальных</div></div>
-             <div class="tile"><div class="k">Целей</div><div class="v">${f.outgoing.length}</div><div class="s">уникальных</div></div>
+             <div class="tile w"><div class="k">Умер</div><div class="v">—</div><div class="s">смерти пока не разбираются</div></div>
+             <div class="tile t"><div class="k">Убил</div><div class="v">—</div><div class="s">убийства пока не разбираются</div></div>
+             <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
+             <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
+             <div class="tile"><div class="k">Владение катой</div><div class="v">—</div><div class="s">данные не разобраны</div></div>
            </div>
            <div class="card"><div class="hd"><span class="t">Урон по времени · ${esc(f.nick || "#" + f.id)}</span>
              <span class="right"><span class="chip" style="color:#f87171">■ били его</span><span class="chip" style="color:#6aa0f0">■ бил он</span></span></div>
              <div class="bd">${focusChart(f.timeline)}</div></div>
-           <div class="duo">
-             <div class="card"><div class="hd"><span class="t">Били его</span><span class="right"><span class="chip">${f.incoming.length}</span></span></div><div data-gridbox="focus-in"></div></div>
-             <div class="card"><div class="hd"><span class="t">Бил он</span><span class="right"><span class="chip">${f.outgoing.length}</span></span></div><div data-gridbox="focus-out"></div></div>
-           </div>
+           <div class="card"><div class="hd"><span class="t">Игроки · ${peers.length}</span>
+             <span class="right"><span class="chip" style="color:#6aa0f0">■ мой урон</span><span class="chip" style="color:#f87171">■ его урон</span></span></div>
+             <div data-gridbox="focus-peers"></div>
+             <div class="foot"><span>Клик по игроку — его удары по времени. Убийства и смерти пока не разбираются.</span></div></div>
+           ${
+             s.focusDuel
+               ? `<div class="card"><div class="hd"><span class="t">Обмен ударами · ${esc(s.focusDuel.a_nick || "#" + s.focusDuel.a)} против ${esc(s.focusDuel.b_nick || "#" + s.focusDuel.b)}</span>
+                    <span class="right"><span class="chip" style="color:#6aa0f0">мой ${num(s.focusDuel.a_damage)}</span><span class="chip" style="color:#f87171">его ${num(s.focusDuel.b_damage)}</span></span></div>
+                  <div data-gridbox="focus-duel"></div>
+                  ${s.focusDuel.note ? `<div class="foot"><span>${esc(s.focusDuel.note)}</span></div>` : ""}</div>`
+               : ""
+           }
            <div class="duo">
              <div class="card"><div class="hd"><span class="t">Навыки по нему</span></div><div data-gridbox="focus-in-skills"></div></div>
              <div class="card"><div class="hd"><span class="t">Его навыки</span></div><div data-gridbox="focus-out-skills"></div></div>
@@ -1665,29 +1706,46 @@ async function drawGvgFocus(
     sel.onchange = () => {
       s.focusId = Number(sel.value) || 0;
       s.focusData = undefined;
+      s.focusDuel = undefined;
       void drawView(root, s);
     };
   }
   if (f.id) {
-    const pick = (id: number) => {
-      s.focusId = id;
-      s.focusData = undefined;
-      void drawView(root, s);
-    };
-    peerGrid(
-      "focus-in",
-      ["Персонаж", "Класс", "Гильдия", "Ударов", "Урон", "Доля", "Топ навык"],
-      peerRows(f.incoming),
-      (i) => pick(f.incoming[i].id),
-    );
-    peerGrid(
-      "focus-out",
-      ["Персонаж", "Класс", "Гильдия", "Ударов", "Урон", "Доля", "Топ навык"],
-      peerRows(f.outgoing),
-      (i) => pick(f.outgoing[i].id),
-    );
-    peerGrid("focus-in-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.incoming_skills));
-    peerGrid("focus-out-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.outgoing_skills));
+    mountGrid(pane, "focus-peers", ["Персонаж", "Класс", "Гильдия", "Мой урон", "Его урон", "Убил/умер", "Топ навык"], peerGridRows, {
+      onSelect: (i) => {
+        const peer = peers[i];
+        if (!peer) return;
+        const key = `${rec.path}|${f.id}|${peer.peer.id}|${period}`;
+        if (s.focusDuelKey === key) {
+          s.focusDuelKey = undefined;
+          s.focusDuel = undefined;
+          void drawView(root, s);
+          return;
+        }
+        void gvgDuel(rec.path, f.id, peer.peer.id, period || undefined)
+          .then((d) => {
+            s.focusDuel = d;
+            s.focusDuelKey = key;
+            void drawView(root, s);
+          })
+          .catch((e) => alert(String(e)));
+      },
+    });
+    if (s.focusDuel) {
+      const rows = s.focusDuel.hits.map((h) => [
+        h.time,
+        h.skill,
+        num(h.damage),
+        h.outgoing ? "я → он" : "он → я",
+      ]);
+      mountGrid(pane, "focus-duel", ["Время", "Навык", "Урон", "Кто"], rows, {
+        rowClass: (i) => (s.focusDuel?.hits[i]?.outgoing ? "hit-out" : "hit-in"),
+      });
+    }
+    const skillRows = (list: FocusSkill[]) =>
+      list.map((k) => [k.name, String(k.hits), num(k.damage), k.share.toFixed(1) + "%"]);
+    mountGrid(pane, "focus-in-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.incoming_skills));
+    mountGrid(pane, "focus-out-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.outgoing_skills));
   }
   insp.innerHTML = `
     <h3>${f.id ? esc(f.nick || "#" + f.id) : "Фокус ГВГ"}</h3>
@@ -1697,6 +1755,7 @@ async function drawGvgFocus(
              <span class="k">ID</span><span class="v">${f.id}</span>
              <span class="k">Класс</span><span class="v">${esc(f.class) || "—"}</span>
              <span class="k">Гильдия</span><span class="v">${esc(f.guild) || "—"}</span>
+             <span class="k">Период</span><span class="v">${period ? esc(period) : "всё ГВГ"}</span>
              <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
            </div>`
         : `<div class="muted" style="font-size:12px">Выберите персонажа, чтобы увидеть, кто его бил и кого бил он.</div>`

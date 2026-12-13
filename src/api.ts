@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, Guild, GvgFocus, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgFocus, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -264,13 +264,14 @@ export async function gvgReport(session: string): Promise<GvgReport> {
 }
 
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
-export async function gvgFocus(session: string, id: number): Promise<GvgFocus> {
+export async function gvgFocus(session: string, id: number, period?: string): Promise<GvgFocus> {
   if (!inTauri()) {
     return {
       id,
       nick: "",
       class: "",
       guild: "",
+      period: period ?? "",
       total_in: 0,
       total_out: 0,
       hits_in: 0,
@@ -284,7 +285,20 @@ export async function gvgFocus(session: string, id: number): Promise<GvgFocus> {
       note: "разбор ГВГ доступен только в приложении PW Warden",
     };
   }
-  return invoke<GvgFocus>("gvg_focus", { session, id });
+  return invoke<GvgFocus>("gvg_focus", { session, id, period: period ?? null });
+}
+
+/** Удары между двумя персонажами: A по B и B по A. */
+export async function gvgDuel(
+  session: string,
+  a: number,
+  b: number,
+  period?: string,
+): Promise<FocusDuel> {
+  if (!inTauri()) {
+    return { a, b, a_nick: "", b_nick: "", a_damage: 0, b_damage: 0, a_hits: 0, b_hits: 0, hits: [], note: "только в приложении" };
+  }
+  return invoke<FocusDuel>("gvg_duel", { session, a, b, period: period ?? null });
 }
 
 /** Отчёт ГВГ по выбранным записям без двойного счёта. */

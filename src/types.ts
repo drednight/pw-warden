@@ -140,12 +140,37 @@ export interface FocusPoint {
   outgoing: number;
 }
 
+/** Один удар между двумя игроками. */
+export interface FocusHit {
+  t: number;
+  time: string;
+  skill: string;
+  damage: number;
+  outgoing: boolean;
+}
+
+/** Обмен ударами между двумя персонажами. */
+export interface FocusDuel {
+  a: number;
+  b: number;
+  a_nick: string;
+  b_nick: string;
+  a_damage: number;
+  b_damage: number;
+  a_hits: number;
+  b_hits: number;
+  hits: FocusHit[];
+  note: string;
+}
+
 /** Разбор ГВГ вокруг одного персонажа. */
 export interface GvgFocus {
   id: number;
   nick: string;
   class: string;
   guild: string;
+  /** Выбранный период: пусто, 20:00 или 22:00. */
+  period?: string;
   total_in: number;
   total_out: number;
   hits_in: number;
