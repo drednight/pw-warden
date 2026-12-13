@@ -228,7 +228,7 @@ fn write_damage(path: &Path, hits: &[damage::Hit]) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_coverage(path: &Path, s2c: &Coverage, c2s: &Coverage) -> Result<(), String> {
+pub(crate) fn write_coverage(path: &Path, s2c: &Coverage, c2s: &Coverage) -> Result<(), String> {
     let mut text = String::from("\u{feff}");
     text.push_str("поток;всего;разобрано;потеряно;известно;неизвестно;пакетов\n");
     for (name, c) in [("s2c", s2c), ("c2s", c2s)] {
@@ -240,7 +240,7 @@ fn write_coverage(path: &Path, s2c: &Coverage, c2s: &Coverage) -> Result<(), Str
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_report(path: &Path, report: &ParseReport) -> Result<(), String> {
+pub(crate) fn write_report(path: &Path, report: &ParseReport) -> Result<(), String> {
     let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }

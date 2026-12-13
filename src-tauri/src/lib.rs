@@ -1947,35 +1947,363 @@ impl PcapInput {
 
 /// Приёмник движка: пишет расшифрованные потоки файлами в папку
 /// и запоминает время каждого пакета для последующего разбора.
+///
+/// Потоки разных соединений пишутся раздельно (`s2c_1.bin`, `s2c_2.bin`, …),
+/// иначе два параллельных окна клиента перемешиваются в одном файле и разбор
+/// теряет данные.
 struct StreamSink {
     dir: PathBuf,
     files: BTreeMap<String, std::fs::File>,
+    /// Соединение → номер потока (1, 2, …).
+    conns: BTreeMap<String, usize>,
     packets: Arc<Mutex<u64>>,
-    times: Arc<Mutex<PacketTimes>>,
+    /// Времена пакетов по номеру потока.
+    times: Arc<Mutex<BTreeMap<usize, PacketTimes>>>,
+}
+
+impl StreamSink {
+    fn index(&mut self, conn: &pwcap::ConnKey) -> usize {
+        let key = pwcap::net::conn_str(conn);
+        if let Some(i) = self.conns.get(&key) {
+            return *i;
+        }
+        let i = self.conns.len() + 1;
+        self.conns.insert(key, i);
+        i
+    }
 }
 
 impl pwcap::Sink for StreamSink {
-    fn on_stream(&mut self, _conn: &pwcap::ConnKey, name: &str, data: &[u8]) {
+    fn on_stream(&mut self, conn: &pwcap::ConnKey, name: &str, data: &[u8]) {
         use std::io::Write;
-        if !self.files.contains_key(name) {
+        let idx = self.index(conn);
+        let key = format!("{name}_{idx}");
+        if !self.files.contains_key(&key) {
             let _ = std::fs::create_dir_all(&self.dir);
-            if let Ok(f) = std::fs::File::create(self.dir.join(format!("{name}.bin"))) {
-                self.files.insert(name.to_string(), f);
+            if let Ok(f) = std::fs::File::create(self.dir.join(format!("{key}.bin"))) {
+                self.files.insert(key.clone(), f);
             }
         }
-        if let Some(f) = self.files.get_mut(name) {
+        if let Some(f) = self.files.get_mut(&key) {
             let _ = f.write_all(data);
         }
     }
 
-    fn on_packet(&mut self, _conn: &pwcap::ConnKey, pkt: &pwcap::Packet) {
+    fn on_packet(&mut self, conn: &pwcap::ConnKey, pkt: &pwcap::Packet) {
         if let Ok(mut n) = self.packets.lock() {
             *n += 1;
         }
+        let idx = self.index(conn);
         if let Ok(mut times) = self.times.lock() {
-            times.push(pkt.direction.as_str(), pkt.opcode, pkt.ts);
+            times
+                .entry(idx)
+                .or_default()
+                .push(pkt.direction.as_str(), pkt.opcode, pkt.ts);
         }
     }
+}
+
+/// Базовые имена потоков (`s2c`, `c2s`, …) и номера соединений.
+fn stream_files(streams: &Path) -> (BTreeSet<String>, BTreeSet<usize>) {
+    let mut names = BTreeSet::new();
+    let mut indexes = BTreeSet::new();
+    let Ok(rd) = std::fs::read_dir(streams) else {
+        return (names, indexes);
+    };
+    for e in rd.flatten() {
+        let fname = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = fname.strip_suffix(".bin") else {
+            continue;
+        };
+        let Some((base, idx)) = stem.rsplit_once('_') else {
+            continue;
+        };
+        let Ok(i) = idx.parse::<usize>() else {
+            continue;
+        };
+        names.insert(base.to_string());
+        indexes.insert(i);
+    }
+    (names, indexes)
+}
+
+/// Первые `n` байт файла.
+fn file_prefix(path: &Path, n: u64) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(n).read_to_end(&mut buf);
+    }
+    buf
+}
+
+/// Одинаковые ли потоки: сравниваем начало файлов (рукопожатие уникально).
+fn same_stream(streams: &Path, base: &str, a: usize, b: usize) -> bool {
+    let pa = streams.join(format!("{base}_{a}.bin"));
+    let pb = streams.join(format!("{base}_{b}.bin"));
+    if !pa.is_file() || !pb.is_file() {
+        return false;
+    }
+    let x = file_prefix(&pa, 64 * 1024);
+    let y = file_prefix(&pb, 64 * 1024);
+    !x.is_empty() && x == y
+}
+
+fn stream_size(streams: &Path, base: &str, idx: usize) -> u64 {
+    std::fs::metadata(streams.join(format!("{base}_{idx}.bin")))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+/// Разобрать потоки всех соединений и свести результат в одну папку.
+fn parse_streams(
+    out: &Path,
+    streams: &Path,
+    times: &BTreeMap<usize, PacketTimes>,
+) -> Result<parse::ParseReport, String> {
+    let (names, indexes) = stream_files(streams);
+    if indexes.is_empty() {
+        return Err("нет расшифрованных потоков".into());
+    }
+    // Одно и то же соединение может быть снято дважды с разных интерфейсов:
+    // потоки совпадают по началу, а один короче. Оставляем самую полную копию.
+    let mut keep: Vec<usize> = Vec::new();
+    let mut dups: Vec<usize> = Vec::new();
+    for idx in indexes {
+        let same = keep
+            .iter()
+            .copied()
+            .find(|&k| same_stream(streams, "c2s", k, idx) || same_stream(streams, "s2c", k, idx));
+        match same {
+            Some(k) => {
+                let pos = keep.iter().position(|x| *x == k).unwrap();
+                if stream_size(streams, "s2c", idx) > stream_size(streams, "s2c", k) {
+                    keep[pos] = idx;
+                    dups.push(k);
+                } else {
+                    dups.push(idx);
+                }
+            }
+            None => keep.push(idx),
+        }
+    }
+    // Дубли переименовываем, чтобы они больше не считались потоками.
+    for i in &dups {
+        for base in &names {
+            let src = streams.join(format!("{base}_{i}.bin"));
+            if src.is_file() {
+                let _ = std::fs::rename(&src, streams.join(format!("{base}_dup{i}.bin")));
+            }
+        }
+    }
+    if keep.len() == 1 {
+        // Одно соединение: оставляем привычные имена s2c.bin / c2s.bin.
+        let idx = keep[0];
+        for base in &names {
+            let src = streams.join(format!("{base}_{idx}.bin"));
+            if src.is_file() {
+                let dst = streams.join(format!("{base}.bin"));
+                if dst.exists() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+            }
+        }
+        let t = times.get(&idx).cloned().unwrap_or_default();
+        return parse::process(out, &t);
+    }
+
+    // Несколько соединений (например, два окна клиента): каждое разбираем
+    // отдельно, иначе потоки перемешиваются.
+    let mut reports: Vec<(PathBuf, parse::ParseReport)> = Vec::new();
+    let mut temps: Vec<PathBuf> = Vec::new();
+    for idx in keep {
+        let tdir = out.join(format!(".conn{idx}"));
+        let tstreams = tdir.join("расшифровка");
+        std::fs::create_dir_all(&tstreams).map_err(|e| e.to_string())?;
+        for base in &names {
+            let src = streams.join(format!("{base}_{idx}.bin"));
+            if src.is_file() {
+                let dst = tstreams.join(format!("{base}.bin"));
+                // Жёсткая ссылка вместо переноса: исходные потоки остаются
+                // в папке записи после разбора.
+                if std::fs::hard_link(&src, &dst).is_err() {
+                    std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        if !tstreams.join("s2c.bin").is_file() && !tstreams.join("c2s.bin").is_file() {
+            let _ = std::fs::remove_dir_all(&tdir);
+            continue;
+        }
+        let t = times.get(&idx).cloned().unwrap_or_default();
+        match parse::process(&tdir, &t) {
+            Ok(rep) => {
+                reports.push((tdir.clone(), rep));
+                temps.push(tdir);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tdir);
+                return Err(e);
+            }
+        }
+    }
+    let merged = merge_parses(out, &reports)?;
+    for t in temps {
+        let _ = std::fs::remove_dir_all(t);
+    }
+    Ok(merged)
+}
+
+/// Слить таблицы разных соединений: строки объединяются, точные дубли убираются.
+fn concat_tables(items: Vec<TableData>) -> TableData {
+    let mut header: Vec<String> = Vec::new();
+    for t in &items {
+        for h in &t.header {
+            if !header.iter().any(|x| x == h) {
+                header.push(h.clone());
+            }
+        }
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+    for t in items {
+        let map: Vec<Option<usize>> = header
+            .iter()
+            .map(|h| t.header.iter().position(|x| x == h))
+            .collect();
+        for r in t.rows {
+            let row: Vec<String> = map
+                .iter()
+                .map(|i| match i {
+                    Some(i) => r.get(*i).cloned().unwrap_or_default(),
+                    None => String::new(),
+                })
+                .collect();
+            if seen.insert(row.clone()) {
+                rows.push(row);
+            }
+        }
+    }
+    TableData { header, rows }
+}
+
+/// Свести разборы отдельных соединений в общую папку.
+fn merge_parses(
+    dst: &Path,
+    reports: &[(PathBuf, parse::ParseReport)],
+) -> Result<parse::ParseReport, String> {
+    let mut report = parse::ParseReport {
+        parser_version: parse::PARSER_VERSION.to_string(),
+        ..Default::default()
+    };
+    // Таблицы.
+    let mut tables: BTreeMap<String, Vec<TableData>> = BTreeMap::new();
+    let mut prov: BTreeMap<String, String> = BTreeMap::new();
+    for (dir, _) in reports {
+        let tdir = dir.join("таблицы");
+        let Ok(rd) = std::fs::read_dir(&tdir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".provenance.jsonl") {
+                if let Ok(text) = std::fs::read_to_string(e.path()) {
+                    prov.entry(name).or_default().push_str(&text);
+                }
+            } else if name.ends_with(".csv") {
+                if let Ok((header, rows)) = read_csv(&e.path()) {
+                    tables.entry(name).or_default().push(TableData { header, rows });
+                }
+            }
+        }
+    }
+    let out_tables = dst.join("таблицы");
+    std::fs::create_dir_all(&out_tables).map_err(|e| e.to_string())?;
+    if let Ok(rd) = std::fs::read_dir(&out_tables) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    for (name, items) in tables {
+        let merged = concat_tables(items);
+        write_csv(&out_tables.join(&name), &merged.header, &merged.rows)?;
+        report
+            .tables
+            .insert(name.trim_end_matches(".csv").to_string(), merged.rows.len());
+    }
+    for (name, text) in prov {
+        let _ = std::fs::write(out_tables.join(name), text);
+    }
+
+    // Чат: строки всех соединений, по времени МСК.
+    let mut chat_header: Vec<String> = Vec::new();
+    let mut chat_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("чат_весь.csv")) {
+            if chat_header.is_empty() {
+                chat_header = h;
+            }
+            chat_rows.extend(rows);
+        }
+    }
+    if !chat_rows.is_empty() {
+        let key = chat_header
+            .iter()
+            .position(|x| x == "Время МСК")
+            .unwrap_or(0);
+        chat_rows.sort_by(|a, b| a.get(key).cmp(&b.get(key)));
+        write_csv(&dst.join("чат_весь.csv"), &chat_header, &chat_rows)?;
+    }
+    report.chat = chat_rows.len();
+
+    // Урон: строки всех соединений, по времени.
+    let mut dmg_header: Vec<String> = Vec::new();
+    let mut dmg_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("damage.csv")) {
+            if dmg_header.is_empty() {
+                dmg_header = h;
+            }
+            dmg_rows.extend(rows);
+        }
+    }
+    if !dmg_rows.is_empty() {
+        let key = dmg_header.iter().position(|x| x == "время").unwrap_or(0);
+        dmg_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        write_csv(&dst.join("damage.csv"), &dmg_header, &dmg_rows)?;
+    }
+    report.damage = dmg_rows.len();
+
+    // Покрытие и отчёт.
+    for (_, r) in reports {
+        report.s2c.total += r.s2c.total;
+        report.s2c.covered += r.s2c.covered;
+        report.s2c.lost += r.s2c.lost;
+        report.s2c.known += r.s2c.known;
+        report.s2c.unknown += r.s2c.unknown;
+        report.s2c.packets += r.s2c.packets;
+        report.c2s.total += r.c2s.total;
+        report.c2s.covered += r.c2s.covered;
+        report.c2s.lost += r.c2s.lost;
+        report.c2s.known += r.c2s.known;
+        report.c2s.unknown += r.c2s.unknown;
+        report.c2s.packets += r.c2s.packets;
+        report.gaps += r.gaps;
+        if !r.error.is_empty() {
+            if !report.error.is_empty() {
+                report.error.push_str("; ");
+            }
+            report.error.push_str(&r.error);
+        }
+    }
+    parse::write_coverage(&dst.join("покрытие.csv"), &report.s2c, &report.c2s)?;
+    parse::write_report(&dst.join("разбор.json"), &report)?;
+    Ok(report)
 }
 
 /// Расшифровать pcap/pcapng и сразу разобрать таблицы и чат.
@@ -2222,6 +2550,16 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let streams = out.join("расшифровка");
     std::fs::create_dir_all(&streams).map_err(|e| e.to_string())?;
+    // Старые потоки этой записи удаляем: иначе после повторного разбора
+    // останутся файлы прошлого запуска (с другим числом соединений).
+    if let Ok(rd) = std::fs::read_dir(&streams) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if (name.starts_with("s2c") || name.starts_with("c2s")) && name != "s2c_восстановленный.bin" {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     on_stage("keys", None);
     let keys = paths::keys_path();
     if let Some(parent) = keys.parent() {
@@ -2255,10 +2593,11 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
     let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
     let mut engine = pwcap::Engine::new(Some(store), 29000);
     let packets = Arc::new(Mutex::new(0u64));
-    let times = Arc::new(Mutex::new(PacketTimes::default()));
+    let times = Arc::new(Mutex::new(BTreeMap::<usize, PacketTimes>::new()));
     engine.add_sink(Box::new(StreamSink {
-        dir: streams,
+        dir: streams.clone(),
         files: BTreeMap::new(),
+        conns: BTreeMap::new(),
         packets: packets.clone(),
         times: times.clone(),
     }));
@@ -2300,9 +2639,9 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
             out.display()
         ));
     }
-    let times = times.lock().map(|t| t.clone()).unwrap_or_default();
+    let times_by_conn = times.lock().map(|t| t.clone()).unwrap_or_default();
     on_stage("tables", None);
-    let parsed = match parse::process(&out, &times) {
+    let parsed = match parse_streams(&out, &streams, &times_by_conn) {
         Ok(report) => {
             on_stage("db", None);
             if let Some(db) = db {
@@ -3698,6 +4037,25 @@ mod tests {
         assert_eq!(recording_label(nested), "Ник / 06-12-2026 20-17");
         let plain = recordings_root().join("06-12-2026 20-17");
         assert_eq!(recording_label(&plain), "06-12-2026 20-17");
+    }
+
+    #[test]
+    fn concat_tables_keeps_distinct_rows() {
+        let a = TableData {
+            header: vec!["id".into(), "Слот".into(), "Камни".into()],
+            rows: vec![vec!["7".into(), "2".into(), "68156".into()]],
+        };
+        let b = TableData {
+            header: vec!["id".into(), "Слот".into(), "Камни".into()],
+            rows: vec![
+                vec!["7".into(), "2".into(), "68156".into()],
+                vec!["7".into(), "3".into(), "38155".into()],
+            ],
+        };
+        let m = concat_tables(vec![a, b]);
+        assert_eq!(m.header.len(), 3);
+        assert_eq!(m.rows.len(), 2, "{:?}", m.rows);
+        assert!(m.rows.iter().any(|r| r[1] == "3"));
     }
 
     #[test]
