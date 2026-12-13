@@ -19,7 +19,8 @@
     .top { display:flex; align-items:center; gap:10px; margin-bottom:14px; }
     .top .mark { color:var(--accent); font-size:20px; }
     .top h1 { font-size:20px; color:var(--heading); font-weight:700; }
-    .top .sub { margin-left:auto; color:var(--faint); font-size:12px; }
+    .top .sub { color:var(--faint); font-size:12px; }
+    .top .ver { margin-left:auto; color:var(--good); font-size:11.5px; border:1px solid rgba(92,200,150,.4); background:rgba(92,200,150,.08); border-radius:999px; padding:3px 9px; white-space:nowrap; }
     .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; margin-bottom:12px; }
     .card h2 { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:10px; font-weight:600; }
     .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
@@ -65,6 +66,7 @@
       <span class="mark">◆</span>
       <h1>PW Warden Recorder</h1>
       <span class="sub">запись трафика для расшифровки</span>
+      <span class="ver" id="ver">фильтр 29000</span>
     </div>
 
     <div class="card">
@@ -104,13 +106,15 @@
         <li>Нажмите <b>«Начать запись»</b>.</li>
         <li><b>Войдите в игру</b> и играйте как обычно: запись идёт фоном. Следите, чтобы индикаторы «рукопожатие» и «ключи» стали зелёными.</li>
         <li>После игры нажмите <b>«Остановить запись»</b> и дождитесь надписи «Готово» и числа ключей.</li>
-        <li>Нажмите <b>«Открыть последнюю запись»</b> и отправьте папку целиком.</li>
+        <li>Нажмите <b>«Собрать ZIP»</b> и отправьте получившийся ZIP-файл.</li>
       </ol>
       <div class="note">
         Важно: запись нужно начинать <b>до входа в игру</b>, иначе ключи сессии не выведутся.
-        Внутри папки уже лежат <span class="kbd">запись.pcap</span> и
-        <span class="kbd">ключи.txt</span> — отправлять нужно всю папку.
-        Если закрыть окно во время записи, она остановится и сохранится.
+        Внутри папки лежат <span class="kbd">запись.pcap</span> и
+        <span class="kbd">ключи.txt</span> — ZIP собирает их вместе.
+        Крестик прячет окно в трей, запись продолжается; выход — через значок в трее.
+        Эта версия пишет <b>только трафик игры</b>. Если файл за час больше ~100 МБ,
+        скорее всего запущена старая версия Recorder.
       </div>
     </div>
 
@@ -229,9 +233,9 @@
         $("open-last").style.display = "";
         $("zip-last").style.display = "";
         if (r.keys > 0) {
-          show("Готово. Ключей: " + r.keys + ". Отправьте папку целиком:\n" + r.folder, "ok");
+          show("Готово. Ключей: " + r.keys + ". Нажмите «Собрать ZIP» и отправьте ZIP-файл:\n" + r.folder, "ok");
         } else {
-          show("Запись сохранена, но ключи не выведены: вероятно, вход в игру был до начала записи. Отправьте папку — разберёмся.\n" + r.folder, "warn");
+          show("Запись сохранена, но ключи не выведены: вероятно, вход в игру был до начала записи. Нажмите «Собрать ZIP» и отправьте его — разберёмся.\n" + r.folder, "warn");
         }
       } catch (e) {
         show(String(e));
@@ -256,6 +260,7 @@
 
     (async () => {
       try {
+        $("ver").textContent = "v" + (await invoke("app_version")) + " · фильтр 29000";
         $("nick").value = await invoke("settings_get");
         $("path").textContent = await invoke("recording_root");
         const s = await invoke("capture_status");

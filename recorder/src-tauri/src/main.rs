@@ -185,6 +185,12 @@ fn merge_keys(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, old).map_err(|e| e.to_string())
 }
 
+/// Версия Recorder: помощник может проверить, что у него сборка с фильтром.
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 #[tauri::command]
 fn recording_root(app: tauri::AppHandle) -> Result<String, String> {
     Ok(app_root(&app)?.display().to_string())
@@ -535,6 +541,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            app_version,
             recording_root,
             settings_get,
             settings_save,
