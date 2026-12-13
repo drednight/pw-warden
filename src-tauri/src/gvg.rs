@@ -316,24 +316,37 @@ fn same_dragon(a: &GvgDragon, b: &GvgDragon) -> bool {
         let n = name.trim();
         !n.is_empty() && !n.to_ascii_lowercase().starts_with("0x")
     };
-    let span = |d: &GvgDragon| {
-        time_secs(&d.start).map(|s| (s as f64, s as f64 + d.duration.max(1.0)))
+    let an = a.name.trim();
+    let bn = b.name.trim();
+    let same_name = !an.is_empty() && an.to_lowercase() == bn.to_lowercase();
+    let start_close = starts_close(&a.start, &b.start);
+    let spawn_close = match (&a.spawn, &b.spawn) {
+        (Some(x), Some(y)) => starts_close(x, y),
+        _ => false,
     };
-    let time_ok = match (span(a), span(b)) {
-        (Some((a0, a1)), Some((b0, b1))) => {
-            let overlap = a1.min(b1) - a0.max(b0);
-            overlap >= 15.0 || starts_close(&a.start, &b.start)
+    let overlap = match (
+        time_secs(&a.start),
+        time_secs(&b.start),
+    ) {
+        (Some(a0), Some(b0)) => {
+            let a1 = a0 as f64 + a.duration.max(1.0);
+            let b1 = b0 as f64 + b.duration.max(1.0);
+            a1.min(b1) - (a0 as f64).max(b0 as f64)
         }
-        _ => a.start == b.start,
+        _ => 0.0,
+    };
+    // Настоящие имена берём из сообщений о появлении: сравниваем время
+    // появления или начала боя, но не растягиваем на весь час — иначе два
+    // разных «Древних дракона» сольются.
+    let time_ok = if real(an) && real(bn) {
+        start_close || spawn_close
+    } else {
+        start_close || spawn_close || overlap >= 15.0
     };
     if !time_ok {
         return false;
     }
-
-    let an = a.name.trim();
-    let bn = b.name.trim();
-    // to_lowercase, а не eq_ignore_ascii_case: имена драконов кириллические.
-    if an.to_lowercase() == bn.to_lowercase() {
+    if same_name {
         return true;
     }
     if real(an) && real(bn) {
