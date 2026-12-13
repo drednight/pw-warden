@@ -61,6 +61,8 @@ interface State {
   mapKey?: string;
   mapPeriod?: string;
   mapPlayer?: number;
+  mapTime?: number;
+  mapTimer?: number;
   redraw?: () => Promise<void>;
   gvgAll?: GvgHistory;
   gvgAllKey?: string;
@@ -826,6 +828,10 @@ export async function renderAnalysis(): Promise<PageResult> {
 }
 
 async function drawView(root: HTMLElement, s: State): Promise<void> {
+  if (s.view !== "gvg_map" && s.mapTimer) {
+    window.clearInterval(s.mapTimer);
+    s.mapTimer = undefined;
+  }
   root.querySelector(".ws")?.classList.toggle("focus", s.focus);
   const list = root.querySelector<HTMLElement>("#an-list")!;
   const pane = root.querySelector<HTMLElement>("#an-pane")!;
@@ -1853,8 +1859,31 @@ async function drawMap(
     insp.innerHTML = `<h3>Карта ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
     return;
   }
+  if (s.mapTimer) {
+    window.clearInterval(s.mapTimer);
+    s.mapTimer = undefined;
+  }
+  let tMin = Infinity;
+  let tMax = -Infinity;
+  for (const t of [...m.tracks, ...m.dragons]) {
+    for (const p of t.points) {
+      if (p[0] < tMin) tMin = p[0];
+      if (p[0] > tMax) tMax = p[0];
+    }
+  }
+  if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+    tMin = 0;
+    tMax = 1;
+  }
+  if (s.mapTime === undefined || s.mapTime < tMin || s.mapTime > tMax) s.mapTime = tMax;
+  const cutoff = s.mapTime;
   const selected = m.tracks.find((t) => t.id === s.mapPlayer);
   const dist = selected ? mapDistance(selected, m.dragons) : undefined;
+  const closest = m.tracks
+    .map((t) => ({ t, d: mapDistance(t, m.dragons) }))
+    .filter((x): x is { t: (typeof m.tracks)[number]; d: { min: number; avg: number } } => !!x.d)
+    .sort((a, b) => a.d.avg - b.d.avg)
+    .slice(0, 8);
   const periods: [string, string][] = [
     ["", "всё ГВГ"],
     ["20:00", "20:00"],
@@ -1878,6 +1907,11 @@ async function drawMap(
           )
           .join("")}
       </select>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+      <button class="btn sm" id="map-play" title="Проиграть бой">▶</button>
+      <input id="map-time" type="range" min="${Math.floor(tMin)}" max="${Math.ceil(tMax)}" step="1" value="${Math.floor(cutoff)}" style="flex:1;min-width:160px;accent-color:#6aa0f0" />
+      <span id="map-time-label" class="muted" style="font-size:12px;min-width:64px;text-align:right">${mapClock(cutoff)}</span>
     </div>
     <div style="position:relative;background:#11141a;border:1px solid var(--border);border-radius:10px;overflow:hidden">
       <canvas id="gvg-map" width="960" height="620" style="display:block;width:100%;height:auto"></canvas>
@@ -1911,6 +1945,23 @@ async function drawMap(
       <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
     </div>
     <div class="muted" style="font-size:11px;margin-top:8px;word-break:break-word">X ${m.min_x.toFixed(0)}…${m.max_x.toFixed(0)} · Z ${m.min_z.toFixed(0)}…${m.max_z.toFixed(0)}</div>
+    ${
+      closest.length
+        ? `<div style="margin-top:10px;font-size:12px;color:var(--muted)">Ближе всех к дракону:</div>
+           <div style="margin-top:4px">
+             ${closest
+               .map(
+                 (x) =>
+                   `<div class="file" style="cursor:pointer" data-map-pick="${x.t.id}">
+                      <span style="color:${guildColor(x.t.guild)}">●</span>
+                      <span class="nm">${esc(x.t.nick)}</span>
+                      <span class="sz">${x.d.avg.toFixed(0)}</span>
+                    </div>`,
+               )
+               .join("")}
+           </div>`
+        : ""
+    }
     <div style="margin-top:10px;font-size:12px;color:var(--muted)">Больше всего точек:</div>
     <div style="margin-top:4px">
       ${m.tracks
@@ -1928,11 +1979,39 @@ async function drawMap(
         .join("")}
     </div>`;
   const canvas = pane.querySelector<HTMLCanvasElement>("#gvg-map")!;
-  drawMapCanvas(canvas, m, selected);
+  const timeInput = pane.querySelector<HTMLInputElement>("#map-time")!;
+  const timeLabel = pane.querySelector<HTMLElement>("#map-time-label")!;
+  const redrawAt = (v: number) => {
+    s.mapTime = v;
+    timeLabel.textContent = mapClock(v);
+    drawMapCanvas(canvas, m, selected, v);
+  };
+  drawMapCanvas(canvas, m, selected, cutoff);
   if (selected) {
     const dc = pane.querySelector<HTMLCanvasElement>("#map-dist");
     if (dc && dist) drawDistance(dc, selected, m.dragons);
   }
+  timeInput.oninput = () => redrawAt(Number(timeInput.value));
+  pane.querySelector<HTMLElement>("#map-play")!.onclick = () => {
+    const btn = pane.querySelector<HTMLElement>("#map-play")!;
+    if (s.mapTimer) {
+      window.clearInterval(s.mapTimer);
+      s.mapTimer = undefined;
+      btn.textContent = "▶";
+      return;
+    }
+    btn.textContent = "⏸";
+    s.mapTimer = window.setInterval(() => {
+      const next = Math.min(tMax, (s.mapTime ?? tMin) + 2);
+      timeInput.value = String(Math.floor(next));
+      redrawAt(next);
+      if (next >= tMax) {
+        window.clearInterval(s.mapTimer!);
+        s.mapTimer = undefined;
+        btn.textContent = "▶";
+      }
+    }, 250);
+  };
   pane.querySelectorAll<HTMLElement>("[data-map-period]").forEach((b) => {
     b.onclick = () => {
       s.mapPeriod = b.dataset.mapPeriod || "";
@@ -1953,6 +2032,13 @@ async function drawMap(
   });
 }
 
+function mapClock(t: number): string {
+  if (!t) return "";
+  const d = new Date((t + 3 * 3600) * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+
 function guildColor(name: string): string {
   const n = name.trim().toLowerCase();
   if (n === "eternals") return "#6aa0f0";
@@ -1960,7 +2046,12 @@ function guildColor(name: string): string {
   return "#8a93a0";
 }
 
-function drawMapCanvas(canvas: HTMLCanvasElement, m: GvgMap, selected?: { id: number }): void {
+function drawMapCanvas(
+  canvas: HTMLCanvasElement,
+  m: GvgMap,
+  selected?: { id: number },
+  cutoff?: number,
+): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const W = canvas.width;
@@ -1987,52 +2078,64 @@ function drawMapCanvas(canvas: HTMLCanvasElement, m: GvgMap, selected?: { id: nu
   ctx.strokeStyle = "rgba(255,255,255,.08)";
   ctx.lineWidth = 1;
   ctx.strokeRect(pad, pad, iw, ih);
+  const upto = (pts: [number, number, number][]) =>
+    cutoff == null ? pts : pts.filter((p) => p[0] <= cutoff);
   // Треки игроков: фоном.
   for (const t of m.tracks) {
     if (selected && t.id === selected.id) continue;
+    const pts = upto(t.points);
+    if (!pts.length) continue;
     ctx.strokeStyle = guildColor(t.guild) + "44";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    t.points.forEach((p, i) => {
+    pts.forEach((p, i) => {
       const x = px(p[1]), z = pz(p[2]);
       if (i === 0) ctx.moveTo(x, z);
       else ctx.lineTo(x, z);
     });
     ctx.stroke();
+    const last = pts[pts.length - 1];
+    ctx.fillStyle = guildColor(t.guild);
+    ctx.beginPath();
+    ctx.arc(px(last[1]), pz(last[2]), 2.2, 0, Math.PI * 2);
+    ctx.fill();
   }
   // Драконы.
   for (const d of m.dragons) {
+    const pts = upto(d.points);
+    if (!pts.length) continue;
     ctx.strokeStyle = "#f0ba62";
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
-    d.points.forEach((p, i) => {
+    pts.forEach((p, i) => {
       const x = px(p[1]), z = pz(p[2]);
       if (i === 0) ctx.moveTo(x, z);
       else ctx.lineTo(x, z);
     });
     ctx.stroke();
-    const last = d.points[d.points.length - 1];
+    const last = pts[pts.length - 1];
     if (last) {
       ctx.fillStyle = "#f0ba62";
       ctx.beginPath();
-      ctx.arc(px(last[1]), pz(last[2]), 3, 0, Math.PI * 2);
+      ctx.arc(px(last[1]), pz(last[2]), 4, 0, Math.PI * 2);
       ctx.fill();
     }
   }
   // Выбранный игрок.
   const cur = selected ? m.tracks.find((t) => t.id === selected.id) : undefined;
   if (cur) {
+    const pts = upto(cur.points);
     ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 3;
     ctx.beginPath();
-    cur.points.forEach((p, i) => {
+    pts.forEach((p, i) => {
       const x = px(p[1]), z = pz(p[2]);
       if (i === 0) ctx.moveTo(x, z);
       else ctx.lineTo(x, z);
     });
     ctx.stroke();
-    const first = cur.points[0];
-    const last = cur.points[cur.points.length - 1];
+    const first = pts[0];
+    const last = pts[pts.length - 1];
     if (first) {
       ctx.fillStyle = "#5cc896";
       ctx.beginPath();
