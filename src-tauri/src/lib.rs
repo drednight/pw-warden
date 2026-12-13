@@ -3064,13 +3064,18 @@ fn gvg_tool_path(app: &tauri::AppHandle) -> Option<(PathBuf, bool)> {
         return Some((dev_py, false));
     }
     let res = app.path().resource_dir().ok()?;
-    let exe = res.join("gvg_report.exe");
-    if exe.is_file() {
-        return Some((exe, true));
-    }
-    let py = res.join("gvg_report_app.py");
-    if py.is_file() {
-        return Some((py, false));
+    // Tauri кладёт ресурсы с сохранением относительного пути
+    // (`resources/gvg_report.exe`), но в некоторых сборках файл лежит прямо
+    // в корне ресурсов. Проверяем оба места.
+    for dir in [res.clone(), res.join("resources")] {
+        let exe = dir.join("gvg_report.exe");
+        if exe.is_file() {
+            return Some((exe, true));
+        }
+        let py = dir.join("gvg_report_app.py");
+        if py.is_file() {
+            return Some((py, false));
+        }
     }
     None
 }
