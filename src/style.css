@@ -339,3 +339,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .equip-stones { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .stone { font-size: 10px; padding: 1px 6px; border-radius: 10px; background: rgba(106, 160, 240, .12); border: 1px solid rgba(106, 160, 240, .35); color: var(--accent); }
 .stone i { font-style: normal; opacity: .7; margin-right: 2px; }
+
+.duo { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+.duo > .card { margin: 0; min-width: 0; }
+.focuschart { width: 100%; height: 150px; display: block; }

@@ -2247,9 +2247,367 @@ fn export_report(r: &GvgReport, out_dir: &Path) -> Result<Vec<PathBuf>, String> 
     Ok(files)
 }
 
+// ─────────────────────────── фокус по персонажу ───────────────────────────
+
+/// Собеседник в фокусе: кто бил героя или кого бил герой.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusPeer {
+    pub id: u32,
+    pub nick: String,
+    pub class: String,
+    pub guild: String,
+    pub hits: u64,
+    pub damage: u64,
+    /// Доля в общем уроне направления, %.
+    pub share: f64,
+    pub top_skill: String,
+}
+
+/// Навык в фокусе: чем били героя или чем бил он.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusSkill {
+    pub id: u32,
+    pub name: String,
+    pub hits: u64,
+    pub damage: u64,
+    pub share: f64,
+}
+
+/// Точка графика: секунды от начала записи и урон за отрезок.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusPoint {
+    pub t: i64,
+    pub incoming: u64,
+    pub outgoing: u64,
+}
+
+/// Разбор ГВГ вокруг одного персонажа.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GvgFocus {
+    pub id: u32,
+    pub nick: String,
+    pub class: String,
+    pub guild: String,
+    pub total_in: u64,
+    pub total_out: u64,
+    pub hits_in: u64,
+    pub hits_out: u64,
+    /// Кто бил героя.
+    pub incoming: Vec<FocusPeer>,
+    /// Кого бил герой.
+    pub outgoing: Vec<FocusPeer>,
+    pub incoming_skills: Vec<FocusSkill>,
+    pub outgoing_skills: Vec<FocusSkill>,
+    pub timeline: Vec<FocusPoint>,
+    /// Все участники записи для выбора.
+    pub players: Vec<FocusPeer>,
+    pub note: String,
+}
+
+/// Разбор ГВГ по одному персонажу: входящие и исходящие удары, навыки, время.
+pub fn focus(db: &Db, session_path: &str, id: u32) -> Result<GvgFocus, String> {
+    let conn = db.connection();
+    let mut out = GvgFocus {
+        id,
+        note: "Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
+               остальные показаны номером. Время — от начала записи."
+            .to_string(),
+        ..Default::default()
+    };
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id,started_at FROM sessions WHERE path=?1",
+            params![session_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((sid, started)) = row else {
+        return Ok(out);
+    };
+
+    let mut chars: HashMap<u32, (String, String, u32)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,nickname,class,COALESCE(guild_id,0) FROM characters")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as u32,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (cid, nick, class, gid) in it.flatten() {
+            chars.insert(cid, (nick, class, gid));
+        }
+    }
+    let mut guilds: HashMap<u32, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,name FROM guilds")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for (gid, name) in it.flatten() {
+            guilds.insert(gid, name);
+        }
+    }
+    let skills = load_skill_names(db);
+    let skill_name = |sid: u32| -> String {
+        if sid == 0 {
+            return "авто".to_string();
+        }
+        skills
+            .get(&sid)
+            .cloned()
+            .unwrap_or_else(|| format!("навык {sid}"))
+    };
+    let info = |cid: u32| -> (String, String, String) {
+        let (nick, class, gid) = chars.get(&cid).cloned().unwrap_or_default();
+        let guild = guilds.get(&gid).cloned().unwrap_or_default();
+        (nick, class, guild)
+    };
+
+    // Направление: 0 — били его, 1 — бил он.
+    let mut peers: [HashMap<u32, (u64, u64)>; 2] = Default::default();
+    let mut peer_skills: [HashMap<(u32, u32), u64>; 2] = Default::default();
+    let mut skills_acc: [HashMap<u32, (u64, u64)>; 2] = Default::default();
+    let mut buckets: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    let mut outgoing_all: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut participants: HashSet<u32> = HashSet::new();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT attacker,target,skill,damage,time FROM damage_hits
+             WHERE session_id=?1 ORDER BY \"offset\"",
+        )
+        .map_err(|e| e.to_string())?;
+    let it = stmt
+        .query_map(params![sid], |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for (att, tgt, skill, damage, time) in it.flatten() {
+        let att = att.unwrap_or(0) as u32 & 0x7FFF_FFFF;
+        let tgt = tgt as u32;
+        let skill = skill as u32;
+        let damage = damage.max(0) as u64;
+        if att != 0 {
+            participants.insert(att);
+            let e = outgoing_all.entry(att).or_default();
+            e.0 += 1;
+            e.1 += damage;
+        }
+        if tgt != 0 {
+            participants.insert(tgt);
+        }
+        let dirs: [Option<usize>; 2] = [
+            if tgt == id { Some(0) } else { None },
+            if att == id { Some(1) } else { None },
+        ];
+        for dir in dirs.into_iter().flatten() {
+            let peer = if dir == 0 { att } else { tgt };
+            if peer == 0 {
+                continue;
+            }
+            let e = peers[dir].entry(peer).or_default();
+            e.0 += 1;
+            e.1 += damage;
+            let se = skills_acc[dir].entry(skill).or_default();
+            se.0 += 1;
+            se.1 += damage;
+            *peer_skills[dir].entry((peer, skill)).or_default() += damage;
+            if let Some(time) = time {
+                let t = ((time - started as f64) / 30.0).floor();
+                if t >= 0.0 {
+                    let b = buckets.entry(t as i64).or_default();
+                    if dir == 0 {
+                        b.0 += damage;
+                    } else {
+                        b.1 += damage;
+                    }
+                }
+            }
+        }
+    }
+
+    let (nick, class, guild) = info(id);
+    out.nick = nick;
+    out.class = class;
+    out.guild = guild;
+    out.total_in = peers[0].values().map(|v| v.1).sum();
+    out.total_out = peers[1].values().map(|v| v.1).sum();
+    out.hits_in = peers[0].values().map(|v| v.0).sum();
+    out.hits_out = peers[1].values().map(|v| v.0).sum();
+
+    let make_peers = |map: &HashMap<u32, (u64, u64)>,
+                          tops: &HashMap<(u32, u32), u64>,
+                          total: u64|
+     -> Vec<FocusPeer> {
+        let mut list: Vec<FocusPeer> = map
+            .iter()
+            .map(|(pid, (hits, damage))| {
+                let (nick, class, guild) = info(*pid);
+                let top = tops
+                    .iter()
+                    .filter(|((peer, _), _)| peer == pid)
+                    .max_by_key(|(_, dmg)| **dmg)
+                    .map(|((_, skill), _)| skill_name(*skill))
+                    .unwrap_or_default();
+                FocusPeer {
+                    id: *pid,
+                    nick,
+                    class,
+                    guild,
+                    hits: *hits,
+                    damage: *damage,
+                    share: if total > 0 {
+                        100.0 * *damage as f64 / total as f64
+                    } else {
+                        0.0
+                    },
+                    top_skill: top,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.nick.cmp(&b.nick)));
+        list
+    };
+    out.incoming = make_peers(&peers[0], &peer_skills[0], out.total_in);
+    out.outgoing = make_peers(&peers[1], &peer_skills[1], out.total_out);
+
+    let make_skills = |map: &HashMap<u32, (u64, u64)>, total: u64| -> Vec<FocusSkill> {
+        let mut list: Vec<FocusSkill> = map
+            .iter()
+            .map(|(sid, (hits, damage))| FocusSkill {
+                id: *sid,
+                name: skill_name(*sid),
+                hits: *hits,
+                damage: *damage,
+                share: if total > 0 {
+                    100.0 * *damage as f64 / total as f64
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        list.sort_by(|a, b| b.damage.cmp(&a.damage));
+        list
+    };
+    out.incoming_skills = make_skills(&skills_acc[0], out.total_in);
+    out.outgoing_skills = make_skills(&skills_acc[1], out.total_out);
+
+    if let (Some(min), Some(max)) = (buckets.keys().min(), buckets.keys().max()) {
+        for t in *min..=*max {
+            let (incoming, outgoing) = buckets.get(&t).copied().unwrap_or((0, 0));
+            out.timeline.push(FocusPoint {
+                t: t * 30,
+                incoming,
+                outgoing,
+            });
+        }
+    }
+
+    if id != 0 {
+        participants.insert(id);
+    }
+    let mut players: Vec<FocusPeer> = participants
+        .iter()
+        .map(|pid| {
+            let (nick, class, guild) = info(*pid);
+            let (hits, damage) = outgoing_all.get(pid).copied().unwrap_or((0, 0));
+            FocusPeer {
+                id: *pid,
+                nick,
+                class,
+                guild,
+                hits,
+                damage,
+                ..Default::default()
+            }
+        })
+        .collect();
+    players.sort_by(|a, b| {
+        b.damage
+            .cmp(&a.damage)
+            .then(a.nick.cmp(&b.nick))
+            .then(a.id.cmp(&b.id))
+    });
+    out.players = players;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_splits_incoming_and_outgoing() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-focus-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1000)",
+                [],
+            )
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+                 (10,'Герой','Лучник',5),(20,'Враг','Маг',6)",
+                [],
+            )
+            .unwrap();
+        db.connection()
+            .execute("INSERT INTO guilds(id,name) VALUES(5,'Свои'),(6,'Чужие')", [])
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage) VALUES
+                 (1,10,1010.0,20,10,100,500),
+                 (1,20,1040.0,10,20,200,300),
+                 (1,30,1050.0,20,10,100,700)",
+                [],
+            )
+            .unwrap();
+        let f = focus(&db, "/rec", 10).unwrap();
+        assert_eq!(f.total_in, 1200);
+        assert_eq!(f.hits_in, 2);
+        assert_eq!(f.total_out, 300);
+        assert_eq!(f.hits_out, 1);
+        assert_eq!(f.incoming[0].id, 20);
+        assert_eq!(f.incoming[0].nick, "Враг");
+        assert_eq!(f.incoming[0].guild, "Чужие");
+        assert_eq!(f.incoming[0].damage, 1200);
+        assert_eq!(f.outgoing[0].id, 20);
+        assert_eq!(f.incoming_skills.len(), 1);
+        assert_eq!(f.incoming_skills[0].id, 100);
+        assert_eq!(f.incoming_skills[0].damage, 1200);
+        // График: 1010 → t=10 (бакет 0), 1050 → t=50 (бакет 1).
+        assert_eq!(f.timeline.len(), 2);
+        assert_eq!(f.timeline[0].incoming, 500);
+        assert_eq!(f.timeline[1].incoming, 700);
+        assert!(f.players.iter().any(|p| p.id == 20 && p.nick == "Враг"));
+        assert_eq!(f.nick, "Герой");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dragon_starts_match_within_minute() {

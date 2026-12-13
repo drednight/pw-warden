@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, Guild, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, Guild, GvgFocus, GvgHistory, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -261,6 +261,30 @@ export async function searchDb(query: string): Promise<TableData> {
 export async function gvgReport(session: string): Promise<GvgReport> {
   if (!inTauri()) return { session, events: [], summary: { dragons: [], clans: [] }, note: "отчёт ГВГ доступен только в приложении PW Warden" };
   return invoke<GvgReport>("gvg_report", { session });
+}
+
+/** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
+export async function gvgFocus(session: string, id: number): Promise<GvgFocus> {
+  if (!inTauri()) {
+    return {
+      id,
+      nick: "",
+      class: "",
+      guild: "",
+      total_in: 0,
+      total_out: 0,
+      hits_in: 0,
+      hits_out: 0,
+      incoming: [],
+      outgoing: [],
+      incoming_skills: [],
+      outgoing_skills: [],
+      timeline: [],
+      players: [],
+      note: "разбор ГВГ доступен только в приложении PW Warden",
+    };
+  }
+  return invoke<GvgFocus>("gvg_focus", { session, id });
 }
 
 /** Отчёт ГВГ по выбранным записям без двойного счёта. */

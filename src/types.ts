@@ -112,6 +112,53 @@ export interface NewInfo {
   started?: number;
 }
 
+/** Собеседник в фокусе ГВГ. */
+export interface FocusPeer {
+  id: number;
+  nick: string;
+  class: string;
+  guild: string;
+  hits: number;
+  damage: number;
+  share: number;
+  top_skill: string;
+}
+
+/** Навык в фокусе ГВГ. */
+export interface FocusSkill {
+  id: number;
+  name: string;
+  hits: number;
+  damage: number;
+  share: number;
+}
+
+/** Точка графика урона по времени. */
+export interface FocusPoint {
+  t: number;
+  incoming: number;
+  outgoing: number;
+}
+
+/** Разбор ГВГ вокруг одного персонажа. */
+export interface GvgFocus {
+  id: number;
+  nick: string;
+  class: string;
+  guild: string;
+  total_in: number;
+  total_out: number;
+  hits_in: number;
+  hits_out: number;
+  incoming: FocusPeer[];
+  outgoing: FocusPeer[];
+  incoming_skills: FocusSkill[];
+  outgoing_skills: FocusSkill[];
+  timeline: FocusPoint[];
+  players: FocusPeer[];
+  note: string;
+}
+
 export interface PageResult {
   html: string;
   mount?: (root: HTMLElement) => void;
