@@ -338,3 +338,4 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .equip-dur { color: var(--muted); font-size: 11px; margin-top: 2px; }
 .equip-stones { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .stone { font-size: 10px; padding: 1px 6px; border-radius: 10px; background: rgba(106, 160, 240, .12); border: 1px solid rgba(106, 160, 240, .35); color: var(--accent); }
+.stone i { font-style: normal; opacity: .7; margin-right: 2px; }
