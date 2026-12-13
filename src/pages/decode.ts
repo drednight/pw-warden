@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importKeys, addRecordingDir, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingZip, importKeys, addRecordingDir, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
@@ -8,7 +8,7 @@ export async function renderDecode(): Promise<PageResult> {
   return {
     html: `
       <div class="title-row"><h1>Расшифровка</h1><span class="sub">pcap / pcapng, ключи, восстановление</span></div>
-      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm" id="add-dir">Добавить папку…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
+      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir">Добавить папку…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
         <div class="bd"><div class="filelist scrolly" id="rec-list"></div>
           <div class="filelist" id="dir-list" style="margin-top:8px"></div></div></div>
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
@@ -37,6 +37,17 @@ export async function renderDecode(): Promise<PageResult> {
         logEl.textContent += "\n" + s;
         logEl.scrollTop = logEl.scrollHeight;
       };
+      const decodeRec = async (r: Recording) => {
+        log("расшифровка " + r.name);
+        try {
+          log(await decodePcap(r.pcap || r.path + "\\запись.pcap", r.path));
+          const fresh = (await recordings()).find((x) => x.path === r.path);
+          if (fresh) Object.assign(r, fresh);
+          drawRecs();
+        } catch (e) {
+          log(String(e));
+        }
+      };
       // Новые записи сверху; окно списка вмещает 10 строк, остальное — прокрутка.
       const drawRecs = () => {
         listEl.innerHTML = recs.length
@@ -56,18 +67,9 @@ export async function renderDecode(): Promise<PageResult> {
         root.querySelector("#rec-count")!.textContent = String(recs.length);
         targetEl.innerHTML = recs.map((r) => `<option value="${esc(r.path)}">${esc(r.name)}</option>`).join("");
         listEl.querySelectorAll<HTMLElement>("[data-decode]").forEach((b) => {
-          b.onclick = async () => {
+          b.onclick = () => {
             const r = recs[Number(b.dataset.decode)];
-            if (!r) return;
-            log("расшифровка " + r.name);
-            try {
-              log(await decodePcap(r.pcap || r.path + "\\запись.pcap", r.path));
-              const fresh = (await recordings()).find((x) => x.path === r.path);
-              if (fresh) Object.assign(r, fresh);
-              drawRecs();
-            } catch (e) {
-              log(String(e));
-            }
+            if (r) void decodeRec(r);
           };
         });
         listEl.querySelectorAll<HTMLElement>("[data-open]").forEach((b) => {
@@ -143,6 +145,30 @@ export async function renderDecode(): Promise<PageResult> {
           drawDirs();
         } catch (e) {
           log(String(e));
+        }
+      });
+      root.querySelector("#add-zip")?.addEventListener("click", async () => {
+        const files = await pickFiles(["zip"]);
+        if (!files.length) return;
+        for (const zip of files) {
+          log("распаковка ZIP: " + zip);
+          // Новые записи ищем по разнице путей: архив может содержать одну
+          // запись, папку ника или несколько записей сразу.
+          const before = new Set(recs.map((r) => r.path));
+          try {
+            const dir = await importIncomingZip(zip);
+            log("ZIP распакован: " + dir);
+            recs.splice(0, recs.length, ...(await recordings()));
+            drawRecs();
+            const added = recs.filter((r) => !before.has(r.path) && r.pcap);
+            if (!added.length) {
+              log("новых записей с pcap в архиве нет");
+              continue;
+            }
+            for (const r of added) await decodeRec(r);
+          } catch (e) {
+            log(String(e));
+          }
         }
       });
       void recordingDirs().then((list) => {
