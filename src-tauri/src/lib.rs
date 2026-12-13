@@ -2236,6 +2236,16 @@ fn merge_parses(
         let _ = std::fs::write(out_tables.join(name), text);
     }
 
+    // Номер потока: по нему видно, из какого соединения строка, ведь
+    // байтовые смещения у разных потоков не сравнимы.
+    let conn_of = |dir: &Path| -> String {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(".conn"))
+            .unwrap_or("0")
+            .to_string()
+    };
+
     // Чат: строки всех соединений, по времени МСК.
     let mut chat_header: Vec<String> = Vec::new();
     let mut chat_rows: Vec<Vec<String>> = Vec::new();
@@ -2243,8 +2253,13 @@ fn merge_parses(
         if let Ok((h, rows)) = read_csv(&dir.join("чат_весь.csv")) {
             if chat_header.is_empty() {
                 chat_header = h;
+                chat_header.push("поток".into());
             }
-            chat_rows.extend(rows);
+            let idx = conn_of(dir);
+            chat_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
         }
     }
     if !chat_rows.is_empty() {
@@ -2264,8 +2279,13 @@ fn merge_parses(
         if let Ok((h, rows)) = read_csv(&dir.join("damage.csv")) {
             if dmg_header.is_empty() {
                 dmg_header = h;
+                dmg_header.push("поток".into());
             }
-            dmg_rows.extend(rows);
+            let idx = conn_of(dir);
+            dmg_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
         }
     }
     if !dmg_rows.is_empty() {
