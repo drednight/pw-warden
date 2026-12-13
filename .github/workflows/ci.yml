@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
 
       - name: Frontend build
@@ -38,3 +38,4 @@ jobs:
       - name: Recorder build (no bundle)
         working-directory: recorder
         run: node ../node_modules/@tauri-apps/cli/tauri.js build --no-bundle
+
