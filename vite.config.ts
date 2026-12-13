@@ -9,6 +9,18 @@ export default defineConfig({
   server: {
     port: 5183,
     strictPort: true,
+    watch: {
+      // Cargo постоянно перезаписывает target/: Vite пытался следить за
+      // сгенерированной pw_warden_lib.dll и падал с EBUSY. Rust-часть
+      // отслеживает Tauri CLI, фронтенду target не нужен.
+      ignored: [
+        "**/src-tauri/**",
+        "**/recorder/**",
+        "**/Данные/**",
+        "**/Запись/**",
+        "**/Отправка/**",
+      ],
+    },
   },
   build: {
     outDir: "dist",

@@ -10,6 +10,14 @@
       "problemMatcher": []
     },
     {
+      "label": "PW Warden: собрать exe в корень",
+      "detail": "release exe без установщика → PW-Warden.exe в корне проекта",
+      "type": "shell",
+      "command": "npm run tauri build -- --no-bundle; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Copy-Item -LiteralPath 'src-tauri\\target\\release\\pw-warden.exe' -Destination 'PW-Warden.exe' -Force",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
       "label": "PW Warden: dev",
       "detail": "запуск с окном и горячей перезагрузкой",
       "type": "shell",
