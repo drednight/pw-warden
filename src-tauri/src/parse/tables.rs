@@ -3,7 +3,7 @@
 //! Все смещения — абсолютные, от начала расшифрованного потока. Это нужно,
 //! чтобы из базы можно было открыть конкретное место в `s2c.bin`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::frame::Pkt;
 
@@ -631,6 +631,88 @@ fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table, items: &mut Table) {
     });
 }
 
+/// Гильдии из записей появления персонажа внутри пакетов 34.
+///
+/// Запись начинается с `22`, затем 4 байта маски и u16 длины:
+/// - длина `12`: ID персонажа little-endian сразу после заголовка (+7);
+/// - длина `4`: перед ID идёт u16-счётчик (+9).
+///
+/// ID гильдии лежит в той же записи little-endian (например, Aura —
+/// `57 6b 01 00`, Eternals — `4d 06 00 00`). Ищем его в следующих 160 байтах
+/// и оставляем самый частый вариант: так отсеиваются случайные совпадения.
+fn parse_appearance_guilds(
+    buf: &[u8],
+    known: &BTreeSet<u32>,
+    guilds: &BTreeMap<u32, String>,
+) -> Table {
+    let mut out = Table::new(
+        "appearance_guilds",
+        &["id", "Гильдия", "Название", "Смещение", "Повторов"],
+    );
+    // id -> guild -> (сколько раз, первое смещение гильдии, начало записи)
+    let mut found: BTreeMap<u32, BTreeMap<u32, (usize, usize, usize)>> = BTreeMap::new();
+    let mut i = 0usize;
+    while i + 16 <= buf.len() {
+        if buf[i] != 0x22 || buf[i + 1] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let len = u16::from_le_bytes([buf[i + 5], buf[i + 6]]) as usize;
+        let id = match len {
+            12 => le32(buf, i + 7),
+            4 => le32(buf, i + 9),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let Some(id) = id else {
+            i += 1;
+            continue;
+        };
+        if !known.contains(&id) {
+            i += 1;
+            continue;
+        }
+        let end = (i + 160).min(buf.len().saturating_sub(3));
+        for j in (i + 20)..end {
+            let Some(gid) = le32(buf, j) else { break };
+            if gid == 0 || gid == id || !guilds.contains_key(&gid) {
+                continue;
+            }
+            let e = found
+                .entry(id)
+                .or_default()
+                .entry(gid)
+                .or_insert((0, j, i));
+            e.0 += 1;
+            break;
+        }
+        i += 1;
+    }
+    for (id, variants) in found {
+        let Some((gid, (count, off, packet_off))) = variants
+            .into_iter()
+            .max_by_key(|(_, (count, off, _))| (*count, *off))
+        else {
+            continue;
+        };
+        let name = guilds.get(&gid).cloned().unwrap_or_default();
+        let cells = vec![
+            cell_num(id as u64, id.to_string(), packet_off, 0),
+            cell_num(gid as u64, gid.to_string(), off, 4),
+            cell_text(&name, off, 0),
+            cell_num(off as u64, off.to_string(), off, 0),
+            cell_num(count as u64, count.to_string(), off, 0),
+        ];
+        out.rows.push(Row {
+            cells,
+            packet_offset: packet_off,
+        });
+    }
+    out
+}
+
 /// Извлечь все таблицы из плоского списка пакетов.
 pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
     let mut entities = Table::new(
@@ -711,8 +793,21 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
     }
     let role_clan = role_clan(&rf, &guild_names);
 
+    // Кого вообще видел клиент: нужен, чтобы не принять случайные байты
+    // в пакете 34 за ID персонажа.
+    let mut known: BTreeSet<u32> = BTreeSet::new();
+    for table in [&entities, &classes, &clan, &rf, &cards] {
+        for row in &table.rows {
+            if let Some(id) = row.cells.first().and_then(|c| c.text.parse::<u32>().ok()) {
+                known.insert(id);
+            }
+        }
+    }
+    let appearance = parse_appearance_guilds(s2c, &known, &guild_names);
+
     vec![
         entities, classes, clan, guilds, rf, role_clan, events, dip, cards, card_items,
+        appearance,
     ]
 }
 
@@ -880,5 +975,27 @@ mod tests {
         assert_eq!(cells[0].text, "4976");
         assert_eq!(cells[1].text, "Тест");
         assert_eq!(cells[6].text, "123");
+    }
+
+    #[test]
+    fn appearance_record_finds_little_endian_guild() {
+        let id = 2070239120u32;
+        let guild = 93015u32;
+        let mut b = Vec::new();
+        // Заголовок: 22, маска, длина 12 — ID сразу после заголовка.
+        b.extend_from_slice(&[0x22, 0x80, 0x84, 0x80, 0x82, 0x0c, 0x00]);
+        b.extend_from_slice(&id.to_le_bytes());
+        b.resize(93, 0);
+        b.extend_from_slice(&guild.to_le_bytes());
+        b.resize(140, 0);
+
+        let known = BTreeSet::from([id]);
+        let guilds = BTreeMap::from([(guild, "Aura".to_string())]);
+        let table = parse_appearance_guilds(&b, &known, &guilds);
+        assert_eq!(table.rows.len(), 1, "{:?}", table.rows);
+        let cells = &table.rows[0].cells;
+        assert_eq!(cells[0].text, id.to_string());
+        assert_eq!(cells[1].text, guild.to_string());
+        assert_eq!(cells[2].text, "Aura");
     }
 }

@@ -1198,6 +1198,22 @@ impl Db {
             Self::insert_observations(&tx, sid, "tables.cards", "character", "", &h, &rows, &prov)?;
         }
 
+        // Гильдия из записей появления: уточняет ID персонажей, которых
+        // не было в карточках 30504 и списке клана.
+        if let Some((h, rows)) = read_table(&tables.join("appearance_guilds.csv")) {
+            let prov = read_provenance(&tables.join("appearance_guilds.provenance.jsonl"));
+            for r in &rows {
+                let Ok(id) = text(r, col(&h, "id")).parse::<u32>() else { continue };
+                let guild_id = text(r, col(&h, "Гильдия")).parse::<u32>().unwrap_or(0);
+                if id == 0 || guild_id == 0 {
+                    continue;
+                }
+                Self::upsert_character(&tx, id, "", "", guild_id, "", "", "", &seen_at)?;
+                Self::insert_membership(&tx, id, guild_id, "", sid, &seen_at)?;
+            }
+            Self::insert_observations(&tx, sid, "tables.appearance_guilds", "character", "", &h, &rows, &prov)?;
+        }
+
         if let Some((h, rows)) = read_table(&tables.join("guild_events.csv")) {
             for r in &rows {
                 tx.execute(
