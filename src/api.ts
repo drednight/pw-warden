@@ -501,6 +501,12 @@ export async function reparseRecording(path: string): Promise<string> {
   return invoke<string>("reparse_recording", { path });
 }
 
+/** Переразобрать записи, сделанные старой версией парсера. */
+export async function reparseStale(): Promise<string> {
+  if (!inTauri()) return "переразбор доступен только в приложении PW Warden";
+  return invoke<string>("reparse_stale");
+}
+
 /** Расшифровать все записи, у которых есть pcap, но нет разбора. */
 export async function decodePending(): Promise<string> {
   if (!inTauri()) return "расшифровка доступна только в приложении PW Warden";

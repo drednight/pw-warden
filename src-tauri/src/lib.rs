@@ -2420,6 +2420,68 @@ fn collect_pending_jobs() -> (Vec<DecodeJob>, usize, usize, Vec<String>) {
     (jobs, skipped, waiting, errors)
 }
 
+/// Записи, разобранные старой версией парсера.
+fn collect_stale_jobs() -> (Vec<DecodeJob>, usize, usize) {
+    let mut jobs = Vec::new();
+    let mut waiting = 0usize;
+    let mut skipped = 0usize;
+    for dir in recording_folders() {
+        let Some(pcap) = pcap_in(&dir) else { continue };
+        if !dir.join("таблицы").is_dir() {
+            continue; // ещё не разбиралась: это задача decode_pending
+        }
+        let version = std::fs::read_to_string(dir.join("разбор.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("parser_version").and_then(|x| x.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        if version == parse::PARSER_VERSION {
+            skipped += 1;
+            continue;
+        }
+        match pcap_check(&pcap) {
+            PcapCheck::Ready => jobs.push(DecodeJob {
+                dir: dir.clone(),
+                pcap,
+                name: recording_label(&dir),
+            }),
+            PcapCheck::Busy => waiting += 1,
+            PcapCheck::Empty => {}
+        }
+    }
+    (jobs, waiting, skipped)
+}
+
+/// Переразобрать все записи, разобранные старой версией парсера.
+#[tauri::command]
+fn reparse_stale(
+    app: tauri::AppHandle,
+    state: tauri::State<DbState>,
+    job: tauri::State<DecodeState>,
+) -> Result<String, String> {
+    if job.running.load(Ordering::SeqCst) && job.cancel.load(Ordering::SeqCst) {
+        return Err("очередь останавливается: дождитесь окончания".into());
+    }
+    let (jobs, waiting, skipped) = collect_stale_jobs();
+    let added = enqueue_decode_jobs(&job, jobs);
+    start_decode_worker(&app, &state.0, &job);
+    let mut msg = if added > 0 {
+        format!("в очереди на переразбор: {added}")
+    } else {
+        "старых разборов нет".to_string()
+    };
+    if waiting > 0 {
+        msg.push_str(&format!("; ещё копируются: {waiting}"));
+    }
+    if skipped > 0 {
+        msg.push_str(&format!(
+            "; уже на {}: {skipped}",
+            parse::PARSER_VERSION
+        ));
+    }
+    Ok(msg)
+}
+
 /// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
 ///
 /// Задачи встают в общую очередь; прогресс приходит событиями
@@ -3756,7 +3818,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
