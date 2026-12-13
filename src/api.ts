@@ -280,6 +280,12 @@ export async function saveMapPng(base64: string, name: string): Promise<string> 
   return invoke<string>("save_map_png", { base64, name });
 }
 
+/** Сохранить текст (CSV/JSON) через диалог проводника. */
+export async function saveTextFile(text: string, name: string, ext: string): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("save_text_file", { text, name, ext });
+}
+
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
 export async function gvgFocus(session: string, id: number, period?: string): Promise<GvgFocus> {
   if (!inTauri()) {

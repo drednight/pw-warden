@@ -1,5 +1,5 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, saveMapPng, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -1889,11 +1889,11 @@ async function drawMap(
   const cutoff = s.mapTime;
   const selected = visible.find((t) => t.id === s.mapPlayer);
   const dist = selected ? mapDistance(selected, m.dragons) : undefined;
-  const closest = visible
-    .map((t) => ({ t, d: mapDistance(t, m.dragons) }))
-    .filter((x): x is { t: (typeof m.tracks)[number]; d: { min: number; avg: number } } => !!x.d)
-    .sort((a, b) => a.d.avg - b.d.avg)
-    .slice(0, 8);
+  const selStats = selected ? mapStats(selected, m.dragons) : undefined;
+  const stats = visible
+    .map((t) => ({ t, s: mapStats(t, m.dragons) }))
+    .sort((a, b) => (a.s.avg || Infinity) - (b.s.avg || Infinity));
+  const closest = stats.filter((x) => x.s.avg > 0).slice(0, 8);
   const periods: [string, string][] = [
     ["", "всё ГВГ"],
     ["20:00", "20:00"],
@@ -1918,6 +1918,7 @@ async function drawMap(
           .join("")}
       </select>
       <button class="btn sm" id="map-png" title="Сохранить карту в PNG">PNG</button>
+      <button class="btn sm" id="map-csv" title="Экспорт дистанций и времени у дракона">CSV</button>
       <span id="map-png-status" class="muted" style="font-size:11px"></span>
     </div>
     <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">
@@ -1956,6 +1957,7 @@ async function drawMap(
                <span>${esc(selected.guild || "гильдия неизвестна")}</span>
                <span>точек: ${selected.points.length}</span>
                ${dist ? `<span>до дракона: мин <b>${dist.min.toFixed(1)}</b>, средняя <b>${dist.avg.toFixed(1)}</b></span>` : ""}
+               ${selStats ? `<span>в радиусе 100: <b>${selStats.in100.toFixed(0)} с</b> · 300: <b>${selStats.in300.toFixed(0)} с</b></span>` : ""}
              </div>
              <canvas id="map-dist" width="960" height="100" style="display:block;width:100%;height:auto;margin-top:6px"></canvas>
            </div>`
@@ -1980,7 +1982,7 @@ async function drawMap(
                    `<div class="file" style="cursor:pointer" data-map-pick="${x.t.id}">
                       <span style="color:${guildColor(x.t.guild)}">●</span>
                       <span class="nm">${esc(x.t.nick)}</span>
-                      <span class="sz">${x.d.avg.toFixed(0)}</span>
+                      <span class="sz" title="средняя дистанция / время в 100">${x.s.avg.toFixed(0)} · ${x.s.in100.toFixed(0)}с</span>
                     </div>`,
                )
                .join("")}
@@ -2062,6 +2064,32 @@ async function drawMap(
       const b64 = canvas.toDataURL("image/png").split(",")[1] ?? "";
       const path = await saveMapPng(b64, `${rec.name} — карта ГВГ.png`);
       if (status) status.textContent = path ? "сохранено: " + path : "отменено";
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  };
+  pane.querySelector<HTMLElement>("#map-csv")!.onclick = async () => {
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    try {
+      const lines = ["id;Ник;Гильдия;Точек;Мин;Сред;В_100_с;В_300_с"];
+      for (const { t, s } of stats) {
+        lines.push(
+          [
+            String(t.id),
+            t.nick,
+            t.guild,
+            String(s.points),
+            s.min < Infinity ? s.min.toFixed(1) : "",
+            s.avg > 0 ? s.avg.toFixed(1) : "",
+            s.in100.toFixed(0),
+            s.in300.toFixed(0),
+          ]
+            .map(csvCell)
+            .join(";"),
+        );
+      }
+      const path = await saveTextFile("\uFEFF" + lines.join("\r\n"), `${rec.name} — карта.csv`, "csv");
+      if (status) status.textContent = path ? "CSV: " + path : "отменено";
     } catch (e) {
       if (status) status.textContent = String(e);
     }
@@ -2218,6 +2246,45 @@ function nearestDragon(
     }
   }
   return best;
+}
+
+function csvCell(s: string): string {
+  return /[;"\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function mapStats(
+  track: { points: [number, number, number][] },
+  dragons: { points: [number, number, number][] }[],
+): { points: number; min: number; avg: number; in100: number; in300: number } {
+  let min = Infinity;
+  let sum = 0;
+  let n = 0;
+  let in100 = 0;
+  let in300 = 0;
+  let prevT: number | undefined;
+  for (const p of track.points) {
+    const d = nearestDragon(p[0], p[1], p[2], dragons);
+    if (d < Infinity) {
+      min = Math.min(min, d);
+      sum += d;
+      n++;
+    }
+    if (prevT !== undefined) {
+      const dt = p[0] - prevT;
+      if (dt > 0 && dt <= 5) {
+        if (d <= 100) in100 += dt;
+        if (d <= 300) in300 += dt;
+      }
+    }
+    prevT = p[0];
+  }
+  return {
+    points: track.points.length,
+    min,
+    avg: n ? sum / n : 0,
+    in100,
+    in300,
+  };
 }
 
 function mapDistance(
