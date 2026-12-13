@@ -62,6 +62,7 @@ interface State {
   mapPeriod?: string;
   mapPlayer?: number;
   mapGuild?: string;
+  mapDragon?: number;
   mapTime?: number;
   mapTimer?: number;
   redraw?: () => Promise<void>;
@@ -1869,6 +1870,9 @@ async function drawMap(
     return true;
   });
   const view: GvgMap = guildFilter === "all" ? m : { ...m, tracks: visible };
+  const dragonsForDist = s.mapDragon
+    ? m.dragons.filter((d) => d.id === s.mapDragon)
+    : m.dragons;
   if (s.mapTimer) {
     window.clearInterval(s.mapTimer);
     s.mapTimer = undefined;
@@ -1888,10 +1892,10 @@ async function drawMap(
   if (s.mapTime === undefined || s.mapTime < tMin || s.mapTime > tMax) s.mapTime = tMax;
   const cutoff = s.mapTime;
   const selected = visible.find((t) => t.id === s.mapPlayer);
-  const dist = selected ? mapDistance(selected, m.dragons) : undefined;
-  const selStats = selected ? mapStats(selected, m.dragons) : undefined;
+  const dist = selected ? mapDistance(selected, dragonsForDist) : undefined;
+  const selStats = selected ? mapStats(selected, dragonsForDist) : undefined;
   const stats = visible
-    .map((t) => ({ t, s: mapStats(t, m.dragons) }))
+    .map((t) => ({ t, s: mapStats(t, dragonsForDist) }))
     .sort((a, b) => (a.s.avg || Infinity) - (b.s.avg || Infinity));
   const closest = stats.filter((x) => x.s.avg > 0).slice(0, 8);
   const periods: [string, string][] = [
@@ -1914,6 +1918,15 @@ async function drawMap(
           .map(
             (t) =>
               `<option value="${t.id}" ${t.id === s.mapPlayer ? "selected" : ""}>${esc(t.nick)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
+          )
+          .join("")}
+      </select>
+      <select id="map-dragon" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px">
+        <option value="">все драконы</option>
+        ${m.dragons
+          .map(
+            (d) =>
+              `<option value="${d.id}" ${d.id === s.mapDragon ? "selected" : ""}>${esc(d.nick)}</option>`,
           )
           .join("")}
       </select>
@@ -2011,9 +2024,9 @@ async function drawMap(
   const redrawAt = (v: number) => {
     s.mapTime = v;
     timeLabel.textContent = mapClock(v);
-    drawMapCanvas(canvas, view, selected, v);
+    drawMapCanvas(canvas, view, selected, v, s.mapDragon);
   };
-  drawMapCanvas(canvas, view, selected, cutoff);
+  drawMapCanvas(canvas, view, selected, cutoff, s.mapDragon);
   if (selected) {
     const dc = pane.querySelector<HTMLCanvasElement>("#map-dist");
     if (dc && dist) drawDistance(dc, selected, m.dragons);
@@ -2049,6 +2062,11 @@ async function drawMap(
   pane.querySelector<HTMLSelectElement>("#map-player")!.onchange = (e) => {
     const v = (e.target as HTMLSelectElement).value;
     s.mapPlayer = v ? Number(v) : undefined;
+    void s.redraw?.();
+  };
+  pane.querySelector<HTMLSelectElement>("#map-dragon")!.onchange = (e) => {
+    const v = (e.target as HTMLSelectElement).value;
+    s.mapDragon = v ? Number(v) : undefined;
     void s.redraw?.();
   };
   pane.querySelectorAll<HTMLElement>("[data-map-guild]").forEach((b) => {
@@ -2121,6 +2139,7 @@ function drawMapCanvas(
   m: GvgMap,
   selected?: { id: number },
   cutoff?: number,
+  dragonId?: number,
 ): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -2174,8 +2193,8 @@ function drawMapCanvas(
   for (const d of m.dragons) {
     const pts = upto(d.points);
     if (!pts.length) continue;
-    ctx.strokeStyle = "#f0ba62";
-    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = dragonId && d.id !== dragonId ? "#f0ba6266" : "#f0ba62";
+    ctx.lineWidth = dragonId && d.id === dragonId ? 4 : 2.5;
     ctx.beginPath();
     pts.forEach((p, i) => {
       const x = px(p[1]), z = pz(p[2]);
