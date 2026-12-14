@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.5";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.7";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -51,6 +51,7 @@ pub struct ParseReport {
     pub structure_hp: usize,
     pub structure_targets: usize,
     pub machine_binds: usize,
+    pub machine_controls: usize,
     pub s2c: Coverage,
     pub c2s: Coverage,
     pub gaps: usize,
@@ -329,6 +330,40 @@ fn write_structure_attacks(
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn write_machine_controls(
+    path: &Path,
+    values: &[structures::MachineControl],
+) -> Result<(), String> {
+    if values.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let mut text = String::from("\u{feff}");
+    text.push_str("игрок;машина;предмет;перезарядка;время;Время МСК;смещение\n");
+    for v in values {
+        let time = v.time.map(|t| format!("{t:.3}")).unwrap_or_default();
+        let msk = v.time.map(crate::msk_datetime_ms).unwrap_or_default();
+        let cells = vec![
+            format!("{:#x}", v.player),
+            format!("{:#x}", v.machine),
+            v.item.to_string(),
+            v.cooldown.to_string(),
+            time,
+            msk,
+            v.offset.to_string(),
+        ];
+        text.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn write_machine_binds(path: &Path, values: &[structures::MachineBind]) -> Result<(), String> {
     if values.is_empty() {
         let _ = std::fs::remove_file(path);
@@ -465,6 +500,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let structure_hp = structures::extract_hp(&s2c, &s2c_packets);
     let structure_targets = structures::extract_targets(&s2c, &s2c_packets);
     let machine_binds = structures::extract_machine_binds(&s2c, &s2c_packets);
+    let machine_controls = structures::extract_controls(&s2c, &s2c_packets);
 
     let tables_dir = session_dir.join("таблицы");
     std::fs::create_dir_all(&tables_dir).map_err(|e| e.to_string())?;
@@ -483,6 +519,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         structure_hp: structure_hp.len(),
         structure_targets: structure_targets.len(),
         machine_binds: machine_binds.len(),
+        machine_controls: machine_controls.len(),
         ..Default::default()
     };
 
@@ -511,6 +548,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     write_structure_hp(&session_dir.join("structure_hp.csv"), &structure_hp)?;
     write_structure_targets(&session_dir.join("structure_targets.csv"), &structure_targets)?;
     write_machine_binds(&session_dir.join("machine_binds.csv"), &machine_binds)?;
+    write_machine_controls(&session_dir.join("machine_controls.csv"), &machine_controls)?;
     write_coverage(&session_dir.join("покрытие.csv"), &report.s2c, &report.c2s)?;
     write_report(&session_dir.join("разбор.json"), &report)?;
 

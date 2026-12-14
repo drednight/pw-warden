@@ -1897,6 +1897,10 @@ async function drawStructures(
     <div style="margin-top:4px;max-height:220px;overflow:auto">
       ${machineRows(r)}
     </div>
+    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Использование Чертежа осадной машины:</div>
+    <div style="margin-top:4px;max-height:180px;overflow:auto">
+      ${controlRows(r)}
+    </div>
     <div style="margin-top:12px;font-size:12px;color:var(--muted)">Уничтожение машин (системный чат):</div>
     <div style="margin-top:4px;max-height:160px;overflow:auto">
       ${lossRows(r)}
@@ -1933,6 +1937,7 @@ async function drawStructures(
       <span class="k">Ударов по строениям</span><span class="v">${r.attacks.length || r.machine_hits.length}</span>
       <span class="k">Игроков в машинах</span><span class="v">${new Set(r.machines.map((u) => u.player)).size || new Set(r.usage.map((u) => u.player)).size}</span>
       <span class="k">Машин уничтожено</span><span class="v">${r.losses.reduce((n, l) => n + l.count, 0)}</span>
+      <span class="k">Использований чертежа</span><span class="v">${r.controls.length}</span>
     </div>
     <div style="margin-top:10px">
       ${r.series
@@ -1971,6 +1976,19 @@ function spanDur(sec: number): string {
   const s = Math.max(0, Math.round(sec));
   const m = Math.floor(s / 60);
   return m ? `${m} мин ${s % 60} с` : `${s} с`;
+}
+
+function controlRows(r: StructuresReport): string {
+  if (!r.controls.length) {
+    return `<div class="muted" style="font-size:12px">использований чертежа не найдено</div>`;
+  }
+  return r.controls
+    .slice(0, 60)
+    .map(
+      (c) =>
+        `<div class="file"><span>📜</span><span class="nm">${mapClock(c.t)} · ${esc(c.nick)}${c.guild ? ` · ${esc(c.guild)}` : ""}</span><span class="sz">${hex(c.machine)} · ${c.cooldown} мс</span></div>`,
+    )
+    .join("");
 }
 
 function lossRows(r: StructuresReport): string {

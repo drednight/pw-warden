@@ -265,7 +265,7 @@ export async function gvgReport(session: string): Promise<GvgReport> {
 
 /** История HP башен и кристаллов. */
 export async function gvgStructures(session: string, period?: string): Promise<StructuresReport> {
-  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], losses: [], note: "доступно только в приложении PW Warden" };
+  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], controls: [], losses: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null });
 }
 

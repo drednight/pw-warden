@@ -14,6 +14,8 @@ const HP_MARKER: [u8; 5] = [0x22, 0x1b, 0x1a, 0x21, 0x00];
 const TARGET_MARKER: [u8; 5] = [0x22, 0x12, 0x11, 0x55, 0x00];
 /// Привязка игрока к осадной машине: WID машины + WID игрока.
 const BIND_MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0xf4, 0x00];
+/// Использование Чертежа осадной машины: игрок + машина + предмет + КД.
+const CONTROL_MARKER: [u8; 5] = [0x22, 0x11, 0x10, 0x6e, 0x00];
 
 #[derive(Clone, Debug)]
 pub struct StructureAttack {
@@ -48,6 +50,16 @@ pub struct MachineBind {
 }
 
 #[derive(Clone, Debug)]
+pub struct MachineControl {
+    pub offset: usize,
+    pub time: Option<f64>,
+    pub player: u32,
+    pub machine: u32,
+    pub item: u32,
+    pub cooldown: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct StructureValue {
     pub offset: usize,
     pub time: Option<f64>,
@@ -62,6 +74,10 @@ fn u32_at(b: &[u8], p: usize) -> Option<u32> {
         *b.get(p + 2)?,
         *b.get(p + 3)?,
     ]))
+}
+
+fn u16_at(b: &[u8], p: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(p)?, *b.get(p + 1)?]))
 }
 
 pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureValue> {
@@ -242,6 +258,51 @@ pub fn extract_machine_binds(s2c: &[u8], packets: &[Pkt]) -> Vec<MachineBind> {
     out
 }
 
+pub fn extract_controls(s2c: &[u8], packets: &[Pkt]) -> Vec<MachineControl> {
+    let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
+    sorted.sort_by_key(|p| p.offset);
+    let packet_for = |k: usize| -> Option<&Pkt> {
+        let idx = sorted.partition_point(|p| p.offset <= k);
+        if idx == 0 {
+            return None;
+        }
+        let p = sorted[idx - 1];
+        if p.body <= k && k < p.body + p.len {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 19 <= s2c.len() {
+        if s2c[i..i + CONTROL_MARKER.len()] != CONTROL_MARKER {
+            i += 1;
+            continue;
+        }
+        let (Some(player), Some(machine), Some(item), Some(cooldown)) = (
+            u32_at(s2c, i + 5),
+            u32_at(s2c, i + 9),
+            u32_at(s2c, i + 13),
+            u16_at(s2c, i + 17),
+        ) else {
+            break;
+        };
+        if player != 0 && machine != 0 {
+            out.push(MachineControl {
+                offset: i,
+                time: packet_for(i).and_then(|p| p.ts),
+                player,
+                machine,
+                item,
+                cooldown: cooldown as u32,
+            });
+        }
+        i += CONTROL_MARKER.len();
+    }
+    out
+}
+
 pub fn extract_hp(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureHp> {
     let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
     sorted.sort_by_key(|p| p.offset);
@@ -312,5 +373,21 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].machine, 0x87f052e6);
         assert_eq!(out[0].player, 154684736);
+    }
+
+    #[test]
+    fn reads_machine_control() {
+        let mut b = vec![0u8; 32];
+        b[2..7].copy_from_slice(&CONTROL_MARKER);
+        b[7..11].copy_from_slice(&154684736u32.to_le_bytes());
+        b[11..15].copy_from_slice(&0x87f052e6u32.to_le_bytes());
+        b[15..19].copy_from_slice(&10042u32.to_le_bytes());
+        b[19..21].copy_from_slice(&5000u16.to_le_bytes());
+        let out = extract_controls(&b, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].player, 154684736);
+        assert_eq!(out[0].machine, 0x87f052e6);
+        assert_eq!(out[0].item, 10042);
+        assert_eq!(out[0].cooldown, 5000);
     }
 }

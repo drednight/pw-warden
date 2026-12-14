@@ -495,12 +495,24 @@ pub struct MachineLoss {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct MachineControlView {
+    pub t: f64,
+    pub player: u32,
+    pub nick: String,
+    pub guild: String,
+    pub machine: u32,
+    pub item: u32,
+    pub cooldown: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
     pub machine_hits: Vec<MachineHit>,
     pub attacks: Vec<StructureAttackView>,
     pub usage: Vec<MachineUsage>,
     pub machines: Vec<MachineOwner>,
+    pub controls: Vec<MachineControlView>,
     pub losses: Vec<MachineLoss>,
     pub note: String,
 }
@@ -1003,6 +1015,48 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
     }
     losses.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
 
+    let mut controls = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT player,machine,item,cooldown,time FROM machine_controls
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)? as u32,
+                    r.get::<_, i64>(3)? as u32,
+                    r.get::<_, f64>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (player, machine, item, cooldown, t) = row;
+            if !in_period(t, period) {
+                continue;
+            }
+            let (nick, guild_id) = chars
+                .get(&player)
+                .cloned()
+                .unwrap_or_else(|| (format!("id {player}"), 0));
+            controls.push(MachineControlView {
+                t,
+                player,
+                nick,
+                guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
+                machine,
+                item,
+                cooldown,
+            });
+        }
+    }
+    controls.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    controls.truncate(500);
+
     Ok(StructuresReport {
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
@@ -1015,6 +1069,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         attacks,
         usage,
         machines,
+        controls,
         losses,
     })
 }

@@ -428,12 +428,23 @@ export interface MachineLoss {
   count: number;
 }
 
+export interface MachineControlView {
+  t: number;
+  player: number;
+  nick: string;
+  guild: string;
+  machine: number;
+  item: number;
+  cooldown: number;
+}
+
 export interface StructuresReport {
   series: StructureSeries[];
   machine_hits: MachineHit[];
   attacks: StructureAttackView[];
   usage: MachineUsage[];
   machines: MachineOwner[];
+  controls: MachineControlView[];
   losses: MachineLoss[];
   note: string;
 }
