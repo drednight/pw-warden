@@ -141,6 +141,15 @@ fn be32(b: &[u8], p: usize) -> Option<u32> {
     ]))
 }
 
+fn f32_at(b: &[u8], p: usize) -> Option<f32> {
+    Some(f32::from_le_bytes([
+        *b.get(p)?,
+        *b.get(p + 1)?,
+        *b.get(p + 2)?,
+        *b.get(p + 3)?,
+    ]))
+}
+
 fn le32(b: &[u8], p: usize) -> Option<u32> {
     Some(u32::from_le_bytes([
         *b.get(p)?,
@@ -690,6 +699,7 @@ fn parse_appearance_guilds(
         }
         i += 1;
     }
+    let mut mapped: BTreeSet<u32> = BTreeSet::new();
     for (id, variants) in found {
         let Some((gid, (count, off, packet_off))) = variants
             .into_iter()
@@ -697,6 +707,7 @@ fn parse_appearance_guilds(
         else {
             continue;
         };
+        mapped.insert(id);
         let name = guilds.get(&gid).cloned().unwrap_or_default();
         let cells = vec![
             cell_num(id as u64, id.to_string(), packet_off, 0),
@@ -704,10 +715,59 @@ fn parse_appearance_guilds(
             cell_text(&name, off, 0),
             cell_num(off as u64, off.to_string(), off, 0),
             cell_num(count as u64, count.to_string(), off, 0),
-        ];
+            ];
         out.rows.push(Row {
             cells,
             packet_offset: packet_off,
+        });
+    }
+
+    // Второй формат: гильдия стоит в начале записи (как в списке игроков),
+    // а ID персонажа — через ~41–45 байт. Нужен для тех, кто не попал в
+    // первый формат (например, дебильчик).
+    let mut fallback: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
+    let mut i = 0usize;
+    while i + 64 <= buf.len() {
+        let Some(gid) = le32(buf, i) else { break };
+        if !guilds.contains_key(&gid) || buf[i + 4] != 6 {
+            i += 1;
+            continue;
+        }
+        // В обычной записи +11 = 7 или 16; от этого зависит сдвиг ID.
+        let width = le32(buf, i + 11).unwrap_or(0);
+        let offsets: &[usize] = if width > 10 { &[45, 41] } else { &[41, 45] };
+        for &off in offsets {
+            let Some(id) = le32(buf, i + off) else { continue };
+            if !known.contains(&id) || id == gid || mapped.contains(&id) || fallback.contains_key(&id) {
+                continue;
+            }
+            let (Some(x), Some(y), Some(z)) = (
+                f32_at(buf, i + off + 4),
+                f32_at(buf, i + off + 8),
+                f32_at(buf, i + off + 12),
+            ) else {
+                continue;
+            };
+            let sane = |v: f32| v.is_finite() && v.abs() < 1_000_000.0;
+            if sane(x) && sane(y) && sane(z) && (100.0..400.0).contains(&y) {
+                fallback.insert(id, (gid, i));
+                break;
+            }
+        }
+        i += 1;
+    }
+    for (id, (gid, off)) in fallback {
+        let name = guilds.get(&gid).cloned().unwrap_or_default();
+        let cells = vec![
+            cell_num(id as u64, id.to_string(), off, 0),
+            cell_num(gid as u64, gid.to_string(), off, 4),
+            cell_text(&name, off, 0),
+            cell_num(off as u64, off.to_string(), off, 0),
+            cell_num(1, "1".into(), off, 0),
+        ];
+        out.rows.push(Row {
+            cells,
+            packet_offset: off,
         });
     }
     out

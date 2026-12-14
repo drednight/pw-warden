@@ -1255,6 +1255,18 @@ impl Db {
                 if id == 0 || guild_id == 0 {
                     continue;
                 }
+                // Гильдия из появления — вспомогательная: не перезаписываем
+                // уже известную гильдию из карточки/клан-листа.
+                let current: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(guild_id,0) FROM characters WHERE id=?1",
+                        params![id as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if current != 0 {
+                    continue;
+                }
                 Self::upsert_character(&tx, id, "", "", guild_id, "", "", "", &seen_at)?;
                 Self::insert_membership(&tx, id, guild_id, "", sid, &seen_at)?;
             }
