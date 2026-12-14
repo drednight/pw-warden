@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, Recording, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -261,6 +261,12 @@ export async function searchDb(query: string): Promise<TableData> {
 export async function gvgReport(session: string): Promise<GvgReport> {
   if (!inTauri()) return { session, events: [], summary: { dragons: [], clans: [] }, note: "отчёт ГВГ доступен только в приложении PW Warden" };
   return invoke<GvgReport>("gvg_report", { session });
+}
+
+/** История HP башен и кристаллов. */
+export async function gvgStructures(session: string, period?: string): Promise<StructuresReport> {
+  if (!inTauri()) return { series: [], note: "доступно только в приложении PW Warden" };
+  return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null });
 }
 
 /** Карта ГВГ по позициям X/Z. */

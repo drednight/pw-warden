@@ -357,6 +357,103 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
     })
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StructurePoint {
+    pub t: f64,
+    pub v: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StructureSeries {
+    pub key: u32,
+    pub label: String,
+    pub color: String,
+    pub points: Vec<StructurePoint>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StructuresReport {
+    pub series: Vec<StructureSeries>,
+    pub note: String,
+}
+
+fn structure_label(key: u32) -> Option<(&'static str, &'static str, bool)> {
+    // (подпись, цвет, показывать нули)
+    match key {
+        0x1955f => Some(("Красные: HP строений", "#f05a60", false)),
+        0x19560 => Some(("Синие: HP строений", "#6aa0f0", false)),
+        0x1955b => Some(("Красные: кристалл", "#f0ba62", true)),
+        0x1955c => Some(("Синие: кристалл", "#5cc896", true)),
+        0x1954e => Some(("Строение 0x1954e", "#c58cf0", true)),
+        _ => None,
+    }
+}
+
+/// История HP башен/кристаллов по глобальным переменным ГВГ.
+pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<StructuresReport, String> {
+    let conn = db.connection();
+    let sid: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE path=?1",
+            params![session_path],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT key,value,time FROM structures
+             WHERE session_id=?1 AND time IS NOT NULL ORDER BY time,\"packet_offset\"",
+        )
+        .map_err(|e| e.to_string())?;
+    let it = stmt
+        .query_map(params![sid], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u32,
+                r.get::<_, i64>(1)? as u32,
+                r.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut map: BTreeMap<u32, Vec<StructurePoint>> = BTreeMap::new();
+    for row in it {
+        let (key, value, time) = row.map_err(|e| e.to_string())?;
+        let Some((_, _, keep_zero)) = structure_label(key) else { continue };
+        if value == 0 && !keep_zero {
+            continue;
+        }
+        if !in_period(time, period) {
+            continue;
+        }
+        let list = map.entry(key).or_default();
+        if list.last().map(|p| p.v == value).unwrap_or(false) {
+            continue;
+        }
+        list.push(StructurePoint { t: time, v: value });
+    }
+    let series = map
+        .into_iter()
+        .filter_map(|(key, points)| {
+            let (label, color, _) = structure_label(key)?;
+            Some(StructureSeries {
+                key,
+                label: label.to_string(),
+                color: color.to_string(),
+                points,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(StructuresReport {
+        note: if series.is_empty() {
+            "в записи нет обновлений HP строений".to_string()
+        } else {
+            "HP строений по глобальным переменным ГВГ 0x195xx.".to_string()
+        },
+        series,
+    })
+}
+
 /// Не больше ~240 точек на трек: карте не нужна каждая сетевая точка.
 fn downsample(points: &[[f64; 3]]) -> Vec<[f64; 3]> {
     if points.len() <= 240 {

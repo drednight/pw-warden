@@ -2343,6 +2343,35 @@ fn merge_parses(
     }
     report.positions = pos_rows.len();
 
+    // Строения: обновления HP башен/кристаллов из всех соединений.
+    let mut st_header: Vec<String> = Vec::new();
+    let mut st_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("structures.csv")) {
+            if st_header.is_empty() {
+                st_header = h;
+                st_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            st_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !st_rows.is_empty() {
+        let key = st_header.iter().position(|x| x == "время").unwrap_or(0);
+        st_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        write_csv(&dst.join("structures.csv"), &st_header, &st_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("structures.csv"));
+    }
+    report.structures = st_rows.len();
+
     // Покрытие и отчёт.
     for (_, r) in reports {
         report.s2c.total += r.s2c.total;
@@ -2917,6 +2946,18 @@ fn save_text_file(text: String, name: String, ext: String) -> Result<String, Str
     };
     std::fs::write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+/// История HP башен и кристаллов.
+#[tauri::command]
+fn gvg_structures(
+    state: tauri::State<DbState>,
+    session: String,
+    period: Option<String>,
+) -> Result<gvg::StructuresReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::structures(&db, &session, period.as_deref().unwrap_or(""))
 }
 
 /// Карта ГВГ по позициям X/Z.
@@ -3914,7 +3955,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, save_map_png, save_text_file, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_structures, save_map_png, save_text_file, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

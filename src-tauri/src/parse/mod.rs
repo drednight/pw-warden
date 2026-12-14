@@ -7,6 +7,7 @@ pub mod chat;
 pub mod damage;
 pub mod frame;
 pub mod positions;
+pub mod structures;
 pub mod tables;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 0.9";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.0";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -45,6 +46,7 @@ pub struct ParseReport {
     pub chat: usize,
     pub damage: usize,
     pub positions: usize,
+    pub structures: usize,
     pub s2c: Coverage,
     pub c2s: Coverage,
     pub gaps: usize,
@@ -262,6 +264,35 @@ fn write_positions(path: &Path, positions: &[positions::Position]) -> Result<(),
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn write_structures(path: &Path, values: &[structures::StructureValue]) -> Result<(), String> {
+    if values.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let mut text = String::from("\u{feff}");
+    text.push_str("ключ;значение;время;Время МСК;смещение\n");
+    for v in values {
+        let time = v.time.map(|t| format!("{t:.3}")).unwrap_or_default();
+        let msk = v.time.map(crate::msk_datetime_ms).unwrap_or_default();
+        let cells = vec![
+            v.key.to_string(),
+            v.value.to_string(),
+            time,
+            msk,
+            v.offset.to_string(),
+        ];
+        text.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub(crate) fn write_coverage(path: &Path, s2c: &Coverage, c2s: &Coverage) -> Result<(), String> {
     let mut text = String::from("\u{feff}");
     text.push_str("поток;всего;разобрано;потеряно;известно;неизвестно;пакетов\n");
@@ -303,6 +334,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let chat_lines = chat::extract(&s2c, &s2c_packets);
     let damage_hits = damage::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
+    let structure_points = structures::extract(&s2c, &s2c_packets);
 
     let tables_dir = session_dir.join("таблицы");
     std::fs::create_dir_all(&tables_dir).map_err(|e| e.to_string())?;
@@ -316,6 +348,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         chat: chat_lines.len(),
         damage: damage_hits.len(),
         positions: position_points.len(),
+        structures: structure_points.len(),
         ..Default::default()
     };
 
@@ -339,6 +372,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     write_chat(&session_dir.join("чат_весь.csv"), &chat_lines, base_ts)?;
     write_damage(&session_dir.join("damage.csv"), &damage_hits)?;
     write_positions(&session_dir.join("positions.csv"), &position_points)?;
+    write_structures(&session_dir.join("structures.csv"), &structure_points)?;
     write_coverage(&session_dir.join("покрытие.csv"), &report.s2c, &report.c2s)?;
     write_report(&session_dir.join("разбор.json"), &report)?;
 
@@ -366,8 +400,8 @@ pub fn summary(report: &ParseReport) -> String {
         report.s2c.lost,
         report.c2s.percent()
     ) + &format!(
-        "; ударов {}; точек позиции {}",
-        report.damage, report.positions
+        "; ударов {}; точек позиции {}; обновлений строений {}",
+        report.damage, report.positions, report.structures
     )
 }
 

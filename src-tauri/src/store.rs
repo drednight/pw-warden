@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -181,6 +181,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
     if version < 6 {
         // Таблица positions создаётся идемпотентно в основной схеме.
         version = 6;
+    }
+    if version < 7 {
+        // Таблица structures создаётся идемпотентно в основной схеме.
+        version = 7;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -519,6 +523,15 @@ impl Db {
                  );
                  CREATE INDEX IF NOT EXISTS positions_session ON positions(session_id, time);
                  CREATE INDEX IF NOT EXISTS positions_character ON positions(character_id, time);
+                 CREATE TABLE IF NOT EXISTS structures (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    key INTEGER NOT NULL,
+                    value INTEGER NOT NULL,
+                    time REAL,
+                    packet_offset INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS structures_session ON structures(session_id, key, time);
                  CREATE TABLE IF NOT EXISTS card_items (
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     character_id INTEGER NOT NULL,
@@ -675,6 +688,7 @@ impl Db {
                  DELETE FROM diplomacy;
                  DELETE FROM damage_hits;
                  DELETE FROM positions;
+                 DELETE FROM structures;
                  DELETE FROM character_names;
                  DELETE FROM guild_names;
                  DELETE FROM characters;
@@ -1061,6 +1075,7 @@ impl Db {
             "diplomacy",
             "damage_hits",
             "positions",
+            "structures",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), params![sid])
                 .map_err(|e| e.to_string())?;
@@ -1346,6 +1361,25 @@ impl Db {
                     text(r, col(&h, "X")).parse::<f64>().unwrap_or(0.0),
                     text(r, col(&h, "Y")).parse::<f64>().unwrap_or(0.0),
                     text(r, col(&h, "Z")).parse::<f64>().unwrap_or(0.0),
+                    text(r, col(&h, "время")).parse::<f64>().ok(),
+                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("structures.csv")) {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO structures(session_id,key,value,time,packet_offset)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                stmt.execute(params![
+                    sid,
+                    text(r, col(&h, "ключ")).parse::<i64>().unwrap_or(0),
+                    text(r, col(&h, "значение")).parse::<i64>().unwrap_or(0),
                     text(r, col(&h, "время")).parse::<f64>().ok(),
                     text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
                 ])
@@ -3214,6 +3248,7 @@ mod tests {
             ("chat", "SELECT count(*) FROM chat_messages"),
             ("damage", "SELECT count(*) FROM damage_hits"),
             ("positions", "SELECT count(*) FROM positions"),
+            ("structures", "SELECT count(*) FROM structures"),
             ("observations", "SELECT count(*) FROM observations"),
             ("membership", "SELECT count(*) FROM guild_membership"),
             ("membership_seen", "SELECT coalesce(sum(length(seen_at)),0) FROM guild_membership"),

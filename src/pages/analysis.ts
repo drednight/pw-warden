@@ -1,7 +1,7 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgStructures, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime, num } from "../util";
 
@@ -12,6 +12,7 @@ const VIEWS = [
   ["chat", "✉", "Чат"],
   ["damage", "⚔", "Бой"],
   ["gvg", "♞", "Драконы ГВГ"],
+  ["gvg_structures", "▥", "Строения ГВГ"],
   ["gvg_map", "⌖", "Карта ГВГ"],
   ["gvg_focus", "☄", "ГВГ · по игроку"],
   ["gvg_all", "♛", "Всё ГВГ"],
@@ -57,6 +58,9 @@ interface State {
   myNick: string;
   gvg?: GvgReport;
   gvgRec?: string;
+  structures?: StructuresReport;
+  structuresKey?: string;
+  structuresPeriod?: string;
   mapData?: GvgMap;
   mapKey?: string;
   mapPeriod?: string;
@@ -855,6 +859,8 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
     await drawDamage(s, list, pane, insp);
   } else if (s.view === "gvg") {
     await drawGvg(s, rec, list, pane, insp);
+  } else if (s.view === "gvg_structures") {
+    await drawStructures(s, rec, list, pane, insp);
   } else if (s.view === "gvg_map") {
     await drawMap(s, rec, list, pane, insp);
   } else if (s.view === "gvg_focus") {
@@ -1838,6 +1844,142 @@ async function drawCats(
   pane.innerHTML = `<div class="card" style="margin:0"><div class="hd"><span class="t">Владение катами</span></div>
     <div class="empty"><b>Пока пусто</b>Информации о катах в записях ещё нет: раздел зарезервирован.</div></div>`;
   insp.innerHTML = `<h3>Владение катами</h3><div class="muted" style="font-size:12px">Появится, когда будет разобран соответствующий пакет.</div>`;
+}
+
+async function drawStructures(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  const period = s.structuresPeriod ?? "";
+  const key = `${rec.path}|${period}`;
+  if (!s.structures || s.structuresKey !== key) {
+    s.structures = await gvgStructures(rec.path, period);
+    s.structuresKey = key;
+  }
+  const r = s.structures;
+  if (!r.series.length) {
+    pane.innerHTML = `<div class="empty"><b>Строений нет</b>${esc(r.note)}</div>`;
+    insp.innerHTML = `<h3>Строения ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
+    return;
+  }
+  const periods: [string, string][] = [
+    ["", "всё ГВГ"],
+    ["20:00", "20:00"],
+    ["22:00", "22:00"],
+  ];
+  pane.innerHTML = `
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      ${periods
+        .map(
+          ([p, label]) =>
+            `<button class="btn sm ${period === p ? "pri" : ""}" data-st-period="${p}">${label}</button>`,
+        )
+        .join("")}
+    </div>
+    <div style="background:#11141a;border:1px solid var(--border);border-radius:10px;overflow:hidden">
+      <canvas id="st-chart" width="960" height="440" style="display:block;width:100%;height:auto"></canvas>
+    </div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px">
+      ${r.series
+        .map(
+          (x) =>
+            `<span><b style="color:${x.color}">━</b> ${esc(x.label)} · ${fmtHp(x.points[x.points.length - 1]?.v ?? 0)}</span>`,
+        )
+        .join("")}
+    </div>`;
+  insp.innerHTML = `
+    <h3>Строения ГВГ</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Линий</span><span class="v">${r.series.length}</span>
+    </div>
+    <div style="margin-top:10px">
+      ${r.series
+        .map((x) => {
+          const first = x.points[0]?.v ?? 0;
+          const last = x.points[x.points.length - 1]?.v ?? 0;
+          const min = Math.min(...x.points.map((p) => p.v));
+          return `<div style="margin-bottom:8px;padding:7px 9px;border:1px solid var(--border);border-radius:8px;background:var(--tile)">
+                    <div style="font-weight:600;color:${x.color}">${esc(x.label)}</div>
+                    <div class="muted" style="font-size:11.5px">старт ${fmtHp(first)} · сейчас ${fmtHp(last)} · минимум ${fmtHp(min)}</div>
+                  </div>`;
+        })
+        .join("")}
+    </div>
+    <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(r.note)}</div>`;
+  const canvas = pane.querySelector<HTMLCanvasElement>("#st-chart")!;
+  drawStructuresCanvas(canvas, r);
+  pane.querySelectorAll<HTMLElement>("[data-st-period]").forEach((b) => {
+    b.onclick = () => {
+      s.structuresPeriod = b.dataset.stPeriod || "";
+      s.structuresKey = undefined;
+      void s.redraw?.();
+    };
+  });
+}
+
+function fmtHp(v: number): string {
+  return v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)} млн` : String(v);
+}
+
+function drawStructuresCanvas(canvas: HTMLCanvasElement, r: StructuresReport): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const W = canvas.width, H = canvas.height, padL = 62, padR = 18, padT = 18, padB = 34;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#11141a";
+  ctx.fillRect(0, 0, W, H);
+  let tMin = Infinity, tMax = -Infinity, vMax = 1;
+  for (const s of r.series) {
+    for (const p of s.points) {
+      tMin = Math.min(tMin, p.t);
+      tMax = Math.max(tMax, p.t);
+      vMax = Math.max(vMax, p.v);
+    }
+  }
+  if (!Number.isFinite(tMin)) return;
+  const px = (t: number) => padL + ((t - tMin) / (tMax - tMin || 1)) * (W - padL - padR);
+  const py = (v: number) => H - padB - (v / vMax) * (H - padT - padB);
+  // Сетка.
+  ctx.strokeStyle = "rgba(255,255,255,.08)";
+  ctx.fillStyle = "rgba(214,219,226,.55)";
+  ctx.font = "11px Segoe UI";
+  for (let i = 0; i <= 4; i++) {
+    const v = (vMax * i) / 4;
+    const y = py(v);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.fillText(`${Math.round(v / 1e6)} млн`, 4, y + 4);
+  }
+  ctx.fillText(mapClock(tMin), padL, H - 8);
+  const endLabel = mapClock(tMax);
+  ctx.fillText(endLabel, W - padR - ctx.measureText(endLabel).width, H - 8);
+  for (const s of r.series) {
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash(s.label.includes("Кристалл") ? [7, 5] : []);
+    ctx.beginPath();
+    s.points.forEach((p, i) => {
+      const x = px(p.t), y = py(p.v);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const last = s.points[s.points.length - 1];
+    if (last) {
+      ctx.fillStyle = s.color;
+      ctx.beginPath();
+      ctx.arc(px(last.t), py(last.v), 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
 }
 
 async function drawMap(

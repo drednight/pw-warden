@@ -366,6 +366,23 @@ export interface GvgMapTrack {
   points: [number, number, number][];
 }
 
+export interface StructurePoint {
+  t: number;
+  v: number;
+}
+
+export interface StructureSeries {
+  key: number;
+  label: string;
+  color: string;
+  points: StructurePoint[];
+}
+
+export interface StructuresReport {
+  series: StructureSeries[];
+  note: string;
+}
+
 export interface GvgMap {
   min_x: number;
   max_x: number;
