@@ -481,6 +481,8 @@ pub struct MachineOwner {
     pub player: u32,
     pub nick: String,
     pub guild: String,
+    /// Тип машины по стороне: катапульта атакующих или обороняющихся.
+    pub kind: String,
     pub start: f64,
     pub end: f64,
 }
@@ -922,11 +924,20 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
                 .get(&player)
                 .cloned()
                 .unwrap_or_else(|| (format!("id {player}"), 0));
+            let guild = guilds.get(&guild_id).cloned().unwrap_or_default();
+            let kind = if guild == OUR_CLAN {
+                "катапульта обороняющихся".to_string()
+            } else if guild == ENEMY_CLAN {
+                "катапульта атакующих".to_string()
+            } else {
+                "катапульта".to_string()
+            };
             machines.push(MachineOwner {
                 machine,
                 player,
                 nick,
-                guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
+                guild,
+                kind,
                 start,
                 end,
             });
@@ -2974,12 +2985,21 @@ fn export_machines(
                 .get(&player)
                 .cloned()
                 .unwrap_or_else(|| (format!("id {player}"), 0));
+            let guild = guilds.get(&guild_id).cloned().unwrap_or_default();
+            let kind = if guild == OUR_CLAN {
+                "катапульта обороняющихся"
+            } else if guild == ENEMY_CLAN {
+                "катапульта атакующих"
+            } else {
+                "катапульта"
+            };
             rows.push(vec![
                 label.clone(),
                 format!("{machine:#x}"),
+                kind.to_string(),
                 nick,
                 player.to_string(),
-                guilds.get(&guild_id).cloned().unwrap_or_default(),
+                guild,
                 crate::msk_datetime_ms(start),
                 crate::msk_datetime_ms(end),
                 format!("{:.1}", end - start),
@@ -2992,6 +3012,7 @@ fn export_machines(
     let head = vec![
         "Запись".to_string(),
         "Машина".to_string(),
+        "Тип".to_string(),
         "Игрок".to_string(),
         "ID".to_string(),
         "Клан".to_string(),

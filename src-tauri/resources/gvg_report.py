@@ -588,10 +588,10 @@ def write_markdown(R, path: Path):
         for pid, e in sorted(agg.items(), key=lambda kv: -kv[1]["total"]):
             sec = e["total"]
             L.append(f"| {who_md(pid, e['nick'])} | {e['guild']} | {int(sec // 60)}:{int(sec % 60):02d} | {e['n']} |")
-        L += ["", "### Все окна владения", "", "| Машина | Игрок | Клан | Начало | Конец | Время |", "|---|---|---|---|---|---|"]
+        L += ["", "### Все окна владения", "", "| Машина | Тип | Игрок | Клан | Начало | Конец | Время |", "|---|---|---|---|---|---|---|"]
         for m in R["machines"]:
             sec = max(0, (m["end"] - m["start"]).total_seconds())
-            L.append(f"| 0x{m['machine']:08x} | {who_md(m['player'], m['nick'])} | {m['guild']} | "
+            L.append(f"| 0x{m['machine']:08x} | {m.get('kind', '')} | {who_md(m['player'], m['nick'])} | {m['guild']} | "
                      f"{m['start'].strftime('%H:%M:%S')} | {m['end'].strftime('%H:%M:%S')} | "
                      f"{int(sec // 60)}:{int(sec % 60):02d} |")
         L += ["", "Время — по пакету привязки игрока к осадной машине.", ""]
@@ -640,8 +640,8 @@ def write_tables(R, out: Path) -> list[Path]:
     write_csv(p, head, rows); files.append(p)
     if R.get("machines"):
         p = out / "ГВГ_машины.csv"
-        write_csv(p, ["Запись", "Машина", "Игрок", "ID", "Клан", "Начало", "Конец", "Секунд"],
-                  [[R["rec"].name, f"0x{m['machine']:08x}", m["nick"] or f"id {m['player']}", m["player"], m["guild"],
+        write_csv(p, ["Запись", "Машина", "Тип", "Игрок", "ID", "Клан", "Начало", "Конец", "Секунд"],
+                  [[R["rec"].name, f"0x{m['machine']:08x}", m.get("kind", ""), m["nick"] or f"id {m['player']}", m["player"], m["guild"],
                     m["start"].strftime("%H:%M:%S"), m["end"].strftime("%H:%M:%S"),
                     f"{(m['end'] - m['start']).total_seconds():.1f}"] for m in R["machines"]])
         files.append(p)
@@ -987,13 +987,13 @@ def write_pdf(R, path: Path, icons_dir: Path | None) -> None:
         story += [Spacer(1, 3), Paragraph(
             " · ".join(f"{k or 'неизвестно'}: {int(v // 60)}:{int(v % 60):02d}" for k, v in clan_sec.most_common()), SMALL),
             Spacer(1, 10), Paragraph("Все окна владения", H2), Spacer(1, 4)]
-        rows = [["Машина", "Игрок", "Клан", "Начало", "Конец", "Время"]]
+        rows = [["Машина", "Тип", "Игрок", "Клан", "Начало", "Конец", "Время"]]
         for m in R["machines"][:40]:
             sec = max(0, (m["end"] - m["start"]).total_seconds())
-            rows.append([f"0x{m['machine']:08x}", Paragraph(who(m["player"], m["nick"]), SMALL),
+            rows.append([f"0x{m['machine']:08x}", m.get("kind", ""), Paragraph(who(m["player"], m["nick"]), SMALL),
                          m["guild"], m["start"].strftime("%H:%M:%S"), m["end"].strftime("%H:%M:%S"),
                          f"{int(sec // 60)}:{int(sec % 60):02d}"])
-        story.append(table(rows, [28 * mm, 65 * mm, 32 * mm, 26 * mm, 26 * mm, 22 * mm], align_right=(5,)))
+        story.append(table(rows, [28 * mm, 46 * mm, 54 * mm, 26 * mm, 22 * mm, 22 * mm, 20 * mm], align_right=(6,)))
         story += [Spacer(1, 4), Paragraph("Время — по пакету привязки игрока к осадной машине.", SMALL)]
         if R.get("machine_losses"):
             story += [Spacer(1, 10), Paragraph("Уничтожение машин", H2), Spacer(1, 4)]

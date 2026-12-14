@@ -1995,7 +1995,7 @@ function machineRows(r: StructuresReport): string {
     .slice(0, 80)
     .map(
       (u) =>
-        `<div class="file"><span>⚙</span><span class="nm">${mapClock(u.start)}–${mapClock(u.end)} · ${esc(u.nick)}${u.guild ? ` · ${esc(u.guild)}` : ""}</span><span class="sz">${hex(u.machine)} · ${spanDur(u.end - u.start)}</span></div>`,
+        `<div class="file"><span>⚙</span><span class="nm">${mapClock(u.start)}–${mapClock(u.end)} · ${esc(u.nick)}${u.guild ? ` · ${esc(u.guild)}` : ""} → ${esc(u.kind)}</span><span class="sz">${hex(u.machine)} · ${spanDur(u.end - u.start)}</span></div>`,
     )
     .join("");
 }

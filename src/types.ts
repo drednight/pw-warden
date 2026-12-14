@@ -417,6 +417,7 @@ export interface MachineOwner {
   player: number;
   nick: string;
   guild: string;
+  kind: string;
   start: number;
   end: number;
 }
