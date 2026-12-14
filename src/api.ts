@@ -739,6 +739,12 @@ export async function restoreRecording(path: string): Promise<string> {
   return invoke<string>("restore_recording", { path });
 }
 
+/** Удалить запись из корзины навсегда. */
+export async function deleteRecordingForever(path: string): Promise<string> {
+  if (!inTauri()) throw new Error("удаление доступно только в приложении PW Warden");
+  return invoke<string>("delete_recording_forever", { path });
+}
+
 /** Перезаписать таблицу записи после ручной правки. */
 export async function saveTable(session: string, name: string, header: string[], rows: string[][]): Promise<void> {
   if (!inTauri()) return;

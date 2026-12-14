@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
@@ -8,7 +8,7 @@ export async function renderDecode(): Promise<PageResult> {
   return {
     html: `
       <div class="title-row"><h1>Расшифровка</h1><span class="sub">pcap / pcapng, ключи, восстановление</span></div>
-      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir" title="Скопировать выбранную папку с записями в «Присланные»">Добавить папку в Присланные…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
+      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir" title="Скопировать выбранную папку с записями в «Присланные»">Добавить папку в Присланные…</button><button class="btn sm" id="merge-selected" title="Объединить отмеченные записи с pcap в одну">Объединить выбранные…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
         <div class="bd"><div class="filelist scrolly" id="rec-list"></div>
           <div class="filelist" id="dir-list" style="margin-top:8px"></div></div></div>
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
@@ -52,12 +52,17 @@ export async function renderDecode(): Promise<PageResult> {
           log(String(e));
         }
       };
+      const selected = new Set<string>();
       // Новые записи сверху; окно списка вмещает 10 строк, остальное — прокрутка.
       const drawRecs = () => {
+        for (const p of [...selected]) {
+          if (!recs.some((r) => r.path === p)) selected.delete(p);
+        }
         listEl.innerHTML = recs.length
           ? recs
               .map(
                 (r, i) => `<div class="file">
+                  <input type="checkbox" data-pick-rec="${i}" ${selected.has(r.path) ? "checked" : ""} ${r.pcap ? "" : "disabled"} title="${r.pcap ? "Отметить для объединения" : "Нет pcap"}" />
                   <span>▣</span><span class="nm">${esc(r.name)}</span>
                   <span class="sz">${bytes(r.size)}</span>
                   <span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}" style="font-size:11px">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span>
@@ -83,6 +88,14 @@ export async function renderDecode(): Promise<PageResult> {
             void openFolder(r.path).catch((e) => log(String(e)));
           };
         });
+        listEl.querySelectorAll<HTMLInputElement>("[data-pick-rec]").forEach((cb) => {
+          cb.onchange = () => {
+            const r = recs[Number(cb.dataset.pickRec)];
+            if (!r) return;
+            if (cb.checked) selected.add(r.path);
+            else selected.delete(r.path);
+          };
+        });
         listEl.querySelectorAll<HTMLElement>("[data-del]").forEach((b) => {
           b.onclick = async () => {
             const i = Number(b.dataset.del);
@@ -90,6 +103,7 @@ export async function renderDecode(): Promise<PageResult> {
             if (!r || !confirm(`Удалить запись «${r.name}»?\nПапка переедет в «_Удалённые» и вернётся вручную.`)) return;
             try {
               log("удалено: " + (await deleteRecording(r.path)));
+              selected.delete(r.path);
               recs.splice(i, 1);
               trash = await deletedRecordings();
               drawRecs();
@@ -148,6 +162,27 @@ export async function renderDecode(): Promise<PageResult> {
           log(String(e));
         }
       });
+      root.querySelector("#merge-selected")?.addEventListener("click", async () => {
+        const paths = recs
+          .filter((r) => selected.has(r.path))
+          .map((r) => r.pcap || `${r.path}\\запись.pcap`)
+          .filter(Boolean);
+        if (paths.length < 2) {
+          log("отметьте минимум две записи с pcap для объединения");
+          return;
+        }
+        try {
+          log("объединяю отмеченные записи: " + paths.length);
+          const dir = await mergePcaps(paths);
+          log("объединённая запись: " + dir);
+          log(await decodePcap(`${dir}\\запись.pcap`, dir));
+          selected.clear();
+          recs.splice(0, recs.length, ...(await recordings()));
+          drawRecs();
+        } catch (e) {
+          log(String(e));
+        }
+      });
       root.querySelector("#add-zip")?.addEventListener("click", async () => {
         const files = await pickFiles(["zip"]);
         if (!files.length) return;
@@ -189,6 +224,7 @@ export async function renderDecode(): Promise<PageResult> {
                   <span>♻</span><span class="nm">${esc(r.name)}</span>
                   <span class="sz">${bytes(r.size)}</span>
                   <button class="btn sm" data-restore="${i}">вернуть</button>
+                  <button class="btn sm danger" data-purge="${i}">удалить навсегда</button>
                 </div>`,
               )
               .join("")
@@ -202,6 +238,19 @@ export async function renderDecode(): Promise<PageResult> {
               trash = await deletedRecordings();
               recs.splice(0, recs.length, ...(await recordings()));
               drawRecs();
+              drawTrash();
+            } catch (e) {
+              log(String(e));
+            }
+          };
+        });
+        list.querySelectorAll<HTMLElement>("[data-purge]").forEach((b) => {
+          b.onclick = async () => {
+            const r = trash[Number(b.dataset.purge)];
+            if (!r || !confirm(`Удалить «${r.name}» навсегда?\nВосстановить её будет нельзя.`)) return;
+            try {
+              log(await deleteRecordingForever(r.path));
+              trash = await deletedRecordings();
               drawTrash();
             } catch (e) {
               log(String(e));

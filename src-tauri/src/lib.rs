@@ -1104,6 +1104,30 @@ fn delete_recording(path: String) -> Result<String, String> {
     Ok(dst.display().to_string())
 }
 
+/// Удалить запись из корзины навсегда.
+#[tauri::command]
+fn delete_recording_forever(path: String) -> Result<String, String> {
+    let dir = std::fs::canonicalize(&path)
+        .map_err(|e| format!("папка не найдена: {path}: {e}"))?;
+    let mut inside = false;
+    for root in recording_roots() {
+        let trash = root.join("_Удалённые");
+        let Ok(trash) = std::fs::canonicalize(&trash) else {
+            continue;
+        };
+        if dir.parent() == Some(trash.as_path()) {
+            inside = true;
+            break;
+        }
+    }
+    if !inside {
+        return Err("удалять навсегда можно только записи из корзины".into());
+    }
+    std::fs::remove_dir_all(&dir)
+        .map_err(|e| format!("не удалось удалить {}: {e}", dir.display()))?;
+    Ok(format!("удалено навсегда: {}", dir.display()))
+}
+
 /// Записи в `_Удалённые`: можно вернуть одной командой.
 #[tauri::command]
 fn deleted_recordings() -> Result<Vec<Recording>, String> {
@@ -3187,6 +3211,17 @@ fn merge_pcaps(paths: Vec<String>, keys: Option<String>) -> Result<String, Strin
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("запись.pcap");
     merge_pcap_files(&paths, &out)?;
+    // Ключи из папок выбранных записей: чтобы повторная расшифровка работала.
+    let mut local_keys = Vec::new();
+    for path in &paths {
+        if let Some(parent) = Path::new(path).parent() {
+            local_keys.extend(key_lines_from_file(&parent.join("ключи.txt")));
+        }
+    }
+    if !local_keys.is_empty() {
+        merge_key_lines(&dir.join("ключи.txt"), local_keys.clone())?;
+        merge_key_lines(&paths::keys_path(), local_keys)?;
+    }
     if let Some(k) = keys.filter(|k| !k.trim().is_empty()) {
         if Path::new(&k).is_file() {
             std::fs::copy(&k, dir.join("ключи.txt"))
@@ -4571,7 +4606,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
-            save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
+            save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
             character_save, character_delete, guild_save, guild_delete
