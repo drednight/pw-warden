@@ -1971,6 +1971,8 @@ async function drawMap(
                <span>точек: ${selected.points.length}</span>
                ${dist ? `<span>до дракона: мин <b>${dist.min.toFixed(1)}</b>, средняя <b>${dist.avg.toFixed(1)}</b></span>` : ""}
                ${selStats ? `<span>в радиусе 100: <b>${selStats.in100.toFixed(0)} с</b> · 300: <b>${selStats.in300.toFixed(0)} с</b></span>` : ""}
+               ${selStats ? `<span>путь: <b>${selStats.path.toFixed(0)}</b> · макс. скорость: <b>${selStats.maxSpeed.toFixed(1)}</b></span>` : ""}
+               <span class="muted">белый → оранжевый → красный = быстрее</span>
              </div>
              <canvas id="map-dist" width="960" height="100" style="display:block;width:100%;height:auto;margin-top:6px"></canvas>
            </div>`
@@ -2089,7 +2091,9 @@ async function drawMap(
   pane.querySelector<HTMLElement>("#map-csv")!.onclick = async () => {
     const status = pane.querySelector<HTMLElement>("#map-png-status");
     try {
-      const lines = ["id;Ник;Гильдия;Точек;Мин;Сред;В_100_с;В_300_с"];
+      const lines = [
+        "id;Ник;Гильдия;Точек;Мин;Сред;В_100_с;В_300_с;Путь;Макс_скорость",
+      ];
       for (const { t, s } of stats) {
         lines.push(
           [
@@ -2101,6 +2105,8 @@ async function drawMap(
             s.avg > 0 ? s.avg.toFixed(1) : "",
             s.in100.toFixed(0),
             s.in300.toFixed(0),
+            s.path.toFixed(1),
+            s.maxSpeed.toFixed(1),
           ]
             .map(csvCell)
             .join(";"),
@@ -2214,15 +2220,25 @@ function drawMapCanvas(
   const cur = selected ? m.tracks.find((t) => t.id === selected.id) : undefined;
   if (cur) {
     const pts = upto(cur.points);
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    pts.forEach((p, i) => {
-      const x = px(p[1]), z = pz(p[2]);
-      if (i === 0) ctx.moveTo(x, z);
-      else ctx.lineTo(x, z);
-    });
-    ctx.stroke();
+    // Скорость на участках: красный — быстрее, оранжевый — средний, белый — обычный.
+    const speed: number[] = [0];
+    let maxV = 1;
+    for (let i = 1; i < pts.length; i++) {
+      const dt = pts[i][0] - pts[i - 1][0];
+      const step = Math.hypot(pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]);
+      const v = dt > 0 && dt <= 5 && step < 500 ? step / dt : 0;
+      speed.push(v);
+      maxV = Math.max(maxV, v);
+    }
+    for (let i = 1; i < pts.length; i++) {
+      ctx.strokeStyle =
+        speed[i] > maxV * 0.65 ? "#f05a60" : speed[i] > maxV * 0.3 ? "#f0ba62" : "#ffffff";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(px(pts[i - 1][1]), pz(pts[i - 1][2]));
+      ctx.lineTo(px(pts[i][1]), pz(pts[i][2]));
+      ctx.stroke();
+    }
     const first = pts[0];
     const last = pts[pts.length - 1];
     if (first) {
@@ -2274,13 +2290,24 @@ function csvCell(s: string): string {
 function mapStats(
   track: { points: [number, number, number][] },
   dragons: { points: [number, number, number][] }[],
-): { points: number; min: number; avg: number; in100: number; in300: number } {
+): {
+  points: number;
+  min: number;
+  avg: number;
+  in100: number;
+  in300: number;
+  path: number;
+  maxSpeed: number;
+  avgSpeed: number;
+} {
   let min = Infinity;
   let sum = 0;
   let n = 0;
   let in100 = 0;
   let in300 = 0;
-  let prevT: number | undefined;
+  let path = 0;
+  let maxSpeed = 0;
+  let prev: [number, number, number] | undefined;
   for (const p of track.points) {
     const d = nearestDragon(p[0], p[1], p[2], dragons);
     if (d < Infinity) {
@@ -2288,21 +2315,31 @@ function mapStats(
       sum += d;
       n++;
     }
-    if (prevT !== undefined) {
-      const dt = p[0] - prevT;
+    if (prev) {
+      const dt = p[0] - prev[0];
+      const step = Math.hypot(p[1] - prev[1], p[2] - prev[2]);
       if (dt > 0 && dt <= 5) {
+        path += step;
+        if (step < 500) maxSpeed = Math.max(maxSpeed, step / dt);
         if (d <= 100) in100 += dt;
         if (d <= 300) in300 += dt;
       }
     }
-    prevT = p[0];
+    prev = p;
   }
+  const duration =
+    track.points.length > 1
+      ? track.points[track.points.length - 1][0] - track.points[0][0]
+      : 0;
   return {
     points: track.points.length,
     min,
     avg: n ? sum / n : 0,
     in100,
     in300,
+    path,
+    maxSpeed,
+    avgSpeed: duration > 0 ? path / duration : 0,
   };
 }
 
