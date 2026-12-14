@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingRecording, importIncomingZip, importKeys, addRecordingDir, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
@@ -8,7 +8,7 @@ export async function renderDecode(): Promise<PageResult> {
   return {
     html: `
       <div class="title-row"><h1>Расшифровка</h1><span class="sub">pcap / pcapng, ключи, восстановление</span></div>
-      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir">Добавить папку…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
+      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir" title="Скопировать выбранную папку с записями в «Присланные»">Добавить папку в Присланные…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
         <div class="bd"><div class="filelist scrolly" id="rec-list"></div>
           <div class="filelist" id="dir-list" style="margin-top:8px"></div></div></div>
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
@@ -139,11 +139,9 @@ export async function renderDecode(): Promise<PageResult> {
         const dir = await pickFolder();
         if (!dir) return;
         try {
-          dirs = await addRecordingDir(dir);
-          log("папка записей: " + dir);
+          log(await importIncomingFolder(dir));
           recs.splice(0, recs.length, ...(await recordings()));
           drawRecs();
-          drawDirs();
         } catch (e) {
           log(String(e));
         }

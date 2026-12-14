@@ -3022,6 +3022,100 @@ fn import_incoming_recording(pcap: String, keys: Option<String>) -> Result<Strin
     Ok(dir.display().to_string())
 }
 
+/// Скопировать папку с записями в общий пул `Присланные`.
+///
+/// Можно выбрать как одну запись, так и папку с несколькими записями.
+#[tauri::command]
+fn import_incoming_folder(dir: String) -> Result<String, String> {
+    let src = PathBuf::from(&dir);
+    if !src.is_dir() {
+        return Err(format!("папка не найдена: {dir}"));
+    }
+    let root = paths::incoming_root();
+    if src.starts_with(&root) {
+        return Err("эта папка уже лежит в Данные\\Записи\\Присланные".into());
+    }
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut folders = Vec::new();
+    collect_recordings(&src, 0, &mut folders);
+    if folders.is_empty() {
+        return Err("в выбранной папке нет записей (pcap/pcapng или таблицы)".into());
+    }
+    let mut added = Vec::new();
+    for folder in folders {
+        let name = folder
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "присланная".to_string());
+        let dst = unique_dir(&root, &safe_folder_name(&name));
+        copy_dir_all(&folder, &dst)?;
+        let keys = folder.join("ключи.txt");
+        if keys.is_file() {
+            let _ = import_keys(keys.display().to_string());
+        }
+        added.push(dst.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    }
+    // Ключи из корня выбранной папки (например, `ключи/keys.txt`).
+    for k in [
+        src.join("ключи").join("keys.txt"),
+        src.join("ключи.txt"),
+        src.join("keys.txt"),
+    ] {
+        if k.is_file() {
+            let _ = import_keys(k.display().to_string());
+        }
+    }
+    Ok(format!(
+        "добавлено в Присланные: {} — {}",
+        added.len(),
+        added.join(", ")
+    ))
+}
+
+fn is_recording_folder(path: &Path) -> bool {
+    pcap_in(path).is_some()
+        || path.join("таблицы").is_dir()
+        || path.join("расшифровка").is_dir()
+}
+
+fn collect_recordings(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    if is_recording_folder(dir) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('_') || name == "ключи" {
+            continue;
+        }
+        collect_recordings(&path, depth + 1, out);
+    }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_all(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target)
+                .map_err(|e| format!("не удалось скопировать {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -4395,7 +4489,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

@@ -670,6 +670,12 @@ export async function importIncomingRecording(pcap: string, keys?: string): Prom
   return invoke<string>("import_incoming_recording", { pcap, keys: keys ?? null });
 }
 
+/** Скопировать папку с записями (одну или несколько) в «Присланные». */
+export async function importIncomingFolder(dir: string): Promise<string> {
+  if (!inTauri()) throw new Error("импорт папок доступен только в приложении PW Warden");
+  return invoke<string>("import_incoming_folder", { dir });
+}
+
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */
 export async function stopCapture(): Promise<string | null> {
   if (!inTauri()) return null;
