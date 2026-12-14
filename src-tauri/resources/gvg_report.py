@@ -577,7 +577,18 @@ def write_markdown(R, path: Path):
             rows.append([who_md(r["id"], r["nick"]), r["cls"]] + [fmt(r["by"].get(d["n"], 0)) if r["by"].get(d["n"]) else "—" for d in R["summary_dragons"]] + [r["dragons"], fmt(r["total"])])
         L += [f"### {clan}", "", md_table(head, [[i] + row for i, row in enumerate(rows, 1)]), ""]
     if R.get("machines"):
-        L += ["## Осадные машины", "", "| Машина | Игрок | Клан | Начало | Конец | Время |", "|---|---|---|---|---|---|"]
+        L += ["## Осадные машины", ""]
+        agg = {}
+        for m in R["machines"]:
+            sec = max(0, (m["end"] - m["start"]).total_seconds())
+            e = agg.setdefault(m["player"], dict(nick=m["nick"], guild=m["guild"], total=0.0, n=0))
+            e["total"] += sec
+            e["n"] += 1
+        L += ["### Итоги по игрокам", "", "| Игрок | Клан | В машине | Посадок |", "|---|---|---|---|"]
+        for pid, e in sorted(agg.items(), key=lambda kv: -kv[1]["total"]):
+            sec = e["total"]
+            L.append(f"| {who_md(pid, e['nick'])} | {e['guild']} | {int(sec // 60)}:{int(sec % 60):02d} | {e['n']} |")
+        L += ["", "### Все окна владения", "", "| Машина | Игрок | Клан | Начало | Конец | Время |", "|---|---|---|---|---|---|"]
         for m in R["machines"]:
             sec = max(0, (m["end"] - m["start"]).total_seconds())
             L.append(f"| 0x{m['machine']:08x} | {who_md(m['player'], m['nick'])} | {m['guild']} | "
@@ -953,6 +964,24 @@ def write_pdf(R, path: Path, icons_dir: Path | None) -> None:
     story.append(table(rows, [22 * mm, 56 * mm, 24 * mm, 22 * mm, 18 * mm, 20 * mm, 36 * mm, 18 * mm, 57 * mm], align_right=(4, 5, 6, 7)))
     if R.get("machines"):
         story += [Spacer(1, 12), Paragraph("Осадные машины", H1), Spacer(1, 6)]
+        agg = {}
+        for m in R["machines"]:
+            sec = max(0, (m["end"] - m["start"]).total_seconds())
+            e = agg.setdefault(m["player"], dict(nick=m["nick"], guild=m["guild"], total=0.0, n=0))
+            e["total"] += sec
+            e["n"] += 1
+        rows = [["Игрок", "Клан", "В машине", "Посадок"]]
+        for pid, e in sorted(agg.items(), key=lambda kv: -kv[1]["total"]):
+            sec = e["total"]
+            rows.append([Paragraph(who(pid, e["nick"]), SMALL),
+                         e["guild"], f"{int(sec // 60)}:{int(sec % 60):02d}", str(e["n"])])
+        story.append(table(rows, [80 * mm, 42 * mm, 32 * mm, 25 * mm], align_right=(2, 3)))
+        clan_sec = collections.Counter()
+        for e in agg.values():
+            clan_sec[e["guild"]] += e["total"]
+        story += [Spacer(1, 3), Paragraph(
+            " · ".join(f"{k or 'неизвестно'}: {int(v // 60)}:{int(v % 60):02d}" for k, v in clan_sec.most_common()), SMALL),
+            Spacer(1, 10), Paragraph("Все окна владения", H2), Spacer(1, 4)]
         rows = [["Машина", "Игрок", "Клан", "Начало", "Конец", "Время"]]
         for m in R["machines"][:40]:
             sec = max(0, (m["end"] - m["start"]).total_seconds())
