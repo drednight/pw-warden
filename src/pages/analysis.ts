@@ -1748,7 +1748,7 @@ async function drawGvgFocus(
              <div class="tile t"><div class="k">Убил</div><div class="v">—</div><div class="s">убийства пока не разбираются</div></div>
              <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
              <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
-             <div class="tile"><div class="k">Владение катой</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">${f.machine_count ?? 0} посадок · катапульта</div></div>
+             <div class="tile"><div class="k">Владение катой</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">${f.machine_count ?? 0} посадок · осадная машина</div></div>
              <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">—</div><div class="s">пока не разбираются</div></div>
            </div>
            <div class="card"><div class="hd"><span class="t">Урон по времени · ${esc(f.nick || "#" + f.id)}</span>

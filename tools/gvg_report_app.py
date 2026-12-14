@@ -214,9 +214,9 @@ def load_machines(con, sid, book):
             player=p,
             nick=book.nick.get(p, ""),
             guild=guild.get(p, ""),
-            kind=("катапульта обороняющихся" if guild.get(p) == OUR_CLAN
-                  else "катапульта атакующих" if guild.get(p) == ENEMY_CLAN
-                  else "катапульта"),
+            kind=("осадная машина защитников" if guild.get(p) == OUR_CLAN
+                  else "осадная машина атакующих" if guild.get(p) == ENEMY_CLAN
+                  else "осадная машина"),
             start=datetime.datetime.fromtimestamp(a, MSK),
             end=datetime.datetime.fromtimestamp(b, MSK),
         )

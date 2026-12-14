@@ -481,7 +481,7 @@ pub struct MachineOwner {
     pub player: u32,
     pub nick: String,
     pub guild: String,
-    /// Тип машины по стороне: катапульта атакующих или обороняющихся.
+    /// Тип машины по стороне: осадная машина атакующих или защитников.
     pub kind: String,
     pub start: f64,
     pub end: f64,
@@ -926,11 +926,11 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
                 .unwrap_or_else(|| (format!("id {player}"), 0));
             let guild = guilds.get(&guild_id).cloned().unwrap_or_default();
             let kind = if guild == OUR_CLAN {
-                "катапульта обороняющихся".to_string()
+                "осадная машина защитников".to_string()
             } else if guild == ENEMY_CLAN {
-                "катапульта атакующих".to_string()
+                "осадная машина атакующих".to_string()
             } else {
-                "катапульта".to_string()
+                "осадная машина".to_string()
             };
             machines.push(MachineOwner {
                 machine,
@@ -2987,11 +2987,11 @@ fn export_machines(
                 .unwrap_or_else(|| (format!("id {player}"), 0));
             let guild = guilds.get(&guild_id).cloned().unwrap_or_default();
             let kind = if guild == OUR_CLAN {
-                "катапульта обороняющихся"
+                "осадная машина защитников"
             } else if guild == ENEMY_CLAN {
-                "катапульта атакующих"
+                "осадная машина атакующих"
             } else {
-                "катапульта"
+                "осадная машина"
             };
             rows.push(vec![
                 label.clone(),
