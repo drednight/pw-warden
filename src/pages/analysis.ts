@@ -1,5 +1,5 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgStructures, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, exportRecordingBundle, pickFolder, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgStructures, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, NewInfo, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -336,6 +336,33 @@ export async function renderAnalysis(): Promise<PageResult> {
             .catch((e) => alert(String(e)));
           return;
         }
+        if (t.closest("[data-export-pcap]")) {
+          void (async () => {
+            const dir = await pickFolder();
+            if (!dir) return;
+            const sessions = visibleRecs(state)
+              .filter(({ r }) => !r.excluded && r.has_pcap !== false)
+              .map(({ r }) => r.path);
+            if (!sessions.length) {
+              alert("Нет видимых записей с pcap.");
+              return;
+            }
+            state.decodeText = `собираю pcap: ${sessions.length} записей…`;
+            const st = document.getElementById("decode-status");
+            if (st) st.textContent = state.decodeText;
+            try {
+              const out = await exportRecordingBundle(sessions, dir);
+              state.decodeText = `готово: ${out}`;
+              if (st) st.textContent = state.decodeText;
+              alert("Собрано:\n" + out + "\n\nВнутри pcap и ключи.txt.");
+            } catch (e) {
+              state.decodeText = `ошибка экспорта: ${e}`;
+              if (st) st.textContent = state.decodeText;
+              alert(String(e));
+            }
+          })();
+          return;
+        }
         if (t.closest("[data-cancel-decode]")) {
           void cancelDecode()
             .then(() => {
@@ -407,6 +434,21 @@ export async function renderAnalysis(): Promise<PageResult> {
         if (t.closest("[data-open-rec]")) {
           const cur = state.recs[state.rec];
           if (cur) void openFolder(cur.path).catch((e) => alert(String(e)));
+          return;
+        }
+        if (t.closest("[data-export-one]")) {
+          const cur = state.recs[state.rec];
+          if (!cur) return;
+          void (async () => {
+            const dir = await pickFolder();
+            if (!dir) return;
+            try {
+              const out = await exportRecordingBundle([cur.path], dir);
+              alert("Собрано:\n" + out + "\n\nВнутри pcap и ключи.txt.");
+            } catch (e) {
+              alert(String(e));
+            }
+          })();
           return;
         }
         if (t.closest("[data-reparse]")) {
@@ -970,7 +1012,7 @@ function recStatus(r: Recording): string {
 
 function recList(s: State): string {
   const vis = visibleRecs(s);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` +
     vis.map(({ r, i }) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
@@ -995,7 +1037,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   const vis = visibleRecs(s);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span>
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>
@@ -1028,7 +1070,7 @@ function drawSummary(s: State, rec: Recording, list: HTMLElement, pane: HTMLElem
         <button class="btn" data-view="events">≡ События</button>
         <button class="btn" data-view="anomalies">! Стоит посмотреть</button>
       </div></div>
-    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-check-rec title="Проверить pcap, ключи и прошлый разбор">Проверить</button><button class="btn sm" data-reparse title="Заново расшифровать pcap и обновить базу" ${rec.has_pcap === false ? "disabled" : ""}>Переразобрать</button><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
+    <div class="card"><div class="hd"><span class="t">Файлы записи</span><span class="right"><button class="btn sm" data-check-rec title="Проверить pcap, ключи и прошлый разбор">Проверить</button><button class="btn sm" data-reparse title="Заново расшифровать pcap и обновить базу" ${rec.has_pcap === false ? "disabled" : ""}>Переразобрать</button><button class="btn sm" data-open-rec title="Открыть папку этой записи">Открыть папку</button><button class="btn sm" data-export-one title="Скопировать pcap и ключи этой записи">pcap+ключи</button><button class="btn sm ${rec.excluded ? "pri" : "danger"}" data-exclude-rec title="Данные записи не будут учитываться в базе">${rec.excluded ? "Вернуть в базу" : "Не учитывать в базе"}</button><span class="chip">${rec.tables.length + 1} файлов</span></span></div>
       <div class="bd"><div class="filelist">
         ${rec.tables.map((t) => `<div class="file"><span>▤</span><span class="nm">таблицы\\${esc(t)}</span><span class="sz">таблица</span></div>`).join("")}
         ${rec.has_chat ? `<div class="file"><span>▤</span><span class="nm">чат_весь.csv</span><span class="sz">чат</span></div>` : ""}

@@ -2818,6 +2818,151 @@ Write-Output $rec
     Ok(dir)
 }
 
+fn safe_dir_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let out = out.trim().trim_end_matches('.').to_string();
+    if out.is_empty() {
+        "запись".to_string()
+    } else {
+        out
+    }
+}
+
+fn key_lines_from_file(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("conn="))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Собрать папку `Данные-записи`: pcap/pcapng выбранных записей и ключи.
+///
+/// На другом ПК достаточно скопировать папку в `Данные\Записи\Присланные`
+/// (или в любую папку записей) и нажать «Обновить».
+#[tauri::command]
+fn export_recording_bundle(sessions: Vec<String>, dest: String) -> Result<String, String> {
+    let parent = PathBuf::from(&dest);
+    if !parent.is_dir() {
+        return Err(format!("папка назначения не найдена: {dest}"));
+    }
+    let mut root = parent.join("Данные-записи");
+    let mut n = 2usize;
+    while root.exists() {
+        root = parent.join(format!("Данные-записи {n}"));
+        n += 1;
+    }
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+
+    let mut all_keys = key_lines_from_file(&paths::keys_path());
+    let mut exported = 0usize;
+    let mut pcap_count = 0usize;
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+
+    for session in &sessions {
+        let src = Path::new(session);
+        if !src.is_dir() {
+            continue;
+        }
+        let mut pcaps: Vec<PathBuf> = std::fs::read_dir(src)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .map(|x| {
+                            let x = x.to_string_lossy().to_ascii_lowercase();
+                            x == "pcap" || x == "pcapng"
+                        })
+                        .unwrap_or(false)
+            })
+            .collect();
+        pcaps.sort();
+        if pcaps.is_empty() {
+            continue;
+        }
+        let base = {
+            let name = src.file_name().unwrap_or_default().to_string_lossy();
+            safe_dir_name(&name)
+        };
+        let mut dir = root.join(&base);
+        let mut k = 2usize;
+        while used_names.contains(&dir.file_name().unwrap_or_default().to_string_lossy().to_string())
+            || dir.exists()
+        {
+            dir = root.join(format!("{base} ({k})"));
+            k += 1;
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        used_names.insert(
+            dir.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        );
+
+        let mut local_keys = key_lines_from_file(&src.join("ключи.txt"));
+        for pcap in &pcaps {
+            let name = pcap.file_name().unwrap_or_default();
+            std::fs::copy(pcap, dir.join(name)).map_err(|e| {
+                format!("не удалось скопировать {}: {e}", pcap.display())
+            })?;
+            pcap_count += 1;
+            for key in pwkeys::derive(pcap) {
+                let line = format!(
+                    "conn={}|kc={}|ks={}",
+                    key.conn,
+                    pwkeys::hex(&key.kc),
+                    pwkeys::hex(&key.ks)
+                );
+                local_keys.push(line.clone());
+                all_keys.push(line);
+            }
+        }
+        if !local_keys.is_empty() {
+            merge_key_lines(&dir.join("ключи.txt"), local_keys)?;
+        }
+        exported += 1;
+    }
+
+    if exported == 0 {
+        return Err("в выбранных записях нет pcap/pcapng".to_string());
+    }
+    if !all_keys.is_empty() {
+        merge_key_lines(&root.join("ключи.txt"), all_keys)?;
+    }
+    let readme = format!(
+        "Данные-записи для расшифровки на другом ПК\n\
+         =======================================\n\n\
+         Записей: {exported}\n\
+         Pcap-файлов: {pcap_count}\n\n\
+         Что внутри:\n\
+         - <запись>\\*.pcap или *.pcapng — исходный трафик;\n\
+         - <запись>\\ключи.txt — ключи этой записи;\n\
+         - ключи.txt — общие ключи всех записей.\n\n\
+         Как расшифровать:\n\
+         1. Скопируй всю папку «Данные-записи» в папку записей PW Warden,\n\
+            например: Данные\\Записи\\Присланные\\Данные-записи.\n\
+         2. Открой PW Warden → «Разборы» → «Обновить».\n\
+         3. Если ключи не подхватились: «Импорт ключей» → выбери\n\
+            ключи.txt из корня этой папки (или ключи.txt внутри записи).\n\
+         4. Выбери запись и нажми «Расшифровать» или «Переразобрать».\n"
+    );
+    std::fs::write(root.join("КАК_РАСШИФРОВАТЬ.txt"), readme)
+        .map_err(|e| e.to_string())?;
+    Ok(root.display().to_string())
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -4105,7 +4250,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_structures, save_map_png, save_text_file, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_structures, save_map_png, save_text_file, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -4629,6 +4774,36 @@ mod tests {
         let restored = restore_recording(dir.display().to_string()).unwrap();
         assert!(Path::new(&restored).is_dir(), "запись не вернулась: {restored}");
         let _ = std::fs::remove_dir_all(&restored);
+    }
+
+    #[test]
+    fn export_bundle_copies_pcap_and_keys() {
+        let dir = std::env::temp_dir().join(format!("pw-bundle-{}-{}", std::process::id(), now_uniq()));
+        let session = dir.join("13-12-2026 20-13");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            session.join("запись.pcap"),
+            [
+                0xd4u8, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xff, 0xff, 0, 0, 1, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+        std::fs::write(session.join("ключи.txt"), "conn=a|kc=11|ks=22\n").unwrap();
+        let root = export_recording_bundle(
+            vec![session.display().to_string()],
+            out.display().to_string(),
+        )
+        .unwrap();
+        let root = PathBuf::from(root);
+        assert!(root.join("ключи.txt").is_file());
+        assert!(root.join("13-12-2026 20-13").join("запись.pcap").is_file());
+        assert!(root.join("13-12-2026 20-13").join("ключи.txt").is_file());
+        let keys = std::fs::read_to_string(root.join("13-12-2026 20-13").join("ключи.txt")).unwrap();
+        assert!(keys.contains("conn=a|kc=11|ks=22"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

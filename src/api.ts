@@ -205,6 +205,12 @@ export async function pickFolder(start?: string): Promise<string | null> {
   return invoke<string | null>("pick_folder", { start: start ?? null });
 }
 
+/** Собрать папку «Данные-записи» с pcap и ключами. */
+export async function exportRecordingBundle(sessions: string[], dest: string): Promise<string> {
+  if (!inTauri()) throw new Error("экспорт доступен только в приложении PW Warden");
+  return invoke<string>("export_recording_bundle", { sessions, dest });
+}
+
 /** Открыть папку записи в проводнике. */
 export async function openFolder(path: string): Promise<void> {
   await invoke("open_folder", { path });
