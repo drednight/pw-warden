@@ -595,6 +595,11 @@ def write_markdown(R, path: Path):
                      f"{m['start'].strftime('%H:%M:%S')} | {m['end'].strftime('%H:%M:%S')} | "
                      f"{int(sec // 60)}:{int(sec % 60):02d} |")
         L += ["", "Время — по пакету привязки игрока к осадной машине.", ""]
+        if R.get("machine_losses"):
+            L += ["### Уничтожение машин", "", "| Время | Сторона | Машин |", "|---|---|---|"]
+            for l in R["machine_losses"]:
+                L.append(f"| {l['t'].strftime('%H:%M:%S')} | машины {l['side']} | {l['count']} |")
+            L.append("")
     L += ["## Примечания", ""] + [f"- {n}" for n in NOTES] + [""]
     path.write_text("\n".join(L), encoding="utf-8")
 
@@ -990,6 +995,12 @@ def write_pdf(R, path: Path, icons_dir: Path | None) -> None:
                          f"{int(sec // 60)}:{int(sec % 60):02d}"])
         story.append(table(rows, [28 * mm, 65 * mm, 32 * mm, 26 * mm, 26 * mm, 22 * mm], align_right=(5,)))
         story += [Spacer(1, 4), Paragraph("Время — по пакету привязки игрока к осадной машине.", SMALL)]
+        if R.get("machine_losses"):
+            story += [Spacer(1, 10), Paragraph("Уничтожение машин", H2), Spacer(1, 4)]
+            rows = [["Время", "Сторона", "Машин"]]
+            for l in R["machine_losses"]:
+                rows.append([l["t"].strftime("%H:%M:%S"), f"машины {l['side']}", str(l["count"])])
+            story.append(table(rows, [35 * mm, 90 * mm, 22 * mm], align_right=(2,)))
     story += [Spacer(1, 12), Paragraph("Примечания", H1), Spacer(1, 6)] + [x for n_ in NOTES for x in (Paragraph("•&nbsp;&nbsp;" + esc(n_), P), Spacer(1, 3))]
     doc.build(story)
     for f in tmp:

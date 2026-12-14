@@ -221,6 +221,39 @@ def load_machines(con, sid, book):
     ]
 
 
+def load_machine_losses(con, sid):
+    """Уничтожение машин из системного чата: время, сторона, количество."""
+    try:
+        started = con.execute("select started_at from sessions where id=?", (sid,)).fetchone()
+    except sqlite3.Error:
+        return []
+    started_at = (started[0] or 0) if started else 0
+    try:
+        rows = con.execute(
+            "select ts,text from chat_messages where session_id=? "
+            "and text like '%Осадная машина%разрушена%'",
+            (sid,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    grouped = collections.OrderedDict()
+    for ts, text in rows:
+        try:
+            rel = float(ts)
+        except (TypeError, ValueError):
+            continue
+        t = rel if rel > 1_000_000_000 else started_at + rel
+        side = "атакующих" if "атакующих" in (text or "") else (
+            "защитников" if "защитников" in (text or "") else None)
+        if not side:
+            continue
+        key = (side, round(t, 3))
+        if key not in grouped:
+            grouped[key] = dict(t=datetime.datetime.fromtimestamp(t, MSK), side=side, count=0)
+        grouped[key]["count"] += 1
+    return sorted(grouped.values(), key=lambda x: x["t"])
+
+
 def build_from_db(db_path: Path, session_path: str, ref_db: Path | None = None):
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     row = con.execute(
@@ -410,6 +443,7 @@ def build_from_db(db_path: Path, session_path: str, ref_db: Path | None = None):
         book=book,
         tmap=tmap,
         machines=load_machines(con, sid, book),
+        machine_losses=load_machine_losses(con, sid),
     )
 
 
