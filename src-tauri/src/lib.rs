@@ -2400,6 +2400,34 @@ fn merge_parses(
     }
     report.structure_attacks = sa_rows.len();
 
+    let mut sh_header: Vec<String> = Vec::new();
+    let mut sh_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("structure_hp.csv")) {
+            if sh_header.is_empty() {
+                sh_header = h;
+                sh_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            sh_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !sh_rows.is_empty() {
+        let key = sh_header.iter().position(|x| x == "время").unwrap_or(0);
+        sh_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        write_csv(&dst.join("structure_hp.csv"), &sh_header, &sh_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("structure_hp.csv"));
+    }
+    report.structure_hp = sh_rows.len();
+
     // Покрытие и отчёт.
     for (_, r) in reports {
         report.s2c.total += r.s2c.total;

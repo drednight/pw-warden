@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -189,6 +189,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
     if version < 8 {
         // Таблица structure_attacks создаётся идемпотентно в основной схеме.
         version = 8;
+    }
+    if version < 9 {
+        // Таблица structure_hp создаётся идемпотентно в основной схеме.
+        version = 9;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -545,6 +549,15 @@ impl Db {
                     packet_offset INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS structure_attacks_session ON structure_attacks(session_id, time);
+                 CREATE TABLE IF NOT EXISTS structure_hp (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    structure INTEGER NOT NULL,
+                    hp INTEGER NOT NULL,
+                    time REAL,
+                    packet_offset INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS structure_hp_session ON structure_hp(session_id, structure, time);
                  CREATE TABLE IF NOT EXISTS card_items (
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     character_id INTEGER NOT NULL,
@@ -703,6 +716,7 @@ impl Db {
                  DELETE FROM positions;
                  DELETE FROM structures;
                  DELETE FROM structure_attacks;
+                 DELETE FROM structure_hp;
                  DELETE FROM character_names;
                  DELETE FROM guild_names;
                  DELETE FROM characters;
@@ -1091,6 +1105,7 @@ impl Db {
             "positions",
             "structures",
             "structure_attacks",
+            "structure_hp",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), params![sid])
                 .map_err(|e| e.to_string())?;
@@ -1407,6 +1422,35 @@ impl Db {
                     sid,
                     text(r, col(&h, "ключ")).parse::<i64>().unwrap_or(0),
                     text(r, col(&h, "значение")).parse::<i64>().unwrap_or(0),
+                    text(r, col(&h, "время")).parse::<f64>().ok(),
+                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("structure_hp.csv")) {
+            let parse_hex = |s: &str| {
+                s.trim()
+                    .strip_prefix("0x")
+                    .and_then(|x| i64::from_str_radix(x, 16).ok())
+                    .unwrap_or(0)
+            };
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO structure_hp(session_id,structure,hp,time,packet_offset)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                let structure = parse_hex(&text(r, col(&h, "строение")));
+                if structure == 0 {
+                    continue;
+                }
+                stmt.execute(params![
+                    sid,
+                    structure,
+                    text(r, col(&h, "HP")).parse::<i64>().unwrap_or(0),
                     text(r, col(&h, "время")).parse::<f64>().ok(),
                     text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
                 ])
@@ -3307,6 +3351,7 @@ mod tests {
             ("positions", "SELECT count(*) FROM positions"),
             ("structures", "SELECT count(*) FROM structures"),
             ("structure_attacks", "SELECT count(*) FROM structure_attacks"),
+            ("structure_hp", "SELECT count(*) FROM structure_hp"),
             ("observations", "SELECT count(*) FROM observations"),
             ("membership", "SELECT count(*) FROM guild_membership"),
             ("membership_seen", "SELECT coalesce(sum(length(seen_at)),0) FROM guild_membership"),

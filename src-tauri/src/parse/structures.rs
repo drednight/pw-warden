@@ -8,6 +8,8 @@ use super::frame::Pkt;
 const MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0x0a, 0x01];
 /// Удар машины по строению: WID строения + WID атакующего.
 const ATTACK_MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0x14, 0x00];
+/// Текущее HP конкретного строения: WID + HP.
+const HP_MARKER: [u8; 5] = [0x22, 0x1b, 0x1a, 0x21, 0x00];
 
 #[derive(Clone, Debug)]
 pub struct StructureAttack {
@@ -15,6 +17,14 @@ pub struct StructureAttack {
     pub time: Option<f64>,
     pub structure: u32,
     pub attacker: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructureHp {
+    pub offset: usize,
+    pub time: Option<f64>,
+    pub structure: u32,
+    pub hp: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +130,50 @@ pub fn extract_attacks(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureAttack> {
             }
         }
         i += ATTACK_MARKER.len();
+    }
+    out
+}
+
+pub fn extract_hp(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureHp> {
+    let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
+    sorted.sort_by_key(|p| p.offset);
+    let packet_for = |k: usize| -> Option<&Pkt> {
+        let idx = sorted.partition_point(|p| p.offset <= k);
+        if idx == 0 {
+            return None;
+        }
+        let p = sorted[idx - 1];
+        if p.body <= k && k < p.body + p.len {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<StructureHp> = Vec::new();
+    let mut i = 0usize;
+    while i + HP_MARKER.len() <= s2c.len() {
+        if s2c[i..i + HP_MARKER.len()] != HP_MARKER {
+            i += 1;
+            continue;
+        }
+        let (Some(structure), Some(hp)) = (u32_at(s2c, i + 5), u32_at(s2c, i + 9)) else {
+            break;
+        };
+        if structure != 0 {
+            let same = out
+                .last()
+                .map(|p| p.structure == structure && p.hp == hp)
+                .unwrap_or(false);
+            if !same {
+                out.push(StructureHp {
+                    offset: i,
+                    time: packet_for(i).and_then(|p| p.ts),
+                    structure,
+                    hp,
+                });
+            }
+        }
+        i += HP_MARKER.len();
     }
     out
 }

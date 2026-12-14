@@ -393,6 +393,8 @@ export interface StructureAttackView {
   nick: string;
   guild: string;
   structure: number;
+  max_hp: number;
+  kind: string;
 }
 
 export interface StructuresReport {

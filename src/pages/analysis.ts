@@ -1898,7 +1898,7 @@ async function drawStructures(
           ? r.attacks
               .map(
                 (h) =>
-                  `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${hex(h.structure)}</span></div>`,
+                  `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""} → ${esc(h.kind)}</span><span class="sz">${hex(h.structure)}</span></div>`,
               )
               .join("")
           : r.machine_hits.length

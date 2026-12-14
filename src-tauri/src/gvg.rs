@@ -388,6 +388,8 @@ pub struct StructureAttackView {
     pub nick: String,
     pub guild: String,
     pub structure: u32,
+    pub max_hp: u64,
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -555,6 +557,23 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
     machine_hits.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     machine_hits.truncate(500);
 
+    let mut max_hp: HashMap<u32, u64> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT structure,MAX(hp) FROM structure_hp
+                 WHERE session_id=?1 GROUP BY structure",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| {
+                Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            max_hp.insert(row.0, row.1);
+        }
+    }
     let mut attacks = Vec::new();
     {
         let mut stmt = conn
@@ -592,12 +611,26 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
                 .get(&attacker)
                 .cloned()
                 .unwrap_or_else(|| (format!("id {attacker}"), 0));
+            let hp = max_hp
+                .get(&structure)
+                .or_else(|| max_hp.get(&structure.wrapping_add(1)))
+                .copied()
+                .unwrap_or(0);
+            let kind = if hp >= 300_000_000 {
+                "кристалл"
+            } else if hp >= 50_000_000 {
+                "башня"
+            } else {
+                "строение"
+            };
             attacks.push(StructureAttackView {
                 t: time,
                 attacker,
                 nick,
                 guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
                 structure,
+                max_hp: hp,
+                kind: kind.to_string(),
             });
         }
     }
