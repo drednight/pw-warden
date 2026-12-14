@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgCoverageUnion, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -387,6 +387,12 @@ export async function zoneReport(session: string): Promise<ZoneReport> {
 export async function gvgHistory(): Promise<GvgHistory> {
   if (!inTauri()) return { entries: [], summary: { dragons: [], clans: [] }, sessions: 0, dragons: 0, note: "история ГВГ доступна только в приложении PW Warden" };
   return invoke<GvgHistory>("gvg_history");
+}
+
+/** Покрытие выбранных записей ГВГ и что добавляет объединение. */
+export async function gvgCoverage(sessions: string[]): Promise<GvgCoverageUnion> {
+  if (!inTauri()) return { sessions: [], players: 0, guilds: 0, machines: 0, structures: 0, controls: 0, note: "только в приложении" };
+  return invoke<GvgCoverageUnion>("gvg_coverage", { sessions });
 }
 
 /** История ГВГ по выбранным записям без двойного счёта. */

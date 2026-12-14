@@ -1,7 +1,7 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgStructures, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgStructures, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, NewInfo, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, NewInfo, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime, num } from "../util";
 
@@ -58,6 +58,8 @@ interface State {
   myNick: string;
   gvg?: GvgReport;
   gvgRec?: string;
+  gvgCoverage?: GvgCoverageUnion;
+  gvgCoverageKey?: string;
   structures?: StructuresReport;
   structuresKey?: string;
   structuresPeriod?: string;
@@ -1420,11 +1422,16 @@ async function drawGvg(
     s.gvgRec = key;
   }
   const r = s.gvg;
+  if (!s.gvgCoverage || s.gvgCoverageKey !== key) {
+    s.gvgCoverage = await gvgCoverage(picked);
+    s.gvgCoverageKey = key;
+  }
+  const cov = s.gvgCoverage;
   const singleRec = picked.length === 1 ? s.recs.find((x) => x.path === picked[0]) : undefined;
   const dragons = r.events.reduce((n, e) => n + e.dragons.length, 0);
   const players = r.summary.clans.reduce((n, c) => n + c.rows.length, 0);
   pane.innerHTML = dragons
-    ? `<div class="gvg">${r.events.map(gvgEventHtml).join("")}${gvgSummaryHtml(r.summary)}</div>`
+    ? `<div class="gvg">${r.events.map(gvgEventHtml).join("")}${cov ? gvgCoverageHtml(cov) : ""}${gvgSummaryHtml(r.summary)}</div>`
     : `<div class="empty"><b>ГВГ в выбранных записях нет</b>Дракон определяется по потолочному урону 100 000 по одной цели. Если урон не разобран, проверьте экран «Бой».</div>`;
   insp.innerHTML = `
     <h3>Драконы ГВГ</h3>
@@ -1433,6 +1440,10 @@ async function drawGvg(
       <span class="k">Драконов</span><span class="v">${dragons}</span>
       <span class="k">Событий</span><span class="v">${r.events.length}</span>
       <span class="k">Игроков</span><span class="v">${players}</span>
+      ${cov ? `<span class="k">Видно игроков</span><span class="v">${cov.players}</span>
+      <span class="k">Гильдий</span><span class="v">${cov.guilds}</span>
+      <span class="k">Машин</span><span class="v">${cov.machines}</span>
+      <span class="k">Строений</span><span class="v">${cov.structures}</span>` : ""}
     </div>
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>
     <div class="muted" style="font-size:12px;margin:10px 0 6px">Составы — только те, кто нанёс урон драконам; урон разложен по каждому дракону. При нескольких записях у игрока берётся максимальный урон, без двойного счёта.</div>
@@ -1462,6 +1473,29 @@ const gvgColor = (name: string): string => GVG_COLORS[name] ?? "#7c8ba3";
 const kk = (n: number): string => `${(n / 1e6).toFixed(2)}кк`;
 
 const numRu = (n: number): string => Math.round(n).toLocaleString("ru-RU");
+
+function gvgCoverageHtml(c: GvgCoverageUnion): string {
+  const rows = c.sessions
+    .map(
+      (s) =>
+        `<div class="file"><span>▤</span><span class="nm">${esc(s.name)}</span><span class="sz">${s.players} игроков${s.new_players ? ` (+${s.new_players})` : ""} · ${s.machines} машин${s.new_machines ? ` (+${s.new_machines})` : ""} · ${s.controls} чертежей</span></div>`,
+    )
+    .join("");
+  return `<div class="card" style="margin:0 0 10px">
+    <div class="hd"><span class="t">Покрытие</span><span class="right"><span class="chip">${c.sessions.length} записей</span></span></div>
+    <div class="bd">
+      <div class="tiles" style="margin-bottom:8px">
+        <div class="tile"><div class="k">Игроков</div><div class="v">${c.players}</div><div class="s">объединение</div></div>
+        <div class="tile"><div class="k">Гильдий</div><div class="v">${c.guilds}</div><div class="s">видно в записях</div></div>
+        <div class="tile"><div class="k">Машин</div><div class="v">${c.machines}</div><div class="s">по WID</div></div>
+        <div class="tile"><div class="k">Строений</div><div class="v">${c.structures}</div><div class="s">по HP</div></div>
+        <div class="tile"><div class="k">Чертежей</div><div class="v">${c.controls}</div><div class="s">использований</div></div>
+      </div>
+      ${rows}
+      <div class="muted" style="font-size:11px;margin-top:6px">${esc(c.note)}</div>
+    </div>
+  </div>`;
+}
 
 function gvgEventHtml(ev: GvgEvent): string {
   const cov = ev.coverage

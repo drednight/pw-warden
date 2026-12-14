@@ -463,6 +463,28 @@ export interface GvgMap {
   note: string;
 }
 
+export interface GvgSessionCoverage {
+  session: string;
+  name: string;
+  players: number;
+  new_players: number;
+  guilds: number;
+  machines: number;
+  new_machines: number;
+  structures: number;
+  controls: number;
+}
+
+export interface GvgCoverageUnion {
+  sessions: GvgSessionCoverage[];
+  players: number;
+  guilds: number;
+  machines: number;
+  structures: number;
+  controls: number;
+  note: string;
+}
+
 export interface GvgHistoryEntry {
   session: string;
   session_name: string;

@@ -2067,6 +2067,174 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
 
 /// Что удалось увидеть в зоне, пока персонаж в ней находился.
 /// Источники: удары по кому угодно, пакеты появления персонажей, авторы чата.
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgSessionCoverage {
+    pub session: String,
+    pub name: String,
+    pub players: usize,
+    pub new_players: usize,
+    pub guilds: usize,
+    pub machines: usize,
+    pub new_machines: usize,
+    pub structures: usize,
+    pub controls: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgCoverageUnion {
+    pub sessions: Vec<GvgSessionCoverage>,
+    pub players: usize,
+    pub guilds: usize,
+    pub machines: usize,
+    pub structures: usize,
+    pub controls: usize,
+    pub note: String,
+}
+
+/// Покрытие выбранных записей: что видно в каждой и что добавляет объединение.
+pub fn coverage_union(db: &Db, sessions: &[String]) -> Result<GvgCoverageUnion, String> {
+    let conn = db.connection();
+    let chars: HashSet<u32> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM characters")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok(r.get::<_, i64>(0)? as u32))
+            .map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+    let mut char_guild: HashMap<u32, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id,COALESCE(g.name,'') FROM characters c
+                 LEFT JOIN guilds g ON g.id=c.guild_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            char_guild.insert(row.0, row.1);
+        }
+    }
+    let mut all_players: HashSet<u32> = HashSet::new();
+    let mut all_guilds: HashSet<String> = HashSet::new();
+    let mut all_machines: HashSet<u32> = HashSet::new();
+    let mut all_structs: HashSet<u32> = HashSet::new();
+    let mut controls = 0usize;
+    let mut out = Vec::new();
+    for session in sessions {
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT id,name FROM sessions WHERE path=?1",
+                params![session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((sid, name)) = row else { continue };
+
+        let mut players: HashSet<u32> = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT p.character_id FROM positions p
+                     WHERE p.session_id=?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid], |r| Ok(r.get::<_, i64>(0)? as u32))
+                .map_err(|e| e.to_string())?;
+            for id in rows.flatten() {
+                if chars.contains(&id) {
+                    players.insert(id);
+                }
+            }
+        }
+        for sql in [
+            "SELECT DISTINCT attacker FROM damage_hits WHERE session_id=?1 AND attacker IS NOT NULL",
+            "SELECT DISTINCT target FROM damage_hits WHERE session_id=?1",
+        ] {
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid], |r| Ok(r.get::<_, i64>(0)? as u32))
+                .map_err(|e| e.to_string())?;
+            for id in rows.flatten() {
+                if chars.contains(&id) {
+                    players.insert(id);
+                }
+            }
+        }
+        let guilds: HashSet<String> = players
+            .iter()
+            .filter_map(|id| char_guild.get(id).cloned())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let machines: HashSet<u32> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT machine FROM machine_binds
+                     WHERE session_id=?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid], |r| Ok(r.get::<_, i64>(0)? as u32))
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        let structs: HashSet<u32> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT structure FROM structure_hp
+                     WHERE session_id=?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid], |r| Ok(r.get::<_, i64>(0)? as u32))
+                .map_err(|e| e.to_string())?;
+            rows.flatten()
+                .filter(|id| !machines.contains(id))
+                .collect()
+        };
+        let ctl: usize = conn
+            .query_row(
+                "SELECT count(*) FROM machine_controls WHERE session_id=?1",
+                params![sid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+
+        let new_players = players.difference(&all_players).count();
+        let new_machines = machines.difference(&all_machines).count();
+        out.push(GvgSessionCoverage {
+            session: session.clone(),
+            name,
+            players: players.len(),
+            new_players,
+            guilds: guilds.len(),
+            machines: machines.len(),
+            new_machines,
+            structures: structs.len(),
+            controls: ctl,
+        });
+        controls += ctl;
+        all_players.extend(players);
+        all_guilds.extend(guilds);
+        all_machines.extend(machines);
+        all_structs.extend(structs);
+    }
+    Ok(GvgCoverageUnion {
+        sessions: out,
+        players: all_players.len(),
+        guilds: all_guilds.len(),
+        machines: all_machines.len(),
+        structures: all_structs.len(),
+        controls,
+        note: "Покрытие = игроки, которых клиент видел в позициях/ударах, плюс машины, строения и использования Чертежа. Объединение нескольких записей увеличивает покрытие: у каждой записи показано, сколько новых игроков и машин она добавляет.".to_string(),
+    })
+}
+
 fn coverage_for(db: &Db, sid: i64, ev: &GvgEvent, locs: &[Loc]) -> Option<GvgCoverage> {
     let start = ev
         .dragons
