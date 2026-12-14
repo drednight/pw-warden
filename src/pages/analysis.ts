@@ -67,6 +67,7 @@ interface State {
   mapPlayer?: number;
   mapGuild?: string;
   mapDragon?: number;
+  mapMachines?: boolean;
   mapTime?: number;
   mapTimer?: number;
   redraw?: () => Promise<void>;
@@ -2092,7 +2093,10 @@ async function drawMap(
     if (guildFilter === "other") return g !== "eternals" && g !== "aura";
     return true;
   });
-  const view: GvgMap = guildFilter === "all" ? m : { ...m, tracks: visible };
+  const view: GvgMap =
+    guildFilter === "all" && s.mapMachines !== false
+      ? m
+      : { ...m, tracks: visible, machines: s.mapMachines === false ? [] : m.machines };
   const dragonsForDist = s.mapDragon
     ? m.dragons.filter((d) => d.id === s.mapDragon)
     : m.dragons;
@@ -2102,7 +2106,7 @@ async function drawMap(
   }
   let tMin = Infinity;
   let tMax = -Infinity;
-  for (const t of [...m.tracks, ...m.dragons]) {
+  for (const t of [...m.tracks, ...m.dragons, ...m.machines]) {
     for (const p of t.points) {
       if (p[0] < tMin) tMin = p[0];
       if (p[0] > tMax) tMax = p[0];
@@ -2169,6 +2173,7 @@ async function drawMap(
             `<button class="btn sm ${guildFilter === id ? "pri" : ""}" data-map-guild="${id}">${label}</button>`,
         )
         .join("")}
+      <button class="btn sm ${s.mapMachines !== false ? "pri" : ""}" data-map-machines="1" title="Показать треки осадных машин">Машины</button>
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
       <button class="btn sm" id="map-play" title="Проиграть бой">▶</button>
@@ -2208,6 +2213,7 @@ async function drawMap(
       <span class="k">Точек</span><span class="v">${m.points}</span>
       <span class="k">Игроков</span><span class="v">${visible.length}${guildFilter === "all" ? "" : ` из ${m.players}`}</span>
       <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
+      <span class="k">Машин</span><span class="v">${m.machines.length}</span>
     </div>
     <div class="muted" style="font-size:11px;margin-top:8px;word-break:break-word">X ${m.min_x.toFixed(0)}…${m.max_x.toFixed(0)} · Z ${m.min_z.toFixed(0)}…${m.max_z.toFixed(0)}</div>
     ${
@@ -2301,6 +2307,10 @@ async function drawMap(
       void s.redraw?.();
     };
   });
+  pane.querySelector<HTMLElement>("[data-map-machines]")!.onclick = () => {
+    s.mapMachines = s.mapMachines === false;
+    void s.redraw?.();
+  };
   pane.querySelector<HTMLElement>("#map-png")!.onclick = async () => {
     const status = pane.querySelector<HTMLElement>("#map-png-status");
     try {
@@ -2437,6 +2447,32 @@ function drawMapCanvas(
       ctx.beginPath();
       ctx.arc(px(last[1]), pz(last[2]), 4, 0, Math.PI * 2);
       ctx.fill();
+    }
+  }
+  // Осадные машины: пунктир и квадрат, чтобы не путать с игроками.
+  for (const t of m.machines) {
+    const pts = upto(t.points);
+    if (!pts.length) continue;
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = guildColor(t.guild);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = px(p[1]), z = pz(p[2]);
+      if (i === 0) ctx.moveTo(x, z);
+      else ctx.lineTo(x, z);
+    });
+    ctx.stroke();
+    ctx.restore();
+    const last = pts[pts.length - 1];
+    if (last) {
+      ctx.fillStyle = guildColor(t.guild);
+      const x = px(last[1]), z = pz(last[2]);
+      ctx.fillRect(x - 2.5, z - 2.5, 5, 5);
+      ctx.fillStyle = "rgba(214,219,226,.8)";
+      ctx.font = "10px Segoe UI";
+      ctx.fillText(t.nick, x + 6, z + 3);
     }
   }
   // Выбранный игрок.

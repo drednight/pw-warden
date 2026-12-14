@@ -434,6 +434,7 @@ export interface GvgMap {
   heat: GvgMapCell[];
   tracks: GvgMapTrack[];
   dragons: GvgMapTrack[];
+  machines: GvgMapTrack[];
   players: number;
   points: number;
   note: string;

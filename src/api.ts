@@ -273,7 +273,7 @@ export async function gvgStructures(session: string, period?: string): Promise<S
 export async function gvgMap(session: string, period?: string): Promise<GvgMap> {
   if (!inTauri()) {
     return {
-      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [],
+      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [],
       players: 0, points: 0, note: "карта доступна только в приложении PW Warden",
     };
   }

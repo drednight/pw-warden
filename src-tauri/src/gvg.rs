@@ -213,6 +213,7 @@ pub struct GvgMap {
     pub heat: Vec<MapCell>,
     pub tracks: Vec<MapTrack>,
     pub dragons: Vec<MapTrack>,
+    pub machines: Vec<MapTrack>,
     pub players: usize,
     pub points: usize,
     pub note: String,
@@ -231,6 +232,55 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
     let report = build(db, session_path)?;
+    // Машины: набор WID и основной водитель (по числу записей привязки).
+    let mut machine_ids: HashSet<u32> = HashSet::new();
+    let mut machine_votes: HashMap<u32, HashMap<u32, (String, String, usize)>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.machine,b.player,COALESCE(c.nickname,''),COALESCE(g.name,'')
+                 FROM machine_binds b
+                 LEFT JOIN characters c ON c.id=b.player
+                 LEFT JOIN guilds g ON g.id=c.guild_id
+                 WHERE b.session_id=?1 AND b.player<>0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (machine, player, nick, guild) = row;
+            machine_ids.insert(machine);
+            let e = machine_votes
+                .entry(machine)
+                .or_default()
+                .entry(player)
+                .or_insert((nick, guild, 0));
+            e.2 += 1;
+        }
+    }
+    let machine_label = |machine: u32| -> (String, String) {
+        machine_votes
+            .get(&machine)
+            .and_then(|v| v.values().max_by_key(|x| x.2))
+            .map(|x| {
+                let nick = if x.0.is_empty() {
+                    format!("машина {machine:#x}")
+                } else {
+                    x.0.clone()
+                };
+                (nick, x.1.clone())
+            })
+            .unwrap_or_else(|| (format!("машина {machine:#x}"), String::new()))
+    };
+    let mut machine_pts: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
     let mut stmt = conn
         .prepare(
             "SELECT p.character_id,p.x,p.z,p.time,
@@ -263,6 +313,11 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         if !in_period(t, period) {
             continue;
         }
+        if machine_ids.contains(&id) {
+            machine_pts.entry(id).or_default().push([t, x as f64, z as f64]);
+            total += 1;
+            continue;
+        }
         xs.push(x);
         zs.push(z);
         total += 1;
@@ -281,6 +336,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             heat: Vec::new(),
             tracks: Vec::new(),
             dragons: Vec::new(),
+            machines: Vec::new(),
             players: 0,
             points: 0,
             note: "в записи нет позиций за выбранный период".into(),
@@ -341,6 +397,20 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
     let players = tracks.len();
     let dragon_count = dragons.len();
     tracks.sort_by(|a, b| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()));
+    let machines = machine_pts
+        .into_iter()
+        .map(|(id, pts)| {
+            let (nick, guild) = machine_label(id);
+            MapTrack {
+                id,
+                nick,
+                guild,
+                kind: "machine".into(),
+                points: downsample(&pts),
+            }
+        })
+        .collect::<Vec<_>>();
+    let machine_count = machines.len();
     Ok(GvgMap {
         min_x,
         max_x,
@@ -349,10 +419,11 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         heat,
         tracks,
         dragons,
+        machines,
         players,
         points: total,
         note: format!(
-            "Точек: {total}; игроков: {players}; драконов: {dragon_count}."
+            "Точек: {total}; игроков: {players}; драконов: {dragon_count}; машин: {machine_count}."
         ),
     })
 }
