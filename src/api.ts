@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgCoverageUnion, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgCoverageUnion, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -271,19 +271,41 @@ export async function gvgReport(session: string): Promise<GvgReport> {
 
 /** История HP башен и кристаллов. */
 export async function gvgStructures(session: string, period?: string): Promise<StructuresReport> {
-  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], controls: [], losses: [], note: "доступно только в приложении PW Warden" };
+  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null });
+}
+
+/** Строения ГВГ по нескольким записям без задвоений. */
+export async function gvgStructuresMany(
+  sessions: string[],
+  period?: string,
+): Promise<StructuresReport> {
+  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
+  return invoke<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null });
 }
 
 /** Карта ГВГ по позициям X/Z. */
 export async function gvgMap(session: string, period?: string): Promise<GvgMap> {
   if (!inTauri()) {
     return {
-      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [],
-      players: 0, points: 0, note: "карта доступна только в приложении PW Warden",
+      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], intervals: [],
+      recorder_id: null, recorder_nick: "",
+      players: 0, points: 0, periods: [], note: "карта доступна только в приложении PW Warden",
     };
   }
   return invoke<GvgMap>("gvg_map", { session, period: period ?? null });
+}
+
+/** Карта ГВГ по нескольким записям без задвоения точек. */
+export async function gvgMapMany(sessions: string[], period?: string): Promise<GvgMap> {
+  if (!inTauri()) {
+    return {
+      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], intervals: [],
+      recorder_id: null, recorder_nick: "",
+      players: 0, points: 0, periods: [], note: "карта доступна только в приложении PW Warden",
+    };
+  }
+  return invoke<GvgMap>("gvg_map_many", { sessions, period: period ?? null });
 }
 
 /** Сохранить PNG карты ГВГ. `base64` — данные canvas без префикса data:. */
@@ -296,6 +318,33 @@ export async function saveMapPng(base64: string, name: string): Promise<string> 
 export async function saveTextFile(text: string, name: string, ext: string): Promise<string> {
   if (!inTauri()) return "";
   return invoke<string>("save_text_file", { text, name, ext });
+}
+
+/** Сохранить бинарные данные (видео WebM) через диалог проводника. */
+export async function saveMedia(base64: string, name: string, ext: string): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("save_media", { base64, name, ext });
+}
+
+/** Напечатать HTML-отчёт в PDF в папку отчётов ГВГ. */
+export async function saveHtmlPdf(html: string, name: string): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("save_html_pdf", { html, name });
+}
+
+/** Сводка по всем игрокам записи. */
+export async function gvgPlayers(session: string, period?: string): Promise<PlayersReport> {
+  if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
+  return invoke<PlayersReport>("gvg_players", { session, period: period ?? null });
+}
+
+/** Сводка по игрокам из нескольких записей без задвоений. */
+export async function gvgPlayersMany(
+  sessions: string[],
+  period?: string,
+): Promise<PlayersReport> {
+  if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
+  return invoke<PlayersReport>("gvg_players_many", { sessions, period: period ?? null });
 }
 
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
@@ -317,6 +366,7 @@ export async function gvgFocus(session: string, id: number, period?: string): Pr
       outgoing_skills: [],
       timeline: [],
       players: [],
+      periods: [],
       note: "разбор ГВГ доступен только в приложении PW Warden",
     };
   }
@@ -612,6 +662,12 @@ export async function decodeProgress(): Promise<DecodeProgress> {
 export async function importIncomingZip(path: string): Promise<string> {
   if (!inTauri()) return "импорт ZIP доступен только в приложении PW Warden";
   return invoke<string>("import_incoming_zip", { path });
+}
+
+/** Скопировать сторонний pcap в «Присланные» вместе с ключами. */
+export async function importIncomingRecording(pcap: string, keys?: string): Promise<string> {
+  if (!inTauri()) throw new Error("импорт записей доступен только в приложении PW Warden");
+  return invoke<string>("import_incoming_recording", { pcap, keys: keys ?? null });
 }
 
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */

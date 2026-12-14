@@ -1,7 +1,7 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, exportRecordingBundle, pickFolder, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgStructures, saveMapPng, saveTextFile, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, exportRecordingBundle, pickFolder, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, NewInfo, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime, num } from "../util";
 
@@ -15,6 +15,7 @@ const VIEWS = [
   ["gvg_structures", "▥", "Строения ГВГ"],
   ["gvg_map", "⌖", "Карта ГВГ"],
   ["gvg_focus", "☄", "ГВГ · по игроку"],
+  ["players", "★", "Итоги игроков"],
   ["gvg_all", "♛", "Всё ГВГ"],
   ["zone", "◎", "Монитор зоны"],
   ["history", "♜", "История гильдии"],
@@ -72,6 +73,25 @@ interface State {
   mapMachines?: boolean;
   mapTime?: number;
   mapTimer?: number;
+  mapZoom?: number;
+  mapPanX?: number;
+  mapPanY?: number;
+  mapHidden?: Set<number>;
+  mapTrail?: string;
+  mapSpeed?: number;
+  mapLabels?: boolean;
+  mapPlayersOpen?: boolean;
+  mapPanelScroll?: number;
+  mapRecorderId?: number;
+  mapCircle?: boolean;
+  mapCircleRadius?: number;
+  mapHp?: boolean;
+  mapStructures?: StructuresReport;
+  mapStructuresKey?: string;
+  mapQuery?: string;
+  mapClasses?: Set<string>;
+  stView?: [number, number];
+  stClan?: string;
   redraw?: () => Promise<void>;
   gvgAll?: GvgHistory;
   gvgAllKey?: string;
@@ -79,6 +99,10 @@ interface State {
   focusRec?: string;
   focusId?: number;
   focusPeriod?: string;
+  focusQuery?: string;
+  playersReport?: PlayersReport;
+  playersKey?: string;
+  playersPeriod?: string;
   focusDuel?: FocusDuel;
   focusDuelKey?: string;
   newInfo?: NewInfo;
@@ -590,7 +614,7 @@ export async function renderAnalysis(): Promise<PageResult> {
         const rec = t.closest<HTMLElement>("[data-rec]");
         if (rec) {
           state.rec = Number(rec.dataset.rec);
-          if (state.view === "gvg") {
+          if (state.view === "gvg" || state.view === "gvg_map" || state.view === "gvg_structures" || state.view === "players") {
             const cur = state.recs[state.rec];
             state.gvgPick = cur ? [cur.path] : [];
             dropGvgCaches(state);
@@ -910,6 +934,8 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
     await drawMap(s, rec, list, pane, insp);
   } else if (s.view === "gvg_focus") {
     await drawGvgFocus(root, s, rec, list, pane, insp);
+  } else if (s.view === "players") {
+    await drawPlayers(s, rec, list, pane, insp);
   } else if (s.view === "cats") {
     await drawCats(s, rec, list, pane, insp);
   } else if (s.view === "gvg_all") {
@@ -1717,10 +1743,11 @@ function focusChart(points: FocusPoint[]): string {
   }
   const w = 680;
   const h = 150;
-  const pad = 26;
+  const pad = 30;
   const max = Math.max(1, ...points.map((p) => Math.max(p.incoming, p.outgoing)));
   const bw = (w - pad * 2) / points.length;
   const half = Math.max(1, bw / 2 - 0.5);
+  const zero = points[0].t;
   const bars = points
     .map((p, i) => {
       const x = pad + i * bw;
@@ -1736,12 +1763,22 @@ function focusChart(points: FocusPoint[]): string {
   const labels = points
     .map((p, i) =>
       i % step === 0
-        ? `<text x="${(pad + i * bw).toFixed(1)}" y="${h - 8}" fill="#9ea6b0" font-size="9">${chartTime(p.t)}</text>`
+        ? `<text x="${(pad + i * bw).toFixed(1)}" y="${h - 8}" fill="#9ea6b0" font-size="9">${chartTime(p.t - zero)}</text>`
         : "",
     )
     .join("");
+  const fmtDamage = (v: number) => (v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)} кк` : String(Math.round(v)));
+  const yTicks = [0, max / 2, max]
+    .map((v) => {
+      const y = h - pad - (h - pad * 2) * (v / max);
+      return `<line x1="${pad}" y1="${y.toFixed(1)}" x2="${w - pad}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,.08)"/><text x="2" y="${(y + 3).toFixed(1)}" fill="#9ea6b0" font-size="8">${fmtDamage(v)}</text>`;
+    })
+    .join("");
   return `<svg viewBox="0 0 ${w} ${h}" class="focuschart" preserveAspectRatio="none">
-    ${bars}<line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#3a3f47"/>${labels}</svg>`;
+    ${yTicks}${bars}<line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#3a3f47"/>${labels}
+    <text x="${w - pad}" y="${h - 1}" text-anchor="end" fill="#7f8790" font-size="8">время от начала боя</text>
+    <text x="2" y="9" fill="#7f8790" font-size="8">урон</text>
+  </svg>`;
 }
 
 /** Разбор ГВГ вокруг выбранного персонажа. */
@@ -1765,14 +1802,25 @@ async function drawGvgFocus(
   }
   if (!s.focusData) s.focusData = await gvgFocus(rec.path, s.focusId ?? 0, period || undefined);
   const f = s.focusData;
-  const options = f.players
-    .map(
+  if (period && f.periods.length && !f.periods.includes(period)) {
+    s.focusPeriod = "";
+    s.focusRec = undefined;
+    return drawGvgFocus(root, s, rec, list, pane, insp);
+  }
+  const peersList = () => {
+    const q = (s.focusQuery ?? "").trim().toLowerCase();
+    return f.players.filter(
       (p) =>
-        `<option value="${p.id}"${p.id === f.id ? " selected" : ""}>${esc(p.nick || "#" + p.id)}${
-          p.class ? " · " + esc(p.class) : ""
-        }${p.guild ? " · " + esc(p.guild) : ""}</option>`,
-    )
-    .join("");
+        p.id === f.id ||
+        !q ||
+        `${p.nick} ${p.class} ${p.guild} #${p.id}`.toLowerCase().includes(q),
+    );
+  };
+  const optionHtml = (p: FocusPeer) =>
+    `<option value="${p.id}"${p.id === f.id ? " selected" : ""}>${esc(p.nick || "#" + p.id)}${
+      p.class ? " · " + esc(p.class) : ""
+    }${p.guild ? " · " + esc(p.guild) : ""}</option>`;
+  const options = peersList().map(optionHtml).join("");
   // Общий список: по каждому игроку урон в обе стороны.
   const merged = new Map<
     number,
@@ -1795,19 +1843,28 @@ async function drawGvgFocus(
     num(x.inc),
     x.peer.machine_seconds ? spanDur(x.peer.machine_seconds) : "—",
     "—",
+    "—",
     x.peer.top_skill,
   ]);
   const periodBtn = (p: string, label: string) =>
     `<button class="btn sm ${period === p ? "pri" : ""}" data-focus-period="${p}">${label}</button>`;
+  const periodButtons = [
+    periodBtn("", "Всё"),
+    ...f.periods.map((p) => periodBtn(p, `ГВГ ${p}`)),
+  ].join("");
   pane.innerHTML = `
     <div class="card" style="margin:0 0 10px">
-      <div class="hd"><span class="t">Фокус ГВГ</span><span class="right"><span class="chip">${f.players.length} участников</span></span></div>
+      <div class="hd"><span class="t">Фокус ГВГ</span><span class="right"><span class="chip" id="focus-count">${peersList().length}${
+        peersList().length === f.players.length ? "" : ` из ${f.players.length}`
+      } участников</span></span></div>
       <div class="bd" style="display:flex;flex-direction:column;gap:8px">
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
           <span class="muted" style="font-size:11px">Период:</span>
-          ${periodBtn("", "Всё")}${periodBtn("20:00", "ГВГ 20:00")}${periodBtn("22:00", "ГВГ 22:00")}
+          ${periodButtons}
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="muted" style="font-size:11px">Смотреть от лица:</span>
+          <input id="focus-filter" value="${esc(s.focusQuery ?? "")}" placeholder="фильтр: ник, гильдия, класс" style="flex:1;min-width:180px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px" />
           <select id="focus-select" style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">
             <option value="0">— выберите персонажа —</option>${options}
           </select>
@@ -1824,7 +1881,7 @@ async function drawGvgFocus(
              <div class="tile t"><div class="k">Убил</div><div class="v">—</div><div class="s">убийства пока не разбираются</div></div>
              <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
              <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
-             <div class="tile"><div class="k">Владение катой</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">${f.machine_count ?? 0} посадок · осадная машина</div></div>
+             <div class="tile"><div class="k">Осадная машина</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">подхвачено ${f.machine_count ?? 0} раз · время владения</div></div>
              <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">—</div><div class="s">пока не разбираются</div></div>
            </div>
            <div class="card"><div class="hd"><span class="t">Урон по времени · ${esc(f.nick || "#" + f.id)}</span>
@@ -1839,10 +1896,11 @@ async function drawGvgFocus(
                ? `<div class="card"><div class="hd"><span class="t">Обмен ударами · ${esc(s.focusDuel.a_nick || "#" + s.focusDuel.a)} против ${esc(s.focusDuel.b_nick || "#" + s.focusDuel.b)}</span>
                     <span class="right"><span class="chip" style="color:#6aa0f0">мой ${num(s.focusDuel.a_damage)}</span><span class="chip" style="color:#f87171">его ${num(s.focusDuel.b_damage)}</span></span></div>
                   <div data-gridbox="focus-duel"></div>
-                  ${s.focusDuel.note ? `<div class="foot"><span>${esc(s.focusDuel.note)}</span></div>` : ""}</div>`
+                  ${s.focusDuel.note ? `<div class="foot"><span>${esc(s.focusDuel.note)}</span></div>` : ""}
+                  <div class="foot"><span>Записанная автоатака может являться уроном от шипов, а не обычным ударом.</span></div></div>`
                : ""
            }
-           <div class="duo">
+           <div style="display:flex;flex-direction:column;gap:10px">
              <div class="card"><div class="hd"><span class="t">Навыки по нему</span></div><div data-gridbox="focus-in-skills"></div></div>
              <div class="card"><div class="hd"><span class="t">Его навыки</span></div><div data-gridbox="focus-out-skills"></div></div>
            </div>`
@@ -1857,8 +1915,25 @@ async function drawGvgFocus(
       void drawView(root, s);
     };
   }
+  const filter = pane.querySelector<HTMLInputElement>("#focus-filter");
+  if (filter) {
+    filter.oninput = () => {
+      s.focusQuery = filter.value;
+      const list = peersList();
+      if (sel) {
+        sel.innerHTML = `<option value="0">— выберите персонажа —</option>` +
+          list.map(optionHtml).join("");
+      }
+      const count = pane.querySelector<HTMLElement>("#focus-count");
+      if (count) {
+        count.textContent = `${list.length}${
+          list.length === f.players.length ? "" : ` из ${f.players.length}`
+        } участников`;
+      }
+    };
+  }
   if (f.id) {
-    mountGrid(pane, "focus-peers", ["Персонаж", "Класс", "Гильдия", "Мой урон", "Его урон", "В машине", "Убил/умер", "Топ навык"], peerGridRows, {
+    mountGrid(pane, "focus-peers", ["Персонаж", "Класс", "Гильдия", "Мой урон", "Его урон", "В машине", "Убил", "Умер", "Топ навык"], peerGridRows, {
       onSelect: (i) => {
         const peer = peers[i];
         if (!peer) return;
@@ -1876,6 +1951,12 @@ async function drawGvgFocus(
             void drawView(root, s);
           })
           .catch((e) => alert(String(e)));
+      },
+      sortColumns: {
+        3: (r) => Number((r[3] || "").replace(/\s/g, "")) || 0,
+        4: (r) => Number((r[4] || "").replace(/\s/g, "")) || 0,
+        6: (r) => Number((r[6] || "").replace(/\s/g, "")) || 0,
+        7: (r) => Number((r[7] || "").replace(/\s/g, "")) || 0,
       },
     });
     if (s.focusDuel) {
@@ -1931,87 +2012,129 @@ async function drawStructures(
   pane: HTMLElement,
   insp: HTMLElement,
 ): Promise<void> {
-  list.innerHTML = recList(s);
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
+  list.innerHTML = recListPick(s, new Set(picked));
   const period = s.structuresPeriod ?? "";
-  const key = `${rec.path}|${period}`;
+  const key = `${picked.join("|")}|${period}`;
   if (!s.structures || s.structuresKey !== key) {
-    s.structures = await gvgStructures(rec.path, period);
+    s.structures =
+      picked.length > 1
+        ? await gvgStructuresMany(picked, period)
+        : await gvgStructures(rec.path, period);
     s.structuresKey = key;
+    s.stView = undefined;
   }
   const r = s.structures;
-  if (!r.series.length) {
+  if (period && r.periods.length && !r.periods.includes(period)) {
+    s.structuresPeriod = "";
+    s.structuresKey = undefined;
+    return drawStructures(s, rec, list, pane, insp);
+  }
+  if (
+    !r.series.length &&
+    !r.machines.length &&
+    !r.controls.length &&
+    !r.losses.length &&
+    !r.attacks.length &&
+    !r.machine_hits.length
+  ) {
     pane.innerHTML = `<div class="empty"><b>Строений нет</b>${esc(r.note)}</div>`;
     insp.innerHTML = `<h3>Строения ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
     return;
   }
+  // Клан для фильтра списков машин.
+  const clanOptions = [
+    ...new Set(
+      [...r.machines, ...r.controls, ...r.attacks, ...r.machine_hits]
+        .map((x) => x.guild)
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => a.localeCompare(b, "ru"));
+  const clan =
+    s.stClan && (s.stClan === "all" || clanOptions.includes(s.stClan)) ? s.stClan : "all";
+  s.stClan = clan;
+  const clanMatch = (guild: string) => clan === "all" || guild === clan;
+  const totals = r.machine_totals.filter((x) => clanMatch(x.guild));
   const periods: [string, string][] = [
     ["", "всё ГВГ"],
-    ["20:00", "20:00"],
-    ["22:00", "22:00"],
+    ...r.periods.map((p) => [p, p] as [string, string]),
   ];
   pane.innerHTML = `
+    <div class="card" style="margin:0 0 10px">
+      <div class="hd"><span class="t">Как читать</span></div>
+      <div class="bd" style="font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:3px">
+        <div><b>График</b> — текущий запас HP строений по времени, а не нанесённый урон. Чем ниже линия, тем сильнее повреждено.</div>
+        <div><b>Красные / Синие: HP строений</b> — суммарный запас строений стороны. Кристалл входит в это общее значение; отдельной линии кристалла больше нет.</div>
+        <div><b>Зелёный пунктир</b> — ориентир 400 кк: момент, когда у строений остаётся 400 кк и открывается кристалл.</div>
+        <div><b>Оранжевые полосы</b> — появление и убийство дракона по системному чату.</div>
+        <div><b>Ось времени</b> — снизу; колесо приближает, перетаскивание сдвигает, двойной клик сбрасывает.</div>
+        <div><b>Клан</b> фильтрует итоги и списки машин.</div>
+      </div>
+    </div>
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <span class="muted" style="font-size:11px">Период:</span>
       ${periods
         .map(
           ([p, label]) =>
             `<button class="btn sm ${period === p ? "pri" : ""}" data-st-period="${p}">${label}</button>`,
         )
         .join("")}
+      <span style="flex:1"></span>
+      <span class="muted" style="font-size:11px">Клан (фильтр):</span>
+      <select id="st-clan" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
+        <option value="all" ${clan === "all" ? "selected" : ""}>все</option>
+        ${clanOptions
+          .map((g) => `<option value="${esc(g)}" ${clan === g ? "selected" : ""}>${esc(g)}</option>`)
+          .join("")}
+      </select>
+      <button class="btn sm" id="st-pdf" title="PDF без графика: итоги и списки">PDF без графика</button>
+      <span id="st-status" class="muted" style="font-size:11px"></span>
+    </div>
+    <div class="muted" style="font-size:11px;margin-bottom:6px">Несколько записей: отметьте их слева и нажмите «Показать» — график и списки объединятся без задвоений.</div>
+    <div style="display:flex;gap:4px;align-items:center;margin-bottom:6px">
+      <span class="muted" style="font-size:11px">График:</span>
+      <button class="btn sm" data-st-zoom="in" title="Приблизить по времени">+</button>
+      <button class="btn sm" data-st-zoom="out" title="Отдалить">−</button>
+      <button class="btn sm" data-st-zoom="reset">Сброс</button>
+      <span class="muted" style="font-size:11px">колесо / перетаскивание / двойной клик</span>
     </div>
     <div style="background:#11141a;border:1px solid var(--border);border-radius:10px;overflow:hidden">
-      <canvas id="st-chart" width="960" height="440" style="display:block;width:100%;height:auto"></canvas>
+      <canvas id="st-chart" width="960" height="440" style="display:block;width:100%;height:auto;cursor:grab"></canvas>
     </div>
     <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px">
-      ${r.series
-        .map(
-          (x) =>
-            `<span><b style="color:${x.color}">━</b> ${esc(x.label)} · ${fmtHp(x.points[x.points.length - 1]?.v ?? 0)}</span>`,
-        )
-        .join("")}
+      <span><b style="color:#f05a60">━</b> строения красных</span>
+      <span><b style="color:#6aa0f0">━</b> строения синих</span>
+      <span><b style="color:#5cc896">┄</b> ХП кристалла 400 кк (ориентир)</span>
+      <span><b style="color:#f0ba62">■</b> появление / убийство дракона</span>
     </div>
-    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Осадные машины — кто управлял:</div>
+    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Итоги по времени владения машиной:</div>
+    <div style="margin-top:4px;max-height:260px;overflow:auto">
+      ${machineTotalsHtml(totals)}
+    </div>
+    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Осадные машины — кто управлял:</div>
     <div style="margin-top:4px;max-height:220px;overflow:auto">
-      ${machineRows(r)}
+      ${machineRows(r, clan)}
     </div>
-    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Использование Чертежа осадной машины:</div>
+    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Использование Чертежа осадной машины:</div>
     <div style="margin-top:4px;max-height:180px;overflow:auto">
-      ${controlRows(r)}
+      ${controlRows(r, clan)}
     </div>
-    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Уничтожение машин (системный чат):</div>
+    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Уничтожение машин (системный чат):</div>
     <div style="margin-top:4px;max-height:160px;overflow:auto">
-      ${lossRows(r)}
+      ${lossRows(r, clan)}
     </div>
-    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Игроки, державшие строение целью (косвенный признак):</div>
-    <div style="margin-top:4px;max-height:200px;overflow:auto">
-      ${machineUsageRows(r)}
-    </div>
-    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Удары осадных машин по строениям:</div>
+    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Удары осадных машин по строениям:</div>
     <div style="margin-top:4px;max-height:220px;overflow:auto">
-      ${
-        r.attacks.length
-          ? r.attacks
-              .map(
-                (h) =>
-                  `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""} → ${esc(h.kind)}</span><span class="sz">${hex(h.structure)}</span></div>`,
-              )
-              .join("")
-          : r.machine_hits.length
-            ? r.machine_hits
-                .map(
-                  (h) =>
-                    `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${num(h.damage)}</span></div>`,
-                )
-                .join("")
-            : `<div class="muted" style="font-size:12px">ударов по строениям не найдено</div>`
-      }
+      ${attackRows(r, clan)}
     </div>`;
   insp.innerHTML = `
     <h3>Строения ГВГ</h3>
     <div class="kv">
-      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Запись</span><span class="v">${picked.length > 1 ? `объединённый · ${picked.length}` : esc(rec.name)}</span>
       <span class="k">Линий</span><span class="v">${r.series.length}</span>
       <span class="k">Ударов по строениям</span><span class="v">${r.attacks.length || r.machine_hits.length}</span>
-      <span class="k">Игроков в машинах</span><span class="v">${new Set(r.machines.map((u) => u.player)).size || new Set(r.usage.map((u) => u.player)).size}</span>
+      <span class="k">Игроков в машинах</span><span class="v">${r.machine_totals.length}</span>
       <span class="k">Машин уничтожено</span><span class="v">${r.losses.reduce((n, l) => n + l.count, 0)}</span>
       <span class="k">Использований чертежа</span><span class="v">${r.controls.length}</span>
     </div>
@@ -2030,14 +2153,267 @@ async function drawStructures(
     </div>
     <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(r.note)}</div>`;
   const canvas = pane.querySelector<HTMLCanvasElement>("#st-chart")!;
-  drawStructuresCanvas(canvas, r);
+  let view = s.stView;
+  const drawChart = () => drawStructuresCanvas(canvas, r, view);
+  drawChart();
   pane.querySelectorAll<HTMLElement>("[data-st-period]").forEach((b) => {
     b.onclick = () => {
       s.structuresPeriod = b.dataset.stPeriod || "";
       s.structuresKey = undefined;
+      s.stView = undefined;
       void s.redraw?.();
     };
   });
+  pane.querySelector<HTMLSelectElement>("#st-clan")!.onchange = (e) => {
+    s.stClan = (e.target as HTMLSelectElement).value;
+    void s.redraw?.();
+  };
+  // Приближение графика по времени.
+  let st = s.stView;
+  const allT = chartRange(r);
+  const applySt = () => {
+    s.stView = st;
+    drawStructuresCanvas(canvas, r, st);
+  };
+  const zoomSt = (factor: number, at?: number) => {
+    const cur = st ?? allT;
+    const span = Math.max(10, cur[1] - cur[0]);
+    const t = at ?? (cur[0] + cur[1]) / 2;
+    let lo = t - (t - cur[0]) * factor;
+    let hi = lo + span * factor;
+    if (lo < allT[0]) {
+      hi += allT[0] - lo;
+      lo = allT[0];
+    }
+    if (hi > allT[1]) {
+      lo -= hi - allT[1];
+      hi = allT[1];
+    }
+    st = [Math.max(allT[0], lo), Math.min(allT[1], hi)];
+    applySt();
+  };
+  pane.querySelectorAll<HTMLElement>("[data-st-zoom]").forEach((b) => {
+    b.onclick = () => {
+      if (b.dataset.stZoom === "reset") {
+        st = undefined;
+        applySt();
+      } else {
+        zoomSt(b.dataset.stZoom === "in" ? 0.75 : 1.33);
+      }
+    };
+  });
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = ((e.clientX - rect.left) / rect.width) * canvas.width;
+      const cur = st ?? allT;
+      const t = cur[0] + ((mx - 62) / (canvas.width - 80)) * (cur[1] - cur[0]);
+      zoomSt(e.deltaY < 0 ? 0.8 : 1.25, Math.max(cur[0], Math.min(cur[1], t)));
+    },
+    { passive: false },
+  );
+  let stDrag: { x: number; view: [number, number] } | undefined;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    stDrag = { x: e.clientX, view: st ?? allT };
+    canvas.setPointerCapture(e.pointerId);
+    canvas.style.cursor = "grabbing";
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!stDrag) return;
+    const rect = canvas.getBoundingClientRect();
+    const span = stDrag.view[1] - stDrag.view[0];
+    const dt = ((e.clientX - stDrag.x) / rect.width) * span * -1;
+    let lo = stDrag.view[0] + dt;
+    let hi = stDrag.view[1] + dt;
+    const width = hi - lo;
+    if (lo < allT[0]) {
+      lo = allT[0];
+      hi = lo + width;
+    }
+    if (hi > allT[1]) {
+      hi = allT[1];
+      lo = hi - width;
+    }
+    st = [lo, hi];
+    applySt();
+  });
+  const endStDrag = (e: PointerEvent) => {
+    if (!stDrag) return;
+    stDrag = undefined;
+    canvas.releasePointerCapture(e.pointerId);
+    canvas.style.cursor = "grab";
+  };
+  canvas.addEventListener("pointerup", endStDrag);
+  canvas.addEventListener("pointercancel", endStDrag);
+  canvas.addEventListener("dblclick", () => {
+    st = undefined;
+    applySt();
+  });
+  // PDF без графика: только цифры и списки.
+  pane.querySelector<HTMLElement>("#st-pdf")!.onclick = async () => {
+    const status = pane.querySelector<HTMLElement>("#st-status");
+    try {
+      if (status) status.textContent = "готовлю PDF…";
+      const clanLabel = clan === "all" ? "все кланы" : clan;
+      const rowsHtml = (rows: string[]) => rows.join("");
+      const totalRows = totals
+        .map(
+          (x, i) =>
+            `<tr><td>${i + 1}</td><td>${esc(x.nick)}</td><td>${esc(x.guild) || "—"}</td><td>${spanDur(x.seconds)}</td><td>${x.windows}</td><td>${x.machines}</td><td>${esc(x.kind)}</td></tr>`,
+        )
+        .join("");
+      const machineList = r.machines
+        .filter((u) => clanMatch(u.guild))
+        .map(
+          (u) =>
+            `<tr><td>${mapClock(u.start)}–${mapClock(u.end)}</td><td>${esc(u.nick)}</td><td>${esc(u.guild) || "—"}</td><td>${hex(u.machine)}</td><td>${esc(u.kind)}</td><td>${spanDur(u.end - u.start)}</td></tr>`,
+        )
+        .join("");
+      const controlList = r.controls
+        .filter((c) => clanMatch(c.guild))
+        .map(
+          (c) =>
+            `<tr><td>${mapClock(c.t)}</td><td>${esc(c.nick)}</td><td>${esc(c.guild) || "—"}</td><td>${hex(c.machine)}</td><td>${c.cooldown} мс</td></tr>`,
+        )
+        .join("");
+      const lossList = r.losses
+        .filter((l) => lossMatches(l, clan))
+        .map(
+          (l) =>
+            `<tr><td>${mapClock(l.t)}</td><td>${esc(l.side)}</td><td>${l.count}</td></tr>`,
+        )
+        .join("");
+      const attackList = r.attacks
+        .filter((h) => clanMatch(h.guild))
+        .map(
+          (h) =>
+            `<tr><td>${mapClock(h.t)}</td><td>${esc(h.nick)}</td><td>${esc(h.guild) || "—"}</td><td>${esc(h.kind)}</td><td>${hex(h.structure)}</td></tr>`,
+        )
+        .join("");
+      const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>
+        body{font:13px Segoe UI,Arial,sans-serif;color:#1f2430;margin:24px}
+        h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:18px 0 6px}
+        .muted{color:#666} table{border-collapse:collapse;width:100%;margin-top:4px}
+        th,td{border:1px solid #cfd4dd;padding:4px 6px;text-align:left;font-size:11.5px}
+        th{background:#eef1f6}
+      </style></head><body>
+      <h1>Строения ГВГ — ${esc(rec.name)}</h1>
+      <div class="muted">Период: ${period ? esc(period) : "всё ГВГ"} · клан: ${esc(clanLabel)}</div>
+      <h2>HP строений</h2>
+      <table><thead><tr><th>Линия</th><th>Старт</th><th>Сейчас</th><th>Минимум</th></tr></thead><tbody>${rowsHtml(
+        r.series.map((x) => {
+          const first = x.points[0]?.v ?? 0;
+          const last = x.points[x.points.length - 1]?.v ?? 0;
+          const min = Math.min(...x.points.map((p) => p.v));
+          return `<tr><td>${esc(x.label)}</td><td>${fmtHp(first)}</td><td>${fmtHp(last)}</td><td>${fmtHp(min)}</td></tr>`;
+        }),
+      )}</tbody></table>
+      <h2>Итоги по времени владения машиной</h2>
+      <table><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Владение</th><th>Подхватов</th><th>Машин</th><th>Машина</th></tr></thead><tbody>${totalRows || `<tr><td colspan="7">нет данных</td></tr>`}</tbody></table>
+      <h2>Кто управлял машиной</h2>
+      <table><thead><tr><th>Время</th><th>Игрок</th><th>Клан</th><th>Машина</th><th>Тип</th><th>Длительность</th></tr></thead><tbody>${machineList || `<tr><td colspan="6">нет данных</td></tr>`}</tbody></table>
+      <h2>Использование Чертежа</h2>
+      <table><thead><tr><th>Время</th><th>Игрок</th><th>Клан</th><th>Машина</th><th>Перезарядка</th></tr></thead><tbody>${controlList || `<tr><td colspan="5">нет данных</td></tr>`}</tbody></table>
+      <h2>Уничтожение машин</h2>
+      <table><thead><tr><th>Время</th><th>Сторона</th><th>Количество</th></tr></thead><tbody>${lossList || `<tr><td colspan="3">нет данных</td></tr>`}</tbody></table>
+      <h2>Удары по строениям</h2>
+      <table><thead><tr><th>Время</th><th>Игрок</th><th>Клан</th><th>Тип цели</th><th>Строение</th></tr></thead><tbody>${attackList || `<tr><td colspan="5">нет данных</td></tr>`}</tbody></table>
+      </body></html>`;
+      const path = await saveHtmlPdf(html, rec.name);
+      if (status) status.textContent = path ? "PDF: " + path : "отменено";
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  };
+}
+
+async function drawPlayers(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
+  list.innerHTML = recListPick(s, new Set(picked));
+  const period = s.playersPeriod ?? "";
+  const key = `${picked.join("|")}|${period}`;
+  if (!s.playersReport || s.playersKey !== key) {
+    s.playersReport =
+      picked.length > 1
+        ? await gvgPlayersMany(picked, period || undefined)
+        : await gvgPlayers(rec.path, period || undefined);
+    s.playersKey = key;
+  }
+  const r = s.playersReport;
+  if (period && r.periods.length && !r.periods.includes(period)) {
+    s.playersPeriod = "";
+    s.playersKey = undefined;
+    return drawPlayers(s, rec, list, pane, insp);
+  }
+  const periods: [string, string][] = [
+    ["", "всё ГВГ"],
+    ...r.periods.map((p) => [p, p] as [string, string]),
+  ];
+  const rows = r.players.map((p) => [
+    p.nick,
+    p.class,
+    p.guild,
+    num(p.damage_out),
+    num(p.damage_in),
+    "—",
+    "—",
+    String(Math.round(p.machine_seconds)),
+    String(p.machine_windows),
+  ]);
+  pane.innerHTML = `
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <span class="muted" style="font-size:11px">Период:</span>
+      ${periods
+        .map(
+          ([p, label]) =>
+            `<button class="btn sm ${period === p ? "pri" : ""}" data-players-period="${p}">${label}</button>`,
+        )
+        .join("")}
+      <span style="flex:1"></span>
+      <span class="chip">${r.players.length} игроков</span>
+    </div>
+    <div class="muted" style="font-size:11px;margin-bottom:6px">Несколько записей: отметьте их слева и нажмите «Показать» — урон и машины объединятся по максимуму, без двойного счёта.</div>
+    <div class="card" style="margin:0"><div data-gridbox="players-grid"></div></div>
+    <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(r.note)}</div>`;
+  mountGrid(
+    pane,
+    "players-grid",
+    ["Персонаж", "Класс", "Клан", "Итоговый урон", "Полученный урон", "Убил", "Умер", "Машина, с", "Подхватов"],
+    rows,
+    {
+      sortColumns: {
+        3: (x) => Number((x[3] || "").replace(/\s/g, "")) || 0,
+        4: (x) => Number((x[4] || "").replace(/\s/g, "")) || 0,
+        7: (x) => Number((x[7] || "").replace(/\s/g, "")) || 0,
+        8: (x) => Number((x[8] || "").replace(/\s/g, "")) || 0,
+      },
+    },
+  );
+  pane.querySelectorAll<HTMLElement>("[data-players-period]").forEach((b) => {
+    b.onclick = () => {
+      s.playersPeriod = b.dataset.playersPeriod || "";
+      s.playersKey = undefined;
+      void s.redraw?.();
+    };
+  });
+  insp.innerHTML = `
+    <h3>Итоги игроков</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${picked.length > 1 ? `объединённый · ${picked.length}` : esc(rec.name)}</span>
+      <span class="k">Период</span><span class="v">${period ? esc(period) : "всё ГВГ"}</span>
+      <span class="k">Игроков</span><span class="v">${r.players.length}</span>
+    </div>
+    <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(r.note)}</div>`;
 }
 
 function hex(n: number): string {
@@ -2045,7 +2421,7 @@ function hex(n: number): string {
 }
 
 function fmtHp(v: number): string {
-  return v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)} млн` : String(v);
+  return v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)} кк` : String(v);
 }
 
 function spanDur(sec: number): string {
@@ -2054,12 +2430,13 @@ function spanDur(sec: number): string {
   return m ? `${m} мин ${s % 60} с` : `${s} с`;
 }
 
-function controlRows(r: StructuresReport): string {
-  if (!r.controls.length) {
+function controlRows(r: StructuresReport, clan = "all"): string {
+  const rows = r.controls.filter((c) => clan === "all" || c.guild === clan);
+  if (!rows.length) {
     return `<div class="muted" style="font-size:12px">использований чертежа не найдено</div>`;
   }
-  return r.controls
-    .slice(0, 60)
+  return rows
+    .slice(0, 200)
     .map(
       (c) =>
         `<div class="file"><span>📜</span><span class="nm">${mapClock(c.t)} · ${esc(c.nick)}${c.guild ? ` · ${esc(c.guild)}` : ""}</span><span class="sz">${hex(c.machine)} · ${c.cooldown} мс</span></div>`,
@@ -2067,12 +2444,20 @@ function controlRows(r: StructuresReport): string {
     .join("");
 }
 
-function lossRows(r: StructuresReport): string {
-  if (!r.losses.length) {
+function lossMatches(l: { side: string }, clan: string): boolean {
+  if (clan === "all") return true;
+  const side = l.side.toLowerCase();
+  const mapped = side.includes("атак") ? "aura" : side.includes("защит") ? "eternals" : "";
+  return mapped === clan.toLowerCase();
+}
+
+function lossRows(r: StructuresReport, clan = "all"): string {
+  const rows = r.losses.filter((l) => lossMatches(l, clan));
+  if (!rows.length) {
     return `<div class="muted" style="font-size:12px">сообщений об уничтожении машин нет</div>`;
   }
-  return r.losses
-    .slice(0, 60)
+  return rows
+    .slice(0, 200)
     .map(
       (l) =>
         `<div class="file"><span>💥</span><span class="nm">${mapClock(l.t)} · машины ${esc(l.side)}</span><span class="sz">${l.count > 1 ? `×${l.count}` : ""}</span></div>`,
@@ -2080,12 +2465,13 @@ function lossRows(r: StructuresReport): string {
     .join("");
 }
 
-function machineRows(r: StructuresReport): string {
-  if (!r.machines.length) {
+function machineRows(r: StructuresReport, clan = "all"): string {
+  const rows = r.machines.filter((u) => clan === "all" || u.guild === clan);
+  if (!rows.length) {
     return `<div class="muted" style="font-size:12px">привязок к машинам не найдено</div>`;
   }
-  return r.machines
-    .slice(0, 80)
+  return rows
+    .slice(0, 200)
     .map(
       (u) =>
         `<div class="file"><span>⚙</span><span class="nm">${mapClock(u.start)}–${mapClock(u.end)} · ${esc(u.nick)}${u.guild ? ` · ${esc(u.guild)}` : ""} → ${esc(u.kind)}</span><span class="sz">${hex(u.machine)} · ${spanDur(u.end - u.start)}</span></div>`,
@@ -2093,50 +2479,76 @@ function machineRows(r: StructuresReport): string {
     .join("");
 }
 
-function machineUsageRows(r: StructuresReport): string {
-  if (!r.usage.length) {
-    return `<div class="muted" style="font-size:12px">целей-строений у игроков не найдено</div>`;
+function machineTotalsHtml(totals: MachineTotal[]): string {
+  if (!totals.length) {
+    return `<div class="muted" style="font-size:12px">владения машинами не найдено</div>`;
   }
-  const by = new Map<number, { nick: string; guild: string; total: number; count: number; first: number; last: number; kind: string }>();
-  for (const u of r.usage) {
-    const d = Math.max(0, u.end - u.start);
-    const cur = by.get(u.player);
-    if (cur) {
-      cur.total += d;
-      cur.count += 1;
-      cur.first = Math.min(cur.first, u.start);
-      cur.last = Math.max(cur.last, u.end);
-      if (u.end >= cur.last) cur.kind = u.kind;
-    } else {
-      by.set(u.player, { nick: u.nick, guild: u.guild, total: d, count: 1, first: u.start, last: u.end, kind: u.kind });
-    }
-  }
-  return [...by.values()]
-    .sort((a, b) => b.total - a.total)
-    .slice(0, 40)
+  const rows = totals
     .map(
-      (u) =>
-        `<div class="file"><span>⚙</span><span class="nm">${esc(u.nick)}${u.guild ? ` · ${esc(u.guild)}` : ""} → ${esc(u.kind)}</span><span class="sz">${spanDur(u.total)}${u.count > 1 ? ` · ${u.count}×` : ""}</span></div>`,
+      (x, i) =>
+        `<tr><td>${i + 1}</td><td>${esc(x.nick)}</td><td>${esc(x.guild) || "—"}</td><td><b>${spanDur(x.seconds)}</b></td><td>${x.windows}</td><td>${x.machines}</td><td>${esc(x.kind)}</td></tr>`,
     )
     .join("");
+  return `<table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Владение</th><th>Подхватов</th><th>Машин</th><th>Машина</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-function drawStructuresCanvas(canvas: HTMLCanvasElement, r: StructuresReport): void {
+function attackRows(r: StructuresReport, clan = "all"): string {
+  const attacks = r.attacks.filter((h) => clan === "all" || h.guild === clan);
+  if (attacks.length) {
+    return attacks
+      .slice(0, 300)
+      .map(
+        (h) =>
+          `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""} → ${esc(h.kind)}</span><span class="sz">${hex(h.structure)}</span></div>`,
+      )
+      .join("");
+  }
+  const hits = r.machine_hits.filter((h) => clan === "all" || h.guild === clan);
+  if (hits.length) {
+    return hits
+      .slice(0, 300)
+      .map(
+        (h) =>
+          `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${num(h.damage)}</span></div>`,
+      )
+      .join("");
+  }
+  return `<div class="muted" style="font-size:12px">ударов по строениям не найдено</div>`;
+}
+
+function chartRange(r: StructuresReport): [number, number] {
+  let tMin = Infinity;
+  let tMax = -Infinity;
+  for (const s of r.series) {
+    for (const p of s.points) {
+      tMin = Math.min(tMin, p.t);
+      tMax = Math.max(tMax, p.t);
+    }
+  }
+  if (!Number.isFinite(tMin) || tMax <= tMin) return [0, 1];
+  return [tMin, tMax];
+}
+
+function drawStructuresCanvas(
+  canvas: HTMLCanvasElement,
+  r: StructuresReport,
+  view?: [number, number],
+): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const W = canvas.width, H = canvas.height, padL = 62, padR = 18, padT = 18, padB = 34;
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = "#11141a";
   ctx.fillRect(0, 0, W, H);
-  let tMin = Infinity, tMax = -Infinity, vMax = 1;
+  let vMax = 1;
+  const all = chartRange(r);
   for (const s of r.series) {
     for (const p of s.points) {
-      tMin = Math.min(tMin, p.t);
-      tMax = Math.max(tMax, p.t);
       vMax = Math.max(vMax, p.v);
     }
   }
-  if (!Number.isFinite(tMin)) return;
+  const tMin = view && view[0] < view[1] ? view[0] : all[0];
+  const tMax = view && view[0] < view[1] ? view[1] : all[1];
   const px = (t: number) => padL + ((t - tMin) / (tMax - tMin || 1)) * (W - padL - padR);
   const py = (v: number) => H - padB - (v / vMax) * (H - padT - padB);
   // Сетка.
@@ -2150,15 +2562,111 @@ function drawStructuresCanvas(canvas: HTMLCanvasElement, r: StructuresReport): v
     ctx.moveTo(padL, y);
     ctx.lineTo(W - padR, y);
     ctx.stroke();
-    ctx.fillText(`${Math.round(v / 1e6)} млн`, 4, y + 4);
+    ctx.fillText(`${Math.round(v / 1e6)} кк`, 4, y + 4);
   }
-  ctx.fillText(mapClock(tMin), padL, H - 8);
-  const endLabel = mapClock(tMax);
-  ctx.fillText(endLabel, W - padR - ctx.measureText(endLabel).width, H - 8);
+  // Временная шкала снизу: всегда видно, к какому времени относится точка.
+  const ticks = 6;
+  ctx.textAlign = "center";
+  for (let i = 0; i <= ticks; i++) {
+    const t = tMin + ((tMax - tMin) * i) / ticks;
+    const x = px(t);
+    ctx.strokeStyle = "rgba(255,255,255,.06)";
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, H - padB);
+    ctx.stroke();
+    const label = mapClock(t);
+    ctx.fillStyle = "rgba(214,219,226,.6)";
+    ctx.fillText(label, Math.min(W - padR - 24, Math.max(padL + 20, x)), H - 8);
+  }
+  ctx.textAlign = "start";
+  // Промежутки драконов: оранжевые полосы от появления до убийства.
+  for (const it of r.intervals) {
+    const a = Math.max(tMin, it.spawn ?? it.start);
+    const b = Math.min(tMax, it.win ?? it.end);
+    if (b <= a) continue;
+    const x0 = px(a);
+    const x1 = px(b);
+    ctx.fillStyle = "rgba(240,186,98,.13)";
+    ctx.fillRect(x0, padT, x1 - x0, H - padT - padB);
+    ctx.fillStyle = "#f0ba62";
+    ctx.fillRect(x0 - 2, padT, 4, 4);
+    ctx.fillRect(x1 - 2, padT, 4, 4);
+    ctx.font = "10px Segoe UI";
+    ctx.fillStyle = "rgba(240,186,98,.95)";
+    ctx.fillText("дракон", x0 + 4, padT + 12);
+  }
+  // Ориентир 400 кк: когда открывается кристалл.
+  const crystalLine = 400_000_000;
+  if (crystalLine <= vMax) {
+    const y = py(crystalLine);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(92,200,150,.7)";
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.restore();
+    ctx.font = "10px Segoe UI";
+    ctx.fillStyle = "rgba(92,200,150,.9)";
+    ctx.fillText("400 кк · кристалл", padL + 4, y - 3);
+  }
+  // Отметка момента, когда строения дошли до 400 кк.
+  let opened: number | undefined;
   for (const s of r.series) {
+    for (const p of s.points) {
+      if (p.v <= crystalLine && (opened === undefined || p.t < opened)) {
+        opened = p.t;
+        break;
+      }
+    }
+  }
+  if (opened !== undefined && opened >= tMin && opened <= tMax) {
+    const x = px(opened);
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = "rgba(92,200,150,.9)";
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, H - padB);
+    ctx.stroke();
+    ctx.restore();
+    ctx.font = "10px Segoe UI";
+    ctx.fillStyle = "rgba(92,200,150,.95)";
+    ctx.fillText("кристалл открыт", x + 3, padT + 24);
+  }
+  // Убийства драконов — отдельные вертикальные отметки.
+  for (const it of r.intervals) {
+    const kill = it.win ?? it.end;
+    if (kill < tMin || kill > tMax) continue;
+    const x = px(kill);
+    ctx.strokeStyle = "rgba(240,186,98,.9)";
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, H - padB);
+    ctx.stroke();
+    ctx.font = "10px Segoe UI";
+    ctx.fillStyle = "rgba(240,186,98,.95)";
+    ctx.fillText("убит", x + 3, padT + 36);
+  }
+  for (const s of r.series) {
+    const crystal = s.label.toLowerCase().includes("кристалл");
     ctx.strokeStyle = s.color;
     ctx.lineWidth = 2.5;
-    ctx.setLineDash(s.label.includes("Кристалл") ? [7, 5] : []);
+    ctx.setLineDash(crystal ? [7, 5] : []);
+    const firstPoint = s.points[0];
+    // Кристалл до первого удара: пунктир по всему времени, чтобы видеть,
+    // кто начал бить его раньше и с каким запасом.
+    if (crystal && firstPoint && firstPoint.t > tMin) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      ctx.beginPath();
+      ctx.moveTo(padL, py(firstPoint.v));
+      ctx.lineTo(px(firstPoint.t), py(firstPoint.v));
+      ctx.stroke();
+      ctx.restore();
+    }
     ctx.beginPath();
     s.points.forEach((p, i) => {
       const x = px(p.t), y = py(p.v);
@@ -2184,32 +2692,85 @@ async function drawMap(
   pane: HTMLElement,
   insp: HTMLElement,
 ): Promise<void> {
-  list.innerHTML = recList(s);
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
+  list.innerHTML = recListPick(s, new Set(picked));
   const period = s.mapPeriod ?? "";
-  const key = `${rec.path}|${period}`;
+  const key = `${picked.join("|")}|${period}`;
   if (!s.mapData || s.mapKey !== key) {
-    s.mapData = await gvgMap(rec.path, period);
+    s.mapData =
+      picked.length > 1
+        ? await gvgMapMany(picked, period)
+        : await gvgMap(rec.path, period);
     s.mapKey = key;
     s.mapPlayer = undefined;
+    s.mapHidden = new Set();
+    s.mapTime = undefined;
+    s.mapZoom = 1;
+    s.mapPanX = 0;
+    s.mapPanY = 0;
+    s.mapPanelScroll = 0;
+    s.mapRecorderId = undefined;
+    s.mapStructures = undefined;
+    s.mapStructuresKey = undefined;
+    s.mapQuery = "";
+    s.mapClasses = new Set();
+    s.mapLabels = true;
   }
   const m = s.mapData;
+  // Кто записывал: сначала «мой ник» из настроек, иначе игрок с максимумом точек.
+  const recorder = m.recorder_id ? m.tracks.find((t) => t.id === m.recorder_id) : undefined;
+  s.mapRecorderId = recorder?.id;
+  if (s.mapHp) {
+    const skey = `${rec.path}|${period}`;
+    if (!s.mapStructures || s.mapStructuresKey !== skey) {
+      try {
+        s.mapStructures = await gvgStructures(rec.path, period);
+        s.mapStructuresKey = skey;
+      } catch {
+        s.mapStructures = undefined;
+      }
+    }
+  }
+  // Период мог остаться от другой записи: если в этой его нет — назад ко «всё ГВГ».
+  if (period && m.periods.length && !m.periods.includes(period)) {
+    s.mapPeriod = "";
+    s.mapKey = undefined;
+    return drawMap(s, rec, list, pane, insp);
+  }
   if (!m.points) {
-    pane.innerHTML = `<div class="empty"><b>Позиций нет</b>${esc(m.note || "В записи нет координат X/Z.")}</div>`;
+    pane.innerHTML = `<div class="empty"><b>Позиций нет</b>${esc(m.note || "В записи нет координат X/Z.")}
+      <div class="muted" style="margin-top:6px;font-size:12px">Если запись разобрана старой версией, нажмите «Переразобрать старые» в списке записей.</div></div>`;
     insp.innerHTML = `<h3>Карта ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
     return;
   }
   const guildFilter = s.mapGuild ?? "all";
-  const visible = m.tracks.filter((t) => {
-    const g = t.guild.trim().toLowerCase();
+  const guildMatch = (guild: string): boolean => {
+    const g = guild.trim().toLowerCase();
     if (guildFilter === "eternals") return g === "eternals";
     if (guildFilter === "aura") return g === "aura";
     if (guildFilter === "other") return g !== "eternals" && g !== "aura";
     return true;
-  });
-  const view: GvgMap =
-    guildFilter === "all" && s.mapMachines !== false
-      ? m
-      : { ...m, tracks: visible, machines: s.mapMachines === false ? [] : m.machines };
+  };
+  const classFilter = s.mapClasses ?? new Set<string>();
+  const nickQuery = (s.mapQuery ?? "").trim().toLowerCase();
+  const guildTracks = m.tracks.filter(
+    (t) =>
+      guildMatch(t.guild) &&
+      (!classFilter.size || classFilter.has(t.class)) &&
+      (!nickQuery || t.nick.toLowerCase().includes(nickQuery)),
+  );
+  const classOptions = [...new Set(m.tracks.map((t) => t.class).filter(Boolean))].sort((a, b) =>
+    a.localeCompare(b, "ru"),
+  );
+  const hidden = s.mapHidden ?? new Set<number>();
+  const visible = guildTracks.filter((t) => !hidden.has(t.id));
+  const view: GvgMap = {
+    ...m,
+    tracks: visible,
+    machines: s.mapMachines === false ? [] : m.machines,
+    heat: mapHeat(visible, m),
+  };
   const dragonsForDist = s.mapDragon
     ? m.dragons.filter((d) => d.id === s.mapDragon)
     : m.dragons;
@@ -2240,11 +2801,47 @@ async function drawMap(
   const closest = stats.filter((x) => x.s.avg > 0).slice(0, 8);
   const periods: [string, string][] = [
     ["", "всё ГВГ"],
-    ["20:00", "20:00"],
-    ["22:00", "22:00"],
+    ...m.periods.map((p) => [p, p] as [string, string]),
   ];
+  const interval = (i: { spawn?: number | null; start: number; win?: number | null; end: number }) => {
+    const a = Math.max(tMin, i.spawn ?? i.start);
+    const b = Math.min(tMax, i.win ?? i.end);
+    return { a, b, left: ((a - tMin) / (tMax - tMin || 1)) * 100, width: ((b - a) / (tMax - tMin || 1)) * 100 };
+  };
+  const bands = m.intervals
+    .map((i) => {
+      const { a, b, left, width } = interval(i);
+      if (b <= a) return "";
+      const color = guildColor(i.side ?? "");
+      return `<div title="${esc(i.name)}: ${mapClock(a)}–${mapClock(b)}" style="position:absolute;left:${left}%;width:${width}%;top:3px;height:8px;background:${color};border-radius:4px;opacity:.85"></div>`;
+    })
+    .join("");
+  const intervalLabels = m.intervals
+    .map((i) => {
+      const { a, b } = interval(i);
+      if (b <= a) return "";
+      return `<span><b style="color:${guildColor(i.side ?? "")}">■</b> ${esc(i.name)}: ${mapClock(a)}–${mapClock(b)}</span>`;
+    })
+    .join("");
   pane.innerHTML = `
+    <div class="card" style="margin:0 0 10px">
+      <div class="hd"><span class="t">Как читать карту</span></div>
+      <div class="bd" style="font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:3px">
+        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, пунктир с квадратом — осадная машина.</div>
+        <div><b>Тепло</b> — где чаще стояли и проходили: чем ярче участок, тем больше там времени.</div>
+        <div><b>Выбери игрока</b> — останется только его трек: цвет участка покажет скорость (белый → красный = быстрее), а под картой появится график расстояния до дракона.</div>
+        <div><b>Ползунок</b> — срез карты на выбранную секунду; кнопка ▶ проигрывает бой, рядом выбирается скорость.</div>
+        <div><b>Приблизить</b> — колесо мыши над картой; тяни мышью, чтобы сдвинуть; двойной клик сбрасывает масштаб.</div>
+        <div><b>Галочки игроков</b> — убери лишних, чтобы на карте остались только нужные треки и подписи.</div>
+        <div><b>Стоит на месте</b> — через 15 с метка становится серой, через 40 с исчезает. <b>Круг записи</b> — вокруг записывающего; вышедшие за него метки гаснут через 10 с.</div>
+        <div><b>HP строений</b> — полосы HP башен и кристаллов обеих сторон на выбранное время.</div>
+        <div><b>A / B / C</b> — дороги; <b>1–4</b> — столбы телепортации. Чёрные стрелки — старт сторон, чёрные круги — респаун драконов.</div>
+        <div><b>Только зона ГВГ</b> — точки до входа в локацию и после выхода скрыты, поэтому карта не растягивается на километры.</div>
+        <div class="muted">Подложка — схема локации (дороги A/B/C, замки, башни); положение треков точное.</div>
+      </div>
+    </div>
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <span class="muted" style="font-size:11px">Период:</span>
       ${periods
         .map(
           ([p, label]) =>
@@ -2252,15 +2849,17 @@ async function drawMap(
         )
         .join("")}
       <span style="flex:1"></span>
+      <span class="muted" style="font-size:11px">Игрок:</span>
       <select id="map-player" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px">
         <option value="">все игроки</option>
         ${visible
           .map(
             (t) =>
-              `<option value="${t.id}" ${t.id === s.mapPlayer ? "selected" : ""}>${esc(t.nick)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
+              `<option value="${t.id}" ${t.id === s.mapPlayer ? "selected" : ""}>${esc(t.nick)}${t.guild ? ` · ${esc(t.guild)}` : ""}${t.class ? ` · ${esc(t.class)}` : ""}</option>`,
           )
           .join("")}
       </select>
+      <span class="muted" style="font-size:11px">Дракон:</span>
       <select id="map-dragon" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px">
         <option value="">все драконы</option>
         ${m.dragons
@@ -2270,11 +2869,9 @@ async function drawMap(
           )
           .join("")}
       </select>
-      <button class="btn sm" id="map-png" title="Сохранить карту в PNG">PNG</button>
-      <button class="btn sm" id="map-csv" title="Экспорт дистанций и времени у дракона">CSV</button>
-      <span id="map-png-status" class="muted" style="font-size:11px"></span>
     </div>
-    <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <span class="muted" style="font-size:11px">Гильдия:</span>
       ${[
         ["all", "Все"],
         ["eternals", "Eternals"],
@@ -2286,16 +2883,88 @@ async function drawMap(
             `<button class="btn sm ${guildFilter === id ? "pri" : ""}" data-map-guild="${id}">${label}</button>`,
         )
         .join("")}
-      <button class="btn sm ${s.mapMachines !== false ? "pri" : ""}" data-map-machines="1" title="Показать треки осадных машин">Машины</button>
+      <input id="map-search" placeholder="ник + Enter" value="${esc(s.mapQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px;width:130px" />
+      <button class="btn sm ${classFilter.size === 0 ? "pri" : ""}" data-map-class-all="1">Все классы</button>
+      ${classOptions
+        .map(
+          (c) =>
+            `<button class="btn sm ${classFilter.has(c) ? "pri" : ""}" data-map-class="${esc(c)}">${esc(c)}</button>`,
+        )
+        .join("")}
+      <button class="btn sm ${s.mapMachines !== false ? "pri" : ""}" data-map-machines="1" title="Показывать треки осадных машин">Машины: ${s.mapMachines !== false ? "вкл" : "выкл"}</button>
+      <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-circle" ${s.mapCircle ? "checked" : ""}/> круг записи</label>
+      <select id="map-circle-radius" title="Радиус зоны записи" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
+        ${[50, 75, 100, 200, 300, 500]
+          .map((v) => `<option value="${v}" ${(s.mapCircleRadius ?? 100) === v ? "selected" : ""}>${v}</option>`)
+          .join("")}
+      </select>
+      <span class="muted" style="font-size:11px">${
+        recorder
+          ? `записывающий: ${esc(recorder.nick)} · ${recorder.points.length} точек`
+          : m.recorder_nick
+            ? `записывающий: ${esc(m.recorder_nick)} (нет позиций в s2c)`
+            : "в записи нет ник.txt"
+      }</span>
+      <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-hp" ${s.mapHp ? "checked" : ""}/> HP строений</label>
+      <select id="map-trail" title="Длина следа за игроком" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
+        ${[
+          ["", "След: весь"],
+          ["off", "След: только точка"],
+          ["30", "След: 30 с"],
+          ["60", "След: 60 с"],
+          ["120", "След: 2 мин"],
+        ]
+          .map(([v, label]) => `<option value="${v}" ${(s.mapTrail ?? "") === v ? "selected" : ""}>${label}</option>`)
+          .join("")}
+      </select>
+      <button class="btn sm" id="map-reset" title="Сбросить приближение">Сброс</button>
+      <span class="muted" id="map-zoom-label" style="font-size:11px">×1</span>
+      <span style="flex:1"></span>
+      <button class="btn sm" id="map-png" title="Сохранить карту в PNG">Сохранить PNG</button>
+      <button class="btn sm" id="map-csv" title="Экспорт дистанций и времени у дракона">Сохранить CSV</button>
+      <button class="btn sm" id="map-video" title="Записать текущую карту в короткое видео WebM">Видео</button>
+      <span id="map-png-status" class="muted" style="font-size:11px"></span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
       <button class="btn sm" id="map-play" title="Проиграть бой">▶</button>
+      <span class="muted" style="font-size:11px">Скорость:</span>
+      <select id="map-speed" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
+        ${[1, 2, 4, 8, 16, 32, 60]
+          .map((v) => `<option value="${v}" ${(s.mapSpeed ?? 8) === v ? "selected" : ""}>${v}×</option>`)
+          .join("")}
+      </select>
+      <span class="muted" style="font-size:11px">Время:</span>
       <input id="map-time" type="range" min="${Math.floor(tMin)}" max="${Math.ceil(tMax)}" step="1" value="${Math.floor(cutoff)}" style="flex:1;min-width:160px;accent-color:#6aa0f0" />
       <span id="map-time-label" class="muted" style="font-size:12px;min-width:64px;text-align:right">${mapClock(cutoff)}</span>
     </div>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+      <span class="muted" style="font-size:11px;min-width:54px">Драконы:</span>
+      <div style="position:relative;flex:1;height:14px;background:rgba(255,255,255,.06);border-radius:7px;overflow:hidden">
+        ${bands}
+        <div id="map-dragon-now" style="position:absolute;top:0;bottom:0;width:2px;background:#fff;opacity:.85"></div>
+      </div>
+    </div>
+    <div class="muted" style="font-size:11px;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">${intervalLabels}</div>
     <div style="position:relative;background:#11141a;border:1px solid var(--border);border-radius:10px;overflow:hidden">
       <canvas id="gvg-map" width="960" height="620" style="display:block;width:100%;height:auto"></canvas>
+      <div class="muted" style="position:absolute;left:10px;bottom:8px;font-size:11px;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:6px">колесо — приблизить · перетащить — сдвинуть · двойной клик — сброс</div>
     </div>
+    <details class="card" id="map-players" ${s.mapPlayersOpen !== false ? "open" : ""} style="margin-top:8px">
+      <summary style="cursor:pointer;font-size:12px;padding:7px 9px">Игроки: показать/скрыть (${visible.length} из ${guildTracks.length})</summary>
+      <div class="muted" style="font-size:11px;margin:0 9px 6px">Сними галочку — трек, тепло и статистика этого игрока исчезнут с карты.</div>
+      <div style="display:flex;gap:6px;margin:0 9px 6px">
+        <button class="btn sm" data-map-all="1">Все</button>
+        <button class="btn sm" data-map-all="0">Никого</button>
+      </div>
+      <div id="map-player-list" style="max-height:220px;overflow:auto;padding:0 9px 8px;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:2px 10px">
+        ${guildTracks
+          .map(
+            (t) =>
+              `<label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;min-width:0"><input type="checkbox" data-map-show="${t.id}" ${hidden.has(t.id) ? "" : "checked"} /><span style="color:${guildColor(t.guild)}">●</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.nick)}${t.guild ? ` · ${esc(t.guild)}` : ""}</span></label>`,
+          )
+          .join("")}
+      </div>
+    </details>
     <div class="muted" style="font-size:12px;margin-top:8px;display:flex;gap:14px;flex-wrap:wrap">
       <span><b style="color:#6aa0f0">━</b> Eternals</span>
       <span><b style="color:#f05a60">━</b> Aura</span>
@@ -2309,29 +2978,31 @@ async function drawMap(
              <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px">
                <b>${esc(selected.nick)}</b>
                <span>${esc(selected.guild || "гильдия неизвестна")}</span>
-               <span>точек: ${selected.points.length}</span>
-               ${dist ? `<span>до дракона: мин <b>${dist.min.toFixed(1)}</b>, средняя <b>${dist.avg.toFixed(1)}</b></span>` : ""}
-               ${selStats ? `<span>в радиусе 100: <b>${selStats.in100.toFixed(0)} с</b> · 300: <b>${selStats.in300.toFixed(0)} с</b></span>` : ""}
-               ${selStats ? `<span>путь: <b>${selStats.path.toFixed(0)}</b> · макс. скорость: <b>${selStats.maxSpeed.toFixed(1)}</b></span>` : ""}
+               <span title="Сколько точек движения записано у игрока">точек: ${selected.points.length}</span>
+               ${dist ? `<span title="Минимальное и среднее расстояние до ближайшего дракона">до дракона: мин <b>${dist.min.toFixed(1)}</b>, средняя <b>${dist.avg.toFixed(1)}</b></span>` : ""}
+               ${selStats ? `<span title="Сколько секунд игрок был ближе 100 и 300 units к дракону">рядом с драконом: 100 — <b>${selStats.in100.toFixed(0)} с</b>, 300 — <b>${selStats.in300.toFixed(0)} с</b></span>` : ""}
+               ${selStats ? `<span title="Пройденное расстояние и максимальная скорость">путь: <b>${selStats.path.toFixed(0)}</b> · макс. скорость: <b>${selStats.maxSpeed.toFixed(1)}</b></span>` : ""}
                <span class="muted">белый → оранжевый → красный = быстрее</span>
              </div>
+             <div class="muted" style="font-size:11px;margin-top:5px">мин / средняя — расстояние до дракона; «рядом» — секунды в радиусе 100 и 300; путь — сколько прошёл; скорость — units/сек.</div>
              <canvas id="map-dist" width="960" height="100" style="display:block;width:100%;height:auto;margin-top:6px"></canvas>
            </div>`
-        : `<div class="muted" style="font-size:12px;margin-top:8px">Выбери игрока — покажу его трек и дистанцию до дракона по времени.</div>`
+        : `<div class="muted" style="font-size:12px;margin-top:8px">Игрок не выбран: на карте все треки. Выбери игрока в списке выше — останется его путь и график расстояния до дракона.</div>`
     }`;
   insp.innerHTML = `
     <h3>Карта ГВГ</h3>
     <div class="kv">
-      <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
+      <span class="k">Запись</span><span class="v">${picked.length > 1 ? `объединённый · ${picked.length}` : esc(rec.name)}</span>
       <span class="k">Точек</span><span class="v">${m.points}</span>
       <span class="k">Игроков</span><span class="v">${visible.length}${guildFilter === "all" ? "" : ` из ${m.players}`}</span>
+      <span class="k">Записывающий</span><span class="v">${recorder ? esc(recorder.nick) : esc(m.recorder_nick || "—")}</span>
       <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
       <span class="k">Машин</span><span class="v">${m.machines.length}</span>
     </div>
     <div class="muted" style="font-size:11px;margin-top:8px;word-break:break-word">X ${m.min_x.toFixed(0)}…${m.max_x.toFixed(0)} · Z ${m.min_z.toFixed(0)}…${m.max_z.toFixed(0)}</div>
     ${
       closest.length
-        ? `<div style="margin-top:10px;font-size:12px;color:var(--muted)">Ближе всех к дракону:</div>
+        ? `<div style="margin-top:10px;font-size:12px;color:var(--muted)">Ближе всех к дракону <span style="font-size:11px">(средняя дистанция · секунды в радиусе 100)</span>:</div>
            <div style="margin-top:4px">
              ${closest
                .map(
@@ -2346,7 +3017,7 @@ async function drawMap(
            </div>`
         : ""
     }
-    <div style="margin-top:10px;font-size:12px;color:var(--muted)">Больше всего точек:</div>
+    <div style="margin-top:10px;font-size:12px;color:var(--muted)">Больше всего точек движения:</div>
     <div style="margin-top:4px">
       ${visible
         .slice()
@@ -2365,17 +3036,95 @@ async function drawMap(
   const canvas = pane.querySelector<HTMLCanvasElement>("#gvg-map")!;
   const timeInput = pane.querySelector<HTMLInputElement>("#map-time")!;
   const timeLabel = pane.querySelector<HTMLElement>("#map-time-label")!;
-  const redrawAt = (v: number) => {
+  const zoomLabel = pane.querySelector<HTMLElement>("#map-zoom-label");
+  let zoom = s.mapZoom ?? 1;
+  let panX = s.mapPanX ?? 0;
+  let panY = s.mapPanY ?? 0;
+  let speed = s.mapSpeed ?? 8;
+  const drawAt = (v = s.mapTime ?? cutoff) => {
     s.mapTime = v;
     timeLabel.textContent = mapClock(v);
-    drawMapCanvas(canvas, view, selected, v, s.mapDragon);
+    const nowEl = pane.querySelector<HTMLElement>("#map-dragon-now");
+    if (nowEl) nowEl.style.left = `${((v - tMin) / (tMax - tMin || 1)) * 100}%`;
+    drawMapCanvas(canvas, view, selected, v, s.mapDragon, {
+      zoom,
+      panX,
+      panY,
+      trail: s.mapTrail ?? "",
+      labels: true,
+      recorderId: s.mapRecorderId,
+      circle: s.mapCircle,
+      circleRadius: s.mapCircleRadius ?? 100,
+      structures: s.mapStructures,
+      showHp: s.mapHp,
+    });
   };
-  drawMapCanvas(canvas, view, selected, cutoff, s.mapDragon);
+  const apply = () => {
+    s.mapZoom = zoom;
+    s.mapPanX = panX;
+    s.mapPanY = panY;
+    if (zoomLabel) zoomLabel.textContent = "×" + zoom.toFixed(1).replace(/\.0$/, "");
+    drawAt();
+  };
+  drawAt(cutoff);
   if (selected) {
     const dc = pane.querySelector<HTMLCanvasElement>("#map-dist");
     if (dc && dist) drawDistance(dc, selected, m.dragons);
   }
-  timeInput.oninput = () => redrawAt(Number(timeInput.value));
+  // Приближение колесом вокруг курсора.
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = ((e.clientX - rect.left) / rect.width) * canvas.width;
+      const my = ((e.clientY - rect.top) / rect.height) * canvas.height;
+      const old = zoom;
+      const next = Math.min(16, Math.max(1, old * (e.deltaY < 0 ? 1.18 : 1 / 1.18)));
+      if (next === old) return;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const baseX = (mx - panX - cx) / old + cx;
+      const baseY = (my - panY - cy) / old + cy;
+      panX = mx - cx - (baseX - cx) * next;
+      panY = my - cy - (baseY - cy) * next;
+      zoom = next;
+      apply();
+    },
+    { passive: false },
+  );
+  // Перетаскивание карты мышью.
+  canvas.style.cursor = "grab";
+  let drag: { x: number; y: number } | undefined;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY };
+    canvas.setPointerCapture(e.pointerId);
+    canvas.style.cursor = "grabbing";
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const k = canvas.width / canvas.getBoundingClientRect().width;
+    panX += (e.clientX - drag.x) * k;
+    panY += (e.clientY - drag.y) * k;
+    drag = { x: e.clientX, y: e.clientY };
+    apply();
+  });
+  const endDrag = (e: PointerEvent) => {
+    if (!drag) return;
+    drag = undefined;
+    canvas.releasePointerCapture(e.pointerId);
+    canvas.style.cursor = "grab";
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("dblclick", () => {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+    apply();
+  });
+  timeInput.oninput = () => drawAt(Number(timeInput.value));
   pane.querySelector<HTMLElement>("#map-play")!.onclick = () => {
     const btn = pane.querySelector<HTMLElement>("#map-play")!;
     if (s.mapTimer) {
@@ -2386,9 +3135,9 @@ async function drawMap(
     }
     btn.textContent = "⏸";
     s.mapTimer = window.setInterval(() => {
-      const next = Math.min(tMax, (s.mapTime ?? tMin) + 2);
+      const next = Math.min(tMax, (s.mapTime ?? tMin) + Math.max(0.25, speed * 0.25));
       timeInput.value = String(Math.floor(next));
-      redrawAt(next);
+      drawAt(next);
       if (next >= tMax) {
         window.clearInterval(s.mapTimer!);
         s.mapTimer = undefined;
@@ -2400,6 +3149,11 @@ async function drawMap(
     b.onclick = () => {
       s.mapPeriod = b.dataset.mapPeriod || "";
       s.mapKey = undefined;
+      s.mapHidden = new Set();
+      s.mapTime = undefined;
+      s.mapZoom = 1;
+      s.mapPanX = 0;
+      s.mapPanY = 0;
       void s.redraw?.();
     };
   });
@@ -2420,10 +3174,91 @@ async function drawMap(
       void s.redraw?.();
     };
   });
+  pane.querySelector<HTMLInputElement>("#map-search")!.onchange = (e) => {
+    s.mapQuery = (e.target as HTMLInputElement).value;
+    void s.redraw?.();
+  };
+  pane.querySelectorAll<HTMLElement>("[data-map-class]").forEach((b) => {
+    b.onclick = () => {
+      const cls = b.dataset.mapClass || "";
+      const set = s.mapClasses ?? new Set<string>();
+      if (set.has(cls)) set.delete(cls);
+      else set.add(cls);
+      s.mapClasses = set;
+      s.mapPlayer = undefined;
+      void s.redraw?.();
+    };
+  });
+  pane.querySelector<HTMLElement>("[data-map-class-all]")!.onclick = () => {
+    s.mapClasses = new Set();
+    s.mapPlayer = undefined;
+    void s.redraw?.();
+  };
   pane.querySelector<HTMLElement>("[data-map-machines]")!.onclick = () => {
     s.mapMachines = s.mapMachines === false;
     void s.redraw?.();
   };
+  pane.querySelector<HTMLElement>("#map-reset")!.onclick = () => {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+    apply();
+  };
+  pane.querySelector<HTMLInputElement>("#map-circle")!.onchange = (e) => {
+    s.mapCircle = (e.target as HTMLInputElement).checked;
+    apply();
+  };
+  pane.querySelector<HTMLSelectElement>("#map-circle-radius")!.onchange = (e) => {
+    s.mapCircleRadius = Number((e.target as HTMLSelectElement).value) || 100;
+    apply();
+  };
+  pane.querySelector<HTMLInputElement>("#map-hp")!.onchange = (e) => {
+    s.mapHp = (e.target as HTMLInputElement).checked;
+    s.mapStructuresKey = undefined;
+    void s.redraw?.();
+  };
+  pane.querySelector<HTMLSelectElement>("#map-trail")!.onchange = (e) => {
+    s.mapTrail = (e.target as HTMLSelectElement).value;
+    apply();
+  };
+  pane.querySelector<HTMLSelectElement>("#map-speed")!.onchange = (e) => {
+    speed = Number((e.target as HTMLSelectElement).value) || 8;
+    s.mapSpeed = speed;
+  };
+  const playerList = pane.querySelector<HTMLElement>("#map-player-list");
+  if (playerList) playerList.scrollTop = s.mapPanelScroll ?? 0;
+  const playersBox = pane.querySelector<HTMLDetailsElement>("#map-players");
+  if (playersBox) {
+    playersBox.ontoggle = () => {
+      s.mapPlayersOpen = playersBox.open;
+    };
+  }
+  const saveScroll = () => {
+    s.mapPanelScroll = playerList?.scrollTop ?? 0;
+  };
+  pane.querySelectorAll<HTMLInputElement>("[data-map-show]").forEach((cb) => {
+    cb.onchange = () => {
+      const id = Number(cb.dataset.mapShow);
+      const set = s.mapHidden ?? new Set<number>();
+      if (cb.checked) set.delete(id);
+      else set.add(id);
+      s.mapHidden = set;
+      saveScroll();
+      void s.redraw?.();
+    };
+  });
+  pane.querySelectorAll<HTMLElement>("[data-map-all]").forEach((b) => {
+    b.onclick = () => {
+      const set = s.mapHidden ?? new Set<number>();
+      for (const t of guildTracks) {
+        if (b.dataset.mapAll === "1") set.delete(t.id);
+        else set.add(t.id);
+      }
+      s.mapHidden = set;
+      saveScroll();
+      void s.redraw?.();
+    };
+  });
   pane.querySelector<HTMLElement>("#map-png")!.onclick = async () => {
     const status = pane.querySelector<HTMLElement>("#map-png-status");
     try {
@@ -2432,6 +3267,55 @@ async function drawMap(
       if (status) status.textContent = path ? "сохранено: " + path : "отменено";
     } catch (e) {
       if (status) status.textContent = String(e);
+    }
+  };
+  pane.querySelector<HTMLElement>("#map-video")!.onclick = async () => {
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    const btn = pane.querySelector<HTMLButtonElement>("#map-video")!;
+    try {
+      if (!("MediaRecorder" in window) || !canvas.captureStream) {
+        if (status) status.textContent = "видео не поддерживается этим окном";
+        return;
+      }
+      btn.disabled = true;
+      if (s.mapTimer) {
+        window.clearInterval(s.mapTimer);
+        s.mapTimer = undefined;
+        pane.querySelector<HTMLElement>("#map-play")!.textContent = "▶";
+      }
+      if (status) status.textContent = "запись видео…";
+      const stream = canvas.captureStream(0);
+      const track = stream.getVideoTracks()[0] as MediaStreamTrack & { requestFrame?: () => void };
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+        ? "video/webm;codecs=vp9"
+        : "video/webm";
+      const recorder = new MediaRecorder(stream, { mimeType: mime });
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size) chunks.push(ev.data);
+      };
+      const stopped = new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+      });
+      recorder.start();
+      const frames = 600;
+      for (let i = 0; i < frames; i++) {
+        const t = tMin + ((tMax - tMin) * i) / (frames - 1);
+        timeInput.value = String(Math.floor(t));
+        drawAt(t);
+        track.requestFrame?.();
+        await new Promise((resolve) => window.setTimeout(resolve, 33));
+      }
+      recorder.stop();
+      await stopped;
+      const b64 = await blobBase64(new Blob(chunks, { type: "video/webm" }));
+      const path = await saveMedia(b64, `${rec.name} — карта ГВГ.webm`, "webm");
+      if (status) status.textContent = path ? "видео: " + path : "отменено";
+      drawAt(cutoff);
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    } finally {
+      btn.disabled = false;
     }
   };
   pane.querySelector<HTMLElement>("#map-csv")!.onclick = async () => {
@@ -2486,12 +3370,104 @@ function guildColor(name: string): string {
   return "#8a93a0";
 }
 
+/** Тепловая карта только по видимым игрокам: скрытые не подсвечиваются. */
+function mapHeat(tracks: GvgMapTrack[], m: GvgMap): GvgMapCell[] {
+  const gw = 96;
+  const gh = 72;
+  const spanX = m.max_x - m.min_x || 1;
+  const spanZ = m.max_z - m.min_z || 1;
+  const cells = new Map<string, GvgMapCell>();
+  for (const t of tracks) {
+    for (const p of t.points) {
+      const x = Math.round(((p[1] - m.min_x) / spanX) * (gw - 1));
+      const z = Math.round(((p[2] - m.min_z) / spanZ) * (gh - 1));
+      const key = `${x}:${z}`;
+      const cell = cells.get(key);
+      if (cell) cell.n += 1;
+      else cells.set(key, { x, z, n: 1 });
+    }
+  }
+  return [...cells.values()];
+}
+
+/** Позиция на отрезке между соседними точками: движение не скачет. */
+function pointAt(
+  points: [number, number, number][],
+  t: number,
+): { x: number; z: number; idx: number; time: number } | undefined {
+  if (!points.length) return undefined;
+  const idx = points.findIndex((p) => p[0] > t);
+  const i = idx < 0 ? points.length - 1 : Math.max(0, idx - 1);
+  const p = points[i];
+  const n = points[i + 1];
+  if (!n || p[0] === n[0] || t <= p[0] || t >= n[0]) {
+    return { x: p[1], z: p[2], idx: i, time: p[0] };
+  }
+  const k = (t - p[0]) / (n[0] - p[0]);
+  return { x: p[1] + (n[1] - p[1]) * k, z: p[2] + (n[2] - p[2]) * k, idx: i, time: p[0] };
+}
+
+/** Сколько секунд игрок стоит на месте к моменту `cutoff`. */
+function stillSeconds(points: [number, number, number][], cutoff: number): number {
+  const cur = pointAt(points, cutoff);
+  if (!cur || !points.length) return Infinity;
+  const last = points[points.length - 1][0];
+  let start = cur.time;
+  for (let i = cur.idx; i > 0; i--) {
+    const a = points[i];
+    const b = points[i - 1];
+    if (Math.hypot(a[1] - b[1], a[2] - b[2]) > 8) break;
+    start = b[0];
+  }
+  return Math.max(0, Math.max(cutoff, last) - start);
+}
+
+/** Последнее известное значение серии на выбранное время. */
+function valueAt(points: { t: number; v: number }[], cutoff: number): number {
+  let v = 0;
+  for (const p of points) {
+    if (p.t > cutoff) break;
+    v = p.v;
+  }
+  return v;
+}
+
+const mapBg = new Image();
+let mapBgReady = false;
+mapBg.onload = () => {
+  mapBgReady = true;
+};
+mapBg.src = "gvg-map.jpg";
+
+function blobBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+interface MapDrawOpts {
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+  trail?: string;
+  labels?: boolean;
+  recorderId?: number;
+  circle?: boolean;
+  circleRadius?: number;
+  structures?: StructuresReport;
+  showHp?: boolean;
+}
+
 function drawMapCanvas(
   canvas: HTMLCanvasElement,
   m: GvgMap,
   selected?: { id: number },
   cutoff?: number,
   dragonId?: number,
+  opts: MapDrawOpts = {},
 ): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -2502,32 +3478,98 @@ function drawMapCanvas(
   const ih = H - pad * 2;
   const spanX = m.max_x - m.min_x || 1;
   const spanZ = m.max_z - m.min_z || 1;
-  const px = (x: number) => pad + ((x - m.min_x) / spanX) * iw;
-  const pz = (z: number) => H - pad - ((z - m.min_z) / spanZ) * ih;
+  const zoom = Math.max(0.5, opts.zoom ?? 1);
+  const panX = opts.panX ?? 0;
+  const panY = opts.panY ?? 0;
+  const bx = (x: number) => pad + ((x - m.min_x) / spanX) * iw;
+  const bz = (z: number) => H - pad - ((z - m.min_z) / spanZ) * ih;
+  const cx = W / 2;
+  const cy = H / 2;
+  const px = (x: number) => cx + (bx(x) - cx) * zoom + panX;
+  const pz = (z: number) => cy + (bz(z) - cy) * zoom + panY;
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = "#11141a";
   ctx.fillRect(0, 0, W, H);
-  // Тепловая карта.
+  drawMapBackground(ctx, m, px, pz, zoom);
+  // Тепловая карта: ячейки той же сетки 96×72, что и на сервере.
   const maxN = Math.max(1, ...m.heat.map((c) => c.n));
-  const cw = iw / 96;
-  const ch = ih / 72;
+  const gw = 96;
+  const gh = 72;
+  const cw = spanX / (gw - 1);
+  const ch = spanZ / (gh - 1);
   for (const c of m.heat) {
     const a = 0.04 + 0.46 * Math.sqrt(c.n / maxN);
+    const x0 = px(m.min_x + c.x * cw);
+    const x1 = px(m.min_x + (c.x + 1) * cw);
+    const y0 = pz(m.min_z + (c.z + 1) * ch);
+    const y1 = pz(m.min_z + c.z * ch);
     ctx.fillStyle = `rgba(240,125,70,${a.toFixed(3)})`;
-    ctx.fillRect(pad + c.x * cw, pad + c.z * ch, cw + 0.5, ch + 0.5);
+    ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0) + 0.6, Math.abs(y1 - y0) + 0.6);
   }
-  ctx.strokeStyle = "rgba(255,255,255,.08)";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(pad, pad, iw, ih);
-  const upto = (pts: [number, number, number][]) =>
-    cutoff == null ? pts : pts.filter((p) => p[0] <= cutoff);
-  // Треки игроков: фоном.
-  for (const t of m.tracks) {
+  // Длина следа: весь бой, только текущая точка или окно последних секунд.
+  const trail = opts.trail ?? "";
+  const trailSec = trail === "off" ? 0 : Number(trail) || Infinity;
+  const upto = (pts: [number, number, number][]) => {
+    let out = cutoff == null ? pts : pts.filter((p) => p[0] <= cutoff);
+    if (trailSec === 0) return out.length ? [out[out.length - 1]] : [];
+    if (Number.isFinite(trailSec) && cutoff != null) {
+      out = out.filter((p) => p[0] >= cutoff - trailSec);
+    }
+    return out;
+  };
+  const labels = true;
+  let labelCount = 0;
+  const drawLabel = (x: number, z: number, text: string, color: string) => {
+    if (labelCount >= 70 || /^id /.test(text)) return;
+    if (x < 0 || x > W || z < 0 || z > H) return;
+    ctx.font = "11px Segoe UI";
+    const tw = ctx.measureText(text).width;
+    ctx.fillStyle = "rgba(8,10,14,.72)";
+    ctx.fillRect(x + 5, z - 11, tw + 6, 14);
+    ctx.fillStyle = color;
+    ctx.fillText(text, x + 8, z);
+    labelCount++;
+  };
+  const dot = Math.max(2.2, Math.min(5, 2.2 * Math.sqrt(zoom)));
+  const now = cutoff ?? Number.POSITIVE_INFINITY;
+  const recorder = opts.recorderId ? m.tracks.find((t) => t.id === opts.recorderId) : undefined;
+  const recPos = recorder ? pointAt(recorder.points, now) : undefined;
+  const radius = opts.circleRadius ?? 100;
+  const outside = (x: number, z: number) =>
+    !!opts.circle && !!recPos && Math.hypot(x - recPos.x, z - recPos.z) > radius;
+  if (opts.circle && recPos && cutoff != null) {
+    const rx = radius * (iw / spanX) * zoom;
+    const ry = radius * (ih / spanZ) * zoom;
+    ctx.save();
+    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = "rgba(240,240,245,.6)";
+    ctx.fillStyle = "rgba(240,240,245,.035)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(px(recPos.x), pz(recPos.z), rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = "rgba(230,232,238,.75)";
+    ctx.font = "11px Segoe UI";
+    ctx.fillText("зона записи", px(recPos.x) + rx + 4, pz(recPos.z));
+  }
+  // Треки игроков: фоном. Сначала активные — им и достанутся подписи.
+  for (const t of [...m.tracks].sort((a, b) => b.points.length - a.points.length)) {
     if (selected && t.id === selected.id) continue;
     const pts = upto(t.points);
     if (!pts.length) continue;
-    ctx.strokeStyle = guildColor(t.guild) + "44";
-    ctx.lineWidth = 1;
+    const cur = cutoff == null ? undefined : pointAt(t.points, cutoff);
+    if (cur) pts.push([cutoff!, cur.x, cur.z]);
+    if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
+    const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
+    const out = cur ? outside(cur.x, cur.z) : false;
+    const expiredOutside = out && cutoff != null && cur != null && cutoff - cur.time > 10;
+    const hide = cutoff != null && (still >= 40 || expiredOutside);
+    const grey = still >= 15 || out;
+    const color = grey ? "#8a93a0" : guildColor(t.guild);
+    ctx.strokeStyle = color + "55";
+    ctx.lineWidth = Math.min(3, 0.8 + zoom * 0.35);
     ctx.beginPath();
     pts.forEach((p, i) => {
       const x = px(p[1]), z = pz(p[2]);
@@ -2535,11 +3577,17 @@ function drawMapCanvas(
       else ctx.lineTo(x, z);
     });
     ctx.stroke();
+    if (hide) continue;
     const last = pts[pts.length - 1];
-    ctx.fillStyle = guildColor(t.guild);
+    const x = px(last[1]);
+    const z = pz(last[2]);
+    ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(px(last[1]), pz(last[2]), 2.2, 0, Math.PI * 2);
+    ctx.arc(x, z, dot, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.85)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
   }
   // Драконы.
   for (const d of m.dragons) {
@@ -2556,19 +3604,37 @@ function drawMapCanvas(
     ctx.stroke();
     const last = pts[pts.length - 1];
     if (last) {
+      const x = px(last[1]);
+      const z = pz(last[2]);
       ctx.fillStyle = "#f0ba62";
       ctx.beginPath();
-      ctx.arc(px(last[1]), pz(last[2]), 4, 0, Math.PI * 2);
+      ctx.arc(x, z, 4, 0, Math.PI * 2);
       ctx.fill();
+      ctx.font = "11px Segoe UI";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(10,12,16,.8)";
+      const label = d.nick ? `дракон: ${d.nick}` : "дракон";
+      ctx.strokeText(label, x + 6, z + 3);
+      ctx.fillStyle = "#f0ba62";
+      ctx.fillText(label, x + 6, z + 3);
     }
   }
   // Осадные машины: пунктир и квадрат, чтобы не путать с игроками.
   for (const t of m.machines) {
     const pts = upto(t.points);
     if (!pts.length) continue;
+    const cur = cutoff == null ? undefined : pointAt(t.points, cutoff);
+    if (cur) pts.push([cutoff!, cur.x, cur.z]);
+    if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
+    const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
+    const out = cur ? outside(cur.x, cur.z) : false;
+    const expiredOutside = out && cutoff != null && cur != null && cutoff - cur.time > 10;
+    const hide = cutoff != null && (still >= 40 || expiredOutside);
+    const grey = still >= 15 || out;
+    const color = grey ? "#8a93a0" : guildColor(t.guild);
     ctx.save();
     ctx.setLineDash([6, 4]);
-    ctx.strokeStyle = guildColor(t.guild);
+    ctx.strokeStyle = color;
     ctx.lineWidth = 2;
     ctx.beginPath();
     pts.forEach((p, i) => {
@@ -2578,9 +3644,10 @@ function drawMapCanvas(
     });
     ctx.stroke();
     ctx.restore();
+    if (hide) continue;
     const last = pts[pts.length - 1];
     if (last) {
-      ctx.fillStyle = guildColor(t.guild);
+      ctx.fillStyle = color;
       const x = px(last[1]), z = pz(last[2]);
       ctx.fillRect(x - 2.5, z - 2.5, 5, 5);
       ctx.fillStyle = "rgba(214,219,226,.8)";
@@ -2592,6 +3659,9 @@ function drawMapCanvas(
   const cur = selected ? m.tracks.find((t) => t.id === selected.id) : undefined;
   if (cur) {
     const pts = upto(cur.points);
+    const pos = cutoff == null ? undefined : pointAt(cur.points, cutoff);
+    if (pos) pts.push([cutoff!, pos.x, pos.z]);
+    if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
     // Скорость на участках: красный — быстрее, оранжевый — средний, белый — обычный.
     const speed: number[] = [0];
     let maxV = 1;
@@ -2605,25 +3675,59 @@ function drawMapCanvas(
     for (let i = 1; i < pts.length; i++) {
       ctx.strokeStyle =
         speed[i] > maxV * 0.65 ? "#f05a60" : speed[i] > maxV * 0.3 ? "#f0ba62" : "#ffffff";
-      ctx.lineWidth = 3;
+      ctx.lineWidth = Math.min(6, 2.5 + zoom * 0.4);
       ctx.beginPath();
       ctx.moveTo(px(pts[i - 1][1]), pz(pts[i - 1][2]));
       ctx.lineTo(px(pts[i][1]), pz(pts[i][2]));
       ctx.stroke();
     }
+    const still = cutoff == null ? 0 : stillSeconds(cur.points, cutoff);
+    const out = pos ? outside(pos.x, pos.z) : false;
+    const expiredOutside = out && cutoff != null && pos != null && cutoff - pos.time > 10;
+    const hide = cutoff != null && (still >= 40 || expiredOutside);
+    const grey = still >= 15 || out;
+    const color = grey ? "#8a93a0" : guildColor(cur.guild);
     const first = pts[0];
     const last = pts[pts.length - 1];
     if (first) {
       ctx.fillStyle = "#5cc896";
       ctx.beginPath();
-      ctx.arc(px(first[1]), pz(first[2]), 4, 0, Math.PI * 2);
+      ctx.arc(px(first[1]), pz(first[2]), dot, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (last) {
-      ctx.fillStyle = guildColor(cur.guild);
+    if (last && !hide) {
+      const x = px(last[1]);
+      const z = pz(last[2]);
+      ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(px(last[1]), pz(last[2]), 4, 0, Math.PI * 2);
+      ctx.arc(x, z, dot + 1, 0, Math.PI * 2);
       ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,.9)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.font = "12px Segoe UI";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(10,12,16,.85)";
+      const label = still >= 15 ? `${cur.nick} · стоит` : cur.nick;
+      ctx.strokeText(label, x + 7, z + 4);
+      ctx.fillStyle = color;
+      ctx.fillText(label, x + 7, z + 4);
+    }
+  }
+  if (labels) {
+    const order = [...m.tracks].sort((a, b) => b.points.length - a.points.length);
+    for (const t of order) {
+      if (selected && t.id === selected.id) continue;
+      const pos = cutoff == null ? undefined : pointAt(t.points, cutoff);
+      const last = t.points[t.points.length - 1];
+      if (!last) continue;
+      const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
+      const out = pos ? outside(pos.x, pos.z) : false;
+      const expired = out && cutoff != null && pos != null && cutoff - pos.time > 10;
+      if (still >= 40 || expired) continue;
+      const color = still >= 15 || out ? "#8a93a0" : guildColor(t.guild);
+      const label = still >= 15 ? `${t.nick} · стоит` : t.nick;
+      drawLabel(px(pos?.x ?? last[1]), pz(pos?.z ?? last[2]), label, color);
     }
   }
   ctx.fillStyle = "rgba(214,219,226,.65)";
@@ -2632,6 +3736,208 @@ function drawMapCanvas(
   ctx.fillText(`X ${m.max_x.toFixed(0)}`, W - pad - 60, H - 8);
   ctx.fillText(`Z ${m.max_z.toFixed(0)}`, 4, pad + 10);
   ctx.fillText(`Z ${m.min_z.toFixed(0)}`, 4, H - pad);
+  if (opts.showHp && opts.structures) {
+    drawHpPanel(ctx, opts.structures, now, pad, W);
+  }
+}
+
+/** Полосы HP строений обеих сторон поверх карты. */
+function drawHpPanel(
+  ctx: CanvasRenderingContext2D,
+  r: StructuresReport,
+  cutoff: number,
+  pad: number,
+  W: number,
+): void {
+  const defs: [number, string, string][] = [
+    [0x1955f, "Красные · строения", "#f05a60"],
+    [0x1955b, "Красные · кристалл", "#f0ba62"],
+    [0x19560, "Синие · строения", "#6aa0f0"],
+    [0x1955c, "Синие · кристалл", "#5cc896"],
+  ];
+  const rows: { s: StructuresReport["series"][number]; label: string; color: string }[] = [];
+  for (const [key, label, color] of defs) {
+    const s = r.series.find((x) => x.key === key);
+    if (s) rows.push({ s, label, color });
+  }
+  if (!rows.length) return;
+  const x = pad + 8;
+  const y = pad + 8;
+  const w = Math.min(300, W * 0.38);
+  const lh = 22;
+  ctx.save();
+  ctx.fillStyle = "rgba(10,12,16,.74)";
+  ctx.fillRect(x, y, w, rows.length * lh + 8);
+  ctx.strokeStyle = "rgba(255,255,255,.18)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x, y, w, rows.length * lh + 8);
+  ctx.font = "11px Segoe UI";
+  let yy = y + 4;
+  for (const { s, label, color } of rows) {
+    const val = valueAt(s.points, cutoff);
+    const base = Math.max(1, s.points[0]?.v ?? 0, val);
+    const pct = Math.max(0, Math.min(1, val / base));
+    ctx.fillStyle = color;
+    ctx.fillText(`${label}  ${fmtHp(val)}`, x + 6, yy + 11);
+    ctx.fillStyle = "rgba(255,255,255,.12)";
+    ctx.fillRect(x + 6, yy + 14, w - 12, 3);
+    ctx.fillStyle = color;
+    ctx.fillRect(x + 6, yy + 14, (w - 12) * pct, 3);
+    yy += lh;
+  }
+  ctx.restore();
+}
+
+/// Схема локации: дороги A/B/C, замки и башни. Приближается и сдвигается
+/// вместе с треками, поэтому служит подложкой, а не отдельной картинкой.
+function drawMapBackground(
+  ctx: CanvasRenderingContext2D,
+  m: GvgMap,
+  px: (x: number) => number,
+  pz: (z: number) => number,
+  zoom: number,
+): void {
+  const spanX = m.max_x - m.min_x || 1;
+  const spanZ = m.max_z - m.min_z || 1;
+  const rectX0 = px(m.min_x);
+  const rectX1 = px(m.max_x);
+  const rectY0 = pz(m.max_z);
+  const rectY1 = pz(m.min_z);
+  const left = Math.min(rectX0, rectX1);
+  const top = Math.min(rectY0, rectY1);
+  const w = Math.abs(rectX1 - rectX0);
+  const h = Math.abs(rectY1 - rectY0);
+  if (w <= 1 || h <= 1) return;
+  if (mapBgReady) {
+    ctx.drawImage(mapBg, left, top, w, h);
+    // Лёгкое затемнение, чтобы треки читались поверх карты.
+    ctx.fillStyle = "rgba(8,10,14,.22)";
+    ctx.fillRect(left, top, w, h);
+    // Чёрные стрелки — примерный старт сторон.
+    const arrow = (fx: number, fz: number, dir: number) => {
+      const ax = left + w * fx;
+      const ay = top + h * fz;
+      const len = Math.max(10, 10 * Math.min(zoom, 2));
+      ctx.strokeStyle = "rgba(0,0,0,.9)";
+      ctx.fillStyle = "rgba(0,0,0,.9)";
+      ctx.lineWidth = Math.max(2, 2.5 * Math.min(zoom, 2));
+      ctx.beginPath();
+      ctx.moveTo(ax + dir * len, ay);
+      ctx.lineTo(ax - dir * len, ay);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(ax - dir * len, ay);
+      ctx.lineTo(ax - dir * len * 0.4, ay - len * 0.45);
+      ctx.lineTo(ax - dir * len * 0.4, ay + len * 0.45);
+      ctx.closePath();
+      ctx.fill();
+    };
+    arrow(0.77, 0.22, -1);
+    arrow(0.30, 0.75, 1);
+    // Чёрные круги — респауны драконов.
+    for (const [fx, fz] of [
+      [0.46, 0.33],
+      [0.58, 0.6],
+    ] as [number, number][]) {
+      const dx = left + w * fx;
+      const dy = top + h * fz;
+      ctx.fillStyle = "rgba(0,0,0,.92)";
+      ctx.strokeStyle = "rgba(240,186,98,.9)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(dx, dy, Math.max(3.5, 4.5 * Math.min(zoom, 2)), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    return;
+  }
+  const wx = (fx: number) => px(m.min_x + fx * spanX);
+  const wz = (fz: number) => pz(m.min_z + fz * spanZ);
+  ctx.save();
+  // Поле.
+  ctx.fillStyle = "#1c1d16";
+  ctx.fillRect(left, top, w, h);
+  // Каменная кромка и лес по краям.
+  ctx.strokeStyle = "rgba(120,124,130,.65)";
+  ctx.lineWidth = Math.max(3, 8 * Math.min(zoom, 2));
+  ctx.strokeRect(left, top, w, h);
+  for (let i = 0; i <= 40; i++) {
+    const t = i / 40;
+    const r = (5 + (i * 7) % 9) * Math.min(zoom, 2.2);
+    for (const [fx, fz] of [
+      [t, 0.015],
+      [t, 0.985],
+      [0.015, t],
+      [0.985, t],
+    ] as [number, number][]) {
+      ctx.fillStyle = i % 2 ? "rgba(48,72,44,.55)" : "rgba(62,84,50,.45)";
+      ctx.beginPath();
+      ctx.arc(wx(fx), wz(fz), r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // Дороги: кольцо и три луча A/B/C.
+  ctx.strokeStyle = "rgba(176,151,102,.25)";
+  ctx.lineWidth = Math.max(3, 8 * Math.min(zoom, 2));
+  ctx.beginPath();
+  ctx.ellipse(left + w / 2, top + h / 2, w * 0.31, h * 0.29, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  const road = (pts: [number, number][]) => {
+    ctx.beginPath();
+    pts.forEach(([fx, fz], i) => {
+      const x = wx(fx);
+      const y = wz(fz);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  road([[0.15, 0.78], [0.34, 0.62], [0.5, 0.5]]);
+  road([[0.5, 0.5], [0.56, 0.72], [0.52, 0.86]]);
+  road([[0.5, 0.5], [0.7, 0.55], [0.86, 0.7]]);
+  road([[0.5, 0.5], [0.66, 0.32], [0.74, 0.16]]);
+  // Замки сторон.
+  const castle = (fx: number, fz: number, color: string, label: string) => {
+    const x = wx(fx);
+    const y = wz(fz);
+    const s = Math.max(7, 8 * Math.min(zoom, 2.5));
+    ctx.fillStyle = "rgba(18,20,24,.85)";
+    ctx.fillRect(x - s, y - s, s * 2, s * 2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x - s, y - s, s * 2, s * 2);
+    ctx.fillStyle = color;
+    for (const dx of [-1, 0, 1]) ctx.fillRect(x + dx * s * 0.62 - 1.5, y - s - 3, 3, s * 0.5);
+    ctx.font = "10px Segoe UI";
+    ctx.fillStyle = "rgba(230,232,238,.8)";
+    ctx.fillText(label, x + s + 4, y + 3);
+  };
+  castle(0.84, 0.8, "#6aa0f0", "синие");
+  castle(0.16, 0.2, "#f05a60", "красные");
+  // Башни на дорогах.
+  const tower = (fx: number, fz: number, n: string, color: string) => {
+    const x = wx(fx);
+    const y = wz(fz);
+    const s = Math.max(3, 4 * Math.min(zoom, 2.5));
+    ctx.fillStyle = color;
+    ctx.fillRect(x - s, y - s, s * 2, s * 2);
+    ctx.fillStyle = "rgba(235,236,240,.85)";
+    ctx.font = "9px Segoe UI";
+    ctx.fillText(n, x + s + 2, y + 3);
+  };
+  tower(0.38, 0.68, "", "#f05a60");
+  tower(0.62, 0.68, "", "#6aa0f0");
+  tower(0.38, 0.37, "", "#f05a60");
+  tower(0.6, 0.35, "", "#6aa0f0");
+  // Крупные метки дорог.
+  ctx.font = `${Math.min(56, Math.max(22, 28 * zoom))}px Georgia`;
+  ctx.textAlign = "center";
+  ctx.fillStyle = "rgba(226,216,184,.2)";
+  ctx.fillText("A", wx(0.2), wz(0.52));
+  ctx.fillText("B", wx(0.5), wz(0.5));
+  ctx.fillText("C", wx(0.8), wz(0.48));
+  ctx.textAlign = "start";
+  ctx.restore();
 }
 
 function nearestDragon(

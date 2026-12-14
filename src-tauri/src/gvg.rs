@@ -91,6 +91,11 @@ pub struct GvgDragon {
     pub start: String,
     pub spawn: Option<String>,
     pub win: Option<String>,
+    /// Сырые времена для карты/таймлайна.
+    pub start_ts: f64,
+    pub end_ts: f64,
+    pub spawn_ts: Option<f64>,
+    pub win_ts: Option<f64>,
     pub side: Option<String>,
     pub duration: f64,
     pub total: u64,
@@ -198,10 +203,21 @@ pub struct MapCell {
 pub struct MapTrack {
     pub id: u32,
     pub nick: String,
+    pub class: String,
     pub guild: String,
     pub kind: String,
     /// [время Unix, X, Z]
     pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MapInterval {
+    pub name: String,
+    pub start: f64,
+    pub end: f64,
+    pub spawn: Option<f64>,
+    pub win: Option<f64>,
+    pub side: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -214,8 +230,15 @@ pub struct GvgMap {
     pub tracks: Vec<MapTrack>,
     pub dragons: Vec<MapTrack>,
     pub machines: Vec<MapTrack>,
+    /// Промежутки боя с драконом: появление/первый удар — убийство/последний удар.
+    pub intervals: Vec<MapInterval>,
     pub players: usize,
     pub points: usize,
+    /// Кто вёл запись (из `ник.txt`), и его ID, если он есть в позициях.
+    pub recorder_id: Option<u32>,
+    pub recorder_nick: String,
+    /// Часы ГВГ, по которым есть позиции: только они показываются в переключателе.
+    pub periods: Vec<String>,
     pub note: String,
 }
 
@@ -232,6 +255,30 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
     let report = build(db, session_path)?;
+    // Записывающий: ник из `ник.txt` рядом с записью, иначе из настроек.
+    let file_nick = std::fs::read_to_string(Path::new(session_path).join("ник.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let my_nick = if file_nick.is_empty() {
+        crate::settings::Settings::load().my_nick
+    } else {
+        file_nick
+    };
+    let recorder_id: Option<u32> = if my_nick.trim().is_empty() {
+        None
+    } else {
+        conn.query_row(
+            "SELECT id FROM characters WHERE lower(nickname)=lower(?1) LIMIT 1",
+            params![my_nick.trim()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|v| v as u32)
+    };
+    let recorder_nick = my_nick.trim().to_string();
     // Машины: набор WID и основной водитель (по числу записей привязки).
     let mut machine_ids: HashSet<u32> = HashSet::new();
     let mut machine_votes: HashMap<u32, HashMap<u32, (String, String, usize)>> = HashMap::new();
@@ -281,10 +328,34 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             .unwrap_or_else(|| (format!("машина {machine:#x}"), String::new()))
     };
     let mut machine_pts: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
+    let (aliases, class_fallback, guild_fallback) = load_identity_fallbacks(db);
+    // Драконы определяют место боя: их позиции и позиции машин есть только
+    // на поле ГВГ, в отличие от точек до входа в локацию и после выхода.
+    let mut dragon_names: BTreeMap<u32, String> = BTreeMap::new();
+    for d in report.events.iter().flat_map(|e| e.dragons.iter()) {
+        if d.mob != 0 {
+            dragon_names.entry(d.mob).or_insert_with(|| d.name.clone());
+        }
+    }
+    let dragon_ids: BTreeSet<u32> = dragon_names.keys().copied().collect();
+    let intervals: Vec<MapInterval> = report
+        .events
+        .iter()
+        .flat_map(|e| e.dragons.iter())
+        .filter(|d| in_period(d.start_ts, period))
+        .map(|d| MapInterval {
+            name: d.name.clone(),
+            start: d.start_ts,
+            end: d.end_ts,
+            spawn: d.spawn_ts,
+            win: d.win_ts,
+            side: d.side.clone(),
+        })
+        .collect();
     let mut stmt = conn
         .prepare(
             "SELECT p.character_id,p.x,p.z,p.time,
-                    COALESCE(c.nickname,''),COALESCE(g.name,'')
+                    COALESCE(c.nickname,''),COALESCE(c.class,''),COALESCE(g.name,'')
              FROM positions p
              LEFT JOIN characters c ON c.id=p.character_id
              LEFT JOIN guilds g ON g.id=c.guild_id
@@ -293,8 +364,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         )
         .map_err(|e| e.to_string())?;
     let mut by_id: BTreeMap<u32, (String, String, Vec<[f64; 3]>)> = BTreeMap::new();
-    let mut xs: Vec<f32> = Vec::new();
-    let mut zs: Vec<f32> = Vec::new();
+    let mut classes: BTreeMap<u32, String> = BTreeMap::new();
     let it = stmt
         .query_map(params![sid], |r| {
             Ok((
@@ -304,12 +374,38 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 r.get::<_, f64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut total = 0usize;
+    let mut all_hours: BTreeSet<u32> = BTreeSet::new();
+    let mut anchor_hours: BTreeSet<u32> = BTreeSet::new();
     for row in it {
-        let (id, x, z, t, nick, guild) = row.map_err(|e| e.to_string())?;
+        let (id, x, z, t, nick, cls, guild) = row.map_err(|e| e.to_string())?;
+        let nick = if nick.is_empty() {
+            aliases.get(&id).cloned().unwrap_or_default()
+        } else {
+            nick
+        };
+        let cls = if cls.is_empty() {
+            class_fallback.get(&id).cloned().unwrap_or_default()
+        } else {
+            cls
+        };
+        let guild = if guild.is_empty() {
+            guild_fallback.get(&id).cloned().unwrap_or_default()
+        } else {
+            guild
+        };
+        let base = period_base(t);
+        all_hours.insert(base);
+        if !cls.is_empty() {
+            classes.insert(id, cls);
+        }
+        if dragon_ids.contains(&id) || machine_ids.contains(&id) {
+            anchor_hours.insert(base);
+        }
         if !in_period(t, period) {
             continue;
         }
@@ -318,8 +414,6 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             total += 1;
             continue;
         }
-        xs.push(x);
-        zs.push(z);
         total += 1;
         by_id
             .entry(id)
@@ -327,7 +421,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             .2
             .push([t, x as f64, z as f64]);
     }
-    if xs.is_empty() {
+    if by_id.is_empty() && machine_pts.is_empty() {
         return Ok(GvgMap {
             min_x: 0.0,
             max_x: 1.0,
@@ -337,15 +431,40 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             tracks: Vec::new(),
             dragons: Vec::new(),
             machines: Vec::new(),
+            intervals: Vec::new(),
             players: 0,
             points: 0,
+            recorder_id: None,
+            recorder_nick: String::new(),
+            periods: Vec::new(),
             note: "в записи нет позиций за выбранный период".into(),
         });
     }
-    let min_x = xs.iter().cloned().fold(f32::INFINITY, f32::min);
-    let max_x = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let min_z = zs.iter().cloned().fold(f32::INFINITY, f32::min);
-    let max_z = zs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let periods = (if anchor_hours.is_empty() {
+        all_hours
+    } else {
+        anchor_hours
+    })
+    .into_iter()
+    .map(|h| format!("{h:02}:00"))
+    .collect::<Vec<_>>();
+    let (min_x, max_x, min_z, max_z) =
+        map_view(&by_id, &machine_pts, &dragon_ids, recorder_id);
+    let in_view = |p: &[f64; 3]| {
+        let (x, z) = (p[1] as f32, p[2] as f32);
+        x >= min_x && x <= max_x && z >= min_z && z <= max_z
+    };
+    for (_, _, pts) in by_id.values_mut() {
+        pts.retain(in_view);
+    }
+    by_id.retain(|_, (_, _, pts)| !pts.is_empty());
+    for pts in machine_pts.values_mut() {
+        pts.retain(in_view);
+    }
+    machine_pts.retain(|_, pts| !pts.is_empty());
+    let kept: usize = by_id.values().map(|(_, _, p)| p.len()).sum::<usize>()
+        + machine_pts.values().map(Vec::len).sum::<usize>();
+    let hidden = total.saturating_sub(kept);
     let span_x = (max_x - min_x).max(1.0);
     let span_z = (max_z - min_z).max(1.0);
 
@@ -364,16 +483,13 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         .map(|((x, z), n)| MapCell { x, z, n })
         .collect();
 
-    let mut dragon_ids: BTreeSet<u32> = BTreeSet::new();
     let mut dragons = Vec::new();
-    for d in report.events.iter().flat_map(|e| e.dragons.iter()) {
-        if d.mob == 0 || !dragon_ids.insert(d.mob) {
-            continue;
-        }
-        if let Some((_, _, pts)) = by_id.get(&d.mob) {
+    for (id, name) in &dragon_names {
+        if let Some((_, _, pts)) = by_id.get(id) {
             dragons.push(MapTrack {
-                id: d.mob,
-                nick: d.name.clone(),
+                id: *id,
+                nick: name.clone(),
+                class: String::new(),
                 guild: String::new(),
                 kind: "dragon".into(),
                 points: downsample(pts),
@@ -389,6 +505,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         tracks.push(MapTrack {
             id,
             nick: if nick.is_empty() { format!("id {id}") } else { nick },
+            class: classes.get(&id).cloned().unwrap_or_default(),
             guild,
             kind: "player".into(),
             points: downsample(&pts),
@@ -404,6 +521,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             MapTrack {
                 id,
                 nick,
+                class: String::new(),
                 guild,
                 kind: "machine".into(),
                 points: downsample(&pts),
@@ -420,12 +538,83 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         tracks,
         dragons,
         machines,
+        intervals,
         players,
-        points: total,
+        points: kept,
+        recorder_id,
+        recorder_nick,
+        periods,
         note: format!(
-            "Точек: {total}; игроков: {players}; драконов: {dragon_count}; машин: {machine_count}."
+            "В локации: {kept} точек; вне поля скрыто: {hidden}. Игроков: {players}; драконов: {dragon_count}; машин: {machine_count}."
         ),
     })
+}
+
+/// Границы карты по драконам и машинам: позиции до входа в локацию и после
+/// выхода не растягивают поле боя на километры.
+fn map_view(
+    by_id: &BTreeMap<u32, (String, String, Vec<[f64; 3]>)>,
+    machine_pts: &BTreeMap<u32, Vec<[f64; 3]>>,
+    dragon_ids: &BTreeSet<u32>,
+    recorder_id: Option<u32>,
+) -> (f32, f32, f32, f32) {
+    const MARGIN: f32 = 300.0;
+    let mut ax = Vec::new();
+    let mut az = Vec::new();
+    for id in dragon_ids {
+        if let Some((_, _, pts)) = by_id.get(id) {
+            for p in pts {
+                ax.push(p[1] as f32);
+                az.push(p[2] as f32);
+            }
+        }
+    }
+    if let Some(id) = recorder_id {
+        if let Some((_, _, pts)) = by_id.get(&id) {
+            for p in pts {
+                ax.push(p[1] as f32);
+                az.push(p[2] as f32);
+            }
+        }
+    }
+    for pts in machine_pts.values() {
+        for p in pts {
+            ax.push(p[1] as f32);
+            az.push(p[2] as f32);
+        }
+    }
+    if !ax.is_empty() {
+        return (
+            ax.iter().cloned().fold(f32::INFINITY, f32::min) - MARGIN,
+            ax.iter().cloned().fold(f32::NEG_INFINITY, f32::max) + MARGIN,
+            az.iter().cloned().fold(f32::INFINITY, f32::min) - MARGIN,
+            az.iter().cloned().fold(f32::NEG_INFINITY, f32::max) + MARGIN,
+        );
+    }
+    // Драконов и машин нет: берём центральные 98% точек, чтобы единичные
+    // выбросы не превращали карту в точку.
+    let mut xs: Vec<f32> = by_id
+        .values()
+        .flat_map(|(_, _, pts)| pts.iter().map(|p| p[1] as f32))
+        .collect();
+    let mut zs: Vec<f32> = by_id
+        .values()
+        .flat_map(|(_, _, pts)| pts.iter().map(|p| p[2] as f32))
+        .collect();
+    xs.sort_by(f32::total_cmp);
+    zs.sort_by(f32::total_cmp);
+    let pick = |v: &[f32], q: f32| -> f32 {
+        if v.is_empty() {
+            0.0
+        } else {
+            v[((v.len() - 1) as f32 * q) as usize]
+        }
+    };
+    let min_x = pick(&xs, 0.01) - 100.0;
+    let max_x = pick(&xs, 0.99) + 100.0;
+    let min_z = pick(&zs, 0.01) - 100.0;
+    let max_z = pick(&zs, 0.99) + 100.0;
+    (min_x, max_x.max(min_x + 1.0), min_z, max_z.max(min_z + 1.0))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -506,6 +695,17 @@ pub struct MachineControlView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct MachineTotal {
+    pub player: u32,
+    pub nick: String,
+    pub guild: String,
+    pub seconds: f64,
+    pub windows: usize,
+    pub machines: usize,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
     pub machine_hits: Vec<MachineHit>,
@@ -514,6 +714,12 @@ pub struct StructuresReport {
     pub machines: Vec<MachineOwner>,
     pub controls: Vec<MachineControlView>,
     pub losses: Vec<MachineLoss>,
+    /// Часы ГВГ, по которым есть данные: только они показываются в переключателе.
+    pub periods: Vec<String>,
+    /// Промежутки появления/убийства драконов.
+    pub intervals: Vec<MapInterval>,
+    /// Итоги владения машинами по игрокам.
+    pub machine_totals: Vec<MachineTotal>,
     pub note: String,
 }
 
@@ -522,9 +728,6 @@ fn structure_label(key: u32) -> Option<(&'static str, &'static str, bool)> {
     match key {
         0x1955f => Some(("Красные: HP строений", "#f05a60", false)),
         0x19560 => Some(("Синие: HP строений", "#6aa0f0", false)),
-        0x1955b => Some(("Красные: кристалл", "#f0ba62", true)),
-        0x1955c => Some(("Синие: кристалл", "#5cc896", true)),
-        0x1954e => Some(("Строение 0x1954e", "#c58cf0", true)),
         _ => None,
     }
 }
@@ -541,6 +744,24 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         .optional()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
+    let intervals = build(db, session_path)
+        .map(|report| {
+            report
+                .events
+                .iter()
+                .flat_map(|e| e.dragons.iter())
+                .filter(|d| in_period(d.start_ts, period))
+                .map(|d| MapInterval {
+                    name: d.name.clone(),
+                    start: d.start_ts,
+                    end: d.end_ts,
+                    spawn: d.spawn_ts,
+                    win: d.win_ts,
+                    side: d.side.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let mut stmt = conn
         .prepare(
             "SELECT key,value,time FROM structures
@@ -557,9 +778,11 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         })
         .map_err(|e| e.to_string())?;
     let mut map: BTreeMap<u32, Vec<StructurePoint>> = BTreeMap::new();
+    let mut periods: BTreeSet<u32> = BTreeSet::new();
     for row in it {
         let (key, value, time) = row.map_err(|e| e.to_string())?;
         let Some((_, _, keep_zero)) = structure_label(key) else { continue };
+        periods.insert(period_base(time));
         if value == 0 && !keep_zero {
             continue;
         }
@@ -1057,6 +1280,13 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
     controls.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     controls.truncate(500);
 
+    // Итоги владения: сумма окон привязки каждого игрока.
+    let machine_totals = machine_totals(&machines);
+    let periods = periods
+        .into_iter()
+        .map(|h| format!("{h:02}:00"))
+        .collect::<Vec<_>>();
+
     Ok(StructuresReport {
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
@@ -1071,7 +1301,330 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         machines,
         controls,
         losses,
+        periods,
+        intervals,
+        machine_totals,
     })
+}
+
+/// Карта ГВГ по нескольким записям: позиции разных клиентов сливаются,
+/// одинаковые точки по игроку и времени не задваиваются.
+pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, String> {
+    let mut maps = Vec::new();
+    for s in sessions {
+        if let Ok(m) = map(db, s, period) {
+            maps.push(m);
+        }
+    }
+    if maps.is_empty() {
+        return Ok(GvgMap {
+            min_x: 0.0,
+            max_x: 1.0,
+            min_z: 0.0,
+            max_z: 1.0,
+            heat: Vec::new(),
+            tracks: Vec::new(),
+            dragons: Vec::new(),
+            machines: Vec::new(),
+            intervals: Vec::new(),
+            players: 0,
+            points: 0,
+            recorder_id: None,
+            recorder_nick: String::new(),
+            periods: Vec::new(),
+            note: "в выбранных записях нет позиций".into(),
+        });
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    let mut periods: BTreeSet<String> = BTreeSet::new();
+    let mut intervals: BTreeMap<(String, i64, i64), MapInterval> = BTreeMap::new();
+    let mut tracks: BTreeMap<u32, MapTrack> = BTreeMap::new();
+    let mut dragons: BTreeMap<u32, MapTrack> = BTreeMap::new();
+    let mut machines: BTreeMap<u32, MapTrack> = BTreeMap::new();
+    let mut heat: BTreeMap<(u16, u16), u32> = BTreeMap::new();
+    let mut recorder_id: Option<u32> = None;
+    let mut recorder_nick = String::new();
+    let merge_track = |dst: &mut MapTrack, src: MapTrack| {
+        let mut pts: BTreeMap<i64, [f64; 3]> = dst
+            .points
+            .iter()
+            .map(|p| ((p[0] * 2.0).round() as i64, *p))
+            .collect();
+        for p in src.points {
+            pts.entry((p[0] * 2.0).round() as i64).or_insert(p);
+        }
+        dst.points = pts.into_values().collect();
+        if dst.nick.is_empty() {
+            dst.nick = src.nick;
+        }
+        if dst.class.is_empty() {
+            dst.class = src.class;
+        }
+        if dst.guild.is_empty() {
+            dst.guild = src.guild;
+        }
+    };
+    for m in maps {
+        if recorder_id.is_none() {
+            recorder_id = m.recorder_id;
+        }
+        if recorder_nick.is_empty() {
+            recorder_nick = m.recorder_nick.clone();
+        }
+        min_x = min_x.min(m.min_x);
+        max_x = max_x.max(m.max_x);
+        min_z = min_z.min(m.min_z);
+        max_z = max_z.max(m.max_z);
+        periods.extend(m.periods);
+        for i in m.intervals {
+            let key = (
+                i.name.clone(),
+                (i.spawn.unwrap_or(i.start) * 2.0).round() as i64,
+                (i.win.unwrap_or(i.end) * 2.0).round() as i64,
+            );
+            intervals.entry(key).or_insert(i);
+        }
+        for t in m.tracks {
+            match tracks.get_mut(&t.id) {
+                Some(dst) => merge_track(dst, t),
+                None => {
+                    tracks.insert(t.id, t);
+                }
+            }
+        }
+        for t in m.dragons {
+            match dragons.get_mut(&t.id) {
+                Some(dst) => merge_track(dst, t),
+                None => {
+                    dragons.insert(t.id, t);
+                }
+            }
+        }
+        for t in m.machines {
+            match machines.get_mut(&t.id) {
+                Some(dst) => merge_track(dst, t),
+                None => {
+                    machines.insert(t.id, t);
+                }
+            }
+        }
+        for c in m.heat {
+            *heat.entry((c.x, c.z)).or_default() += c.n;
+        }
+    }
+    let mut tracks = tracks.into_values().collect::<Vec<_>>();
+    tracks.sort_by(|a, b| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()));
+    let points = tracks.iter().map(|t| t.points.len()).sum::<usize>()
+        + machines.values().map(|t| t.points.len()).sum::<usize>();
+    Ok(GvgMap {
+        min_x,
+        max_x,
+        min_z,
+        max_z,
+        heat: heat
+            .into_iter()
+            .map(|((x, z), n)| MapCell { x, z, n })
+            .collect(),
+        players: tracks.len(),
+        tracks,
+        dragons: dragons.into_values().collect(),
+        machines: machines.into_values().collect(),
+        intervals: intervals.into_values().collect(),
+        points,
+        recorder_id,
+        recorder_nick,
+        periods: periods.into_iter().collect(),
+        note: format!("объединено записей: {}", sessions.len()),
+    })
+}
+
+/// Объединённый отчёт по строениям из нескольких записей.
+pub fn structures_many(
+    db: &Db,
+    sessions: &[String],
+    period: &str,
+) -> Result<StructuresReport, String> {
+    let mut reports = Vec::new();
+    for s in sessions {
+        if let Ok(r) = structures(db, s, period) {
+            reports.push(r);
+        }
+    }
+    if reports.is_empty() {
+        return Ok(StructuresReport {
+            series: Vec::new(),
+            machine_hits: Vec::new(),
+            attacks: Vec::new(),
+            usage: Vec::new(),
+            machines: Vec::new(),
+            controls: Vec::new(),
+            losses: Vec::new(),
+            periods: Vec::new(),
+            intervals: Vec::new(),
+            machine_totals: Vec::new(),
+            note: "в выбранных записях нет данных по строениям".into(),
+        });
+    }
+    let mut series: BTreeMap<u32, BTreeMap<i64, StructurePoint>> = BTreeMap::new();
+    let mut periods: BTreeSet<String> = BTreeSet::new();
+    let mut intervals: BTreeMap<(String, i64, i64), MapInterval> = BTreeMap::new();
+    let mut machines: BTreeMap<String, MachineOwner> = BTreeMap::new();
+    let mut controls: BTreeMap<String, MachineControlView> = BTreeMap::new();
+    let mut losses: BTreeMap<String, MachineLoss> = BTreeMap::new();
+    let mut attacks: BTreeMap<String, StructureAttackView> = BTreeMap::new();
+    let mut hits: BTreeMap<String, MachineHit> = BTreeMap::new();
+    for r in reports {
+        periods.extend(r.periods);
+        for s in r.series {
+            let e = series.entry(s.key).or_default();
+            for p in s.points {
+                e.insert((p.t * 2.0).round() as i64, p);
+            }
+        }
+        for i in r.intervals {
+            let key = (
+                i.name.clone(),
+                (i.spawn.unwrap_or(i.start) * 2.0).round() as i64,
+                (i.win.unwrap_or(i.end) * 2.0).round() as i64,
+            );
+            intervals.entry(key).or_insert(i);
+        }
+        for m in r.machines {
+            let key = format!("{}|{}|{}|{}", m.machine, m.player, m.start.round() as i64, m.end.round() as i64);
+            machines.entry(key).or_insert(m);
+        }
+        for c in r.controls {
+            let key = format!("{}|{}|{}", c.machine, c.player, c.t.round() as i64);
+            controls.entry(key).or_insert(c);
+        }
+        for l in r.losses {
+            let key = format!("{}|{}", l.side, l.t.round() as i64);
+            let e = losses.entry(key).or_insert(l.clone());
+            e.count = e.count.max(l.count);
+        }
+        for a in r.attacks {
+            let key = format!("{}|{}|{}", a.structure, a.attacker, a.t.round() as i64);
+            attacks.entry(key).or_insert(a);
+        }
+        for h in r.machine_hits {
+            let key = format!("{}|{}|{}", h.attacker, h.target, h.t.round() as i64);
+            hits.entry(key).or_insert(h);
+        }
+    }
+    let series = series
+        .into_iter()
+        .filter_map(|(key, pts)| {
+            let (label, color, _) = structure_label(key)?;
+            Some(StructureSeries {
+                key,
+                label: label.to_string(),
+                color: color.to_string(),
+                points: pts.into_values().collect(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let machines = machines.into_values().collect::<Vec<_>>();
+    let mut machine_totals = machine_totals(&machines);
+    machine_totals.sort_by(|a, b| b.seconds.partial_cmp(&a.seconds).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(StructuresReport {
+        series,
+        machine_hits: hits.into_values().collect(),
+        attacks: attacks.into_values().collect(),
+        usage: Vec::new(),
+        machines,
+        controls: controls.into_values().collect(),
+        losses: losses.into_values().collect(),
+        periods: periods.into_iter().collect(),
+        intervals: intervals.into_values().collect(),
+        machine_totals,
+        note: format!("объединено записей: {}", sessions.len()),
+    })
+}
+
+/// Объединённая сводка по игрокам: урон берётся максимум из записей,
+/// чтобы один и тот же бой, снятый двумя клиентами, не складывался дважды.
+pub fn players_many(
+    db: &Db,
+    sessions: &[String],
+    period: &str,
+) -> Result<PlayersReport, String> {
+    let mut by_id: BTreeMap<u32, PlayerSummary> = BTreeMap::new();
+    let mut periods: BTreeSet<String> = BTreeSet::new();
+    for s in sessions {
+        if let Ok(r) = players(db, s, period) {
+            periods.extend(r.periods);
+            for p in r.players {
+                match by_id.get_mut(&p.id) {
+                    Some(e) => {
+                        e.damage_out = e.damage_out.max(p.damage_out);
+                        e.damage_in = e.damage_in.max(p.damage_in);
+                        e.machine_seconds = e.machine_seconds.max(p.machine_seconds);
+                        e.machine_windows = e.machine_windows.max(p.machine_windows);
+                        e.kills = e.kills.max(p.kills);
+                        e.deaths = e.deaths.max(p.deaths);
+                        if e.nick.starts_with("id ") && !p.nick.starts_with("id ") {
+                            e.nick = p.nick;
+                        }
+                        if e.class.is_empty() {
+                            e.class = p.class;
+                        }
+                        if e.guild.is_empty() {
+                            e.guild = p.guild;
+                        }
+                    }
+                    None => {
+                        by_id.insert(p.id, p);
+                    }
+                }
+            }
+        }
+    }
+    let mut players = by_id.into_values().collect::<Vec<_>>();
+    players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out));
+    Ok(PlayersReport {
+        periods: periods.into_iter().collect(),
+        players,
+        note: format!("объединено записей: {}", sessions.len()),
+    })
+}
+
+/// Суммарное время владения машиной по каждому игроку.
+fn machine_totals(machines: &[MachineOwner]) -> Vec<MachineTotal> {
+    let mut totals: BTreeMap<u32, MachineTotal> = BTreeMap::new();
+    let mut seen_machines: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for m in machines {
+        if m.player == 0 {
+            continue;
+        }
+        let e = totals.entry(m.player).or_insert_with(|| MachineTotal {
+            player: m.player,
+            nick: m.nick.clone(),
+            guild: m.guild.clone(),
+            seconds: 0.0,
+            windows: 0,
+            machines: 0,
+            kind: m.kind.clone(),
+        });
+        e.seconds += (m.end - m.start).max(0.0);
+        e.windows += 1;
+        e.kind = m.kind.clone();
+        seen_machines.entry(m.player).or_default().insert(m.machine);
+    }
+    for (player, set) in seen_machines {
+        if let Some(e) = totals.get_mut(&player) {
+            e.machines = set.len();
+        }
+    }
+    let mut out = totals.into_values().collect::<Vec<_>>();
+    out.sort_by(|a, b| {
+        b.seconds
+            .partial_cmp(&a.seconds)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
 }
 
 /// Не больше ~240 точек на трек: карте не нужна каждая сетевая точка.
@@ -1622,6 +2175,27 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
             msgs.push(m.map_err(|e| e.to_string())?);
         }
     }
+    // Если чат ещё не попал в базу (например, файл появился после первого
+    // импорта), читаем `чат_весь.csv` напрямую: оттуда берутся появление и
+    // убийство дракона.
+    if msgs.is_empty() {
+        if let Ok((h, rows)) = crate::read_csv(&Path::new(session_path).join("чат_весь.csv")) {
+            let text_col = h.iter().position(|c| c == "текст");
+            let off_col = h.iter().position(|c| c == "смещение");
+            if let (Some(tc), Some(oc)) = (text_col, off_col) {
+                for r in rows {
+                    if let (Some(text), Some(off)) = (r.get(tc), r.get(oc)) {
+                        if let Ok(offset) = off.trim().parse::<i64>() {
+                            msgs.push(Msg {
+                                text: text.clone(),
+                                offset,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut chars = HashMap::new();
     {
@@ -1660,7 +2234,81 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
         }
     }
 
+    let (aliases, classes, _) = load_identity_fallbacks(db);
+    for (id, nick) in aliases {
+        let e = chars
+            .entry(id)
+            .or_insert_with(|| (String::new(), String::new(), 0));
+        if e.0.is_empty() {
+            e.0 = nick;
+        }
+    }
+    for (id, class) in classes {
+        let e = chars
+            .entry(id)
+            .or_insert_with(|| (String::new(), String::new(), 0));
+        if e.1.is_empty() {
+            e.1 = class;
+        }
+    }
+
     Ok(Some((sid, hits, msgs, chars, guilds)))
+}
+
+/// Запасные ники/классы/гильдии для персонажей, которых нет в `characters`.
+fn load_identity_fallbacks(
+    db: &Db,
+) -> (
+    HashMap<u32, String>,
+    HashMap<u32, String>,
+    HashMap<u32, String>,
+) {
+    let mut names = HashMap::new();
+    if let Ok(mut stmt) = db
+        .connection()
+        .prepare("SELECT character_id,nickname FROM character_names ORDER BY first_seen")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))
+        }) {
+            for (id, nick) in rows.flatten() {
+                if !nick.trim().is_empty() {
+                    names.insert(id, nick);
+                }
+            }
+        }
+    }
+    let mut classes = HashMap::new();
+    if let Ok(mut stmt) = db
+        .connection()
+        .prepare("SELECT character_id,class FROM character_classes ORDER BY first_seen")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))
+        }) {
+            for (id, class) in rows.flatten() {
+                if !class.trim().is_empty() {
+                    classes.insert(id, class);
+                }
+            }
+        }
+    }
+    let mut guild_names = HashMap::new();
+    if let Ok(mut stmt) = db.connection().prepare(
+        "SELECT gm.character_id,g.name FROM guild_membership gm
+         JOIN guilds g ON g.id=gm.guild_id ORDER BY gm.seen_at",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))
+        }) {
+            for (id, guild) in rows.flatten() {
+                if !guild.trim().is_empty() {
+                    guild_names.insert(id, guild);
+                }
+            }
+        }
+    }
+    (names, classes, guild_names)
 }
 
 /// Имена навыков из справочника (импорт из PWtool), если он есть.
@@ -2012,6 +2660,12 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             .as_ref()
             .and_then(|(off, _)| time_at_offset(&time_pairs, *off))
             .map(msk_time);
+        let spawn_ts = spawn
+            .as_ref()
+            .and_then(|(off, _)| time_at_offset(&time_pairs, *off));
+        let win_ts = win
+            .as_ref()
+            .and_then(|(off, _)| time_at_offset(&time_pairs, *off));
         let dragon = GvgDragon {
             n,
             title: format!("Дракон {n} ({name})"),
@@ -2022,6 +2676,10 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             start: msk_time(first),
             spawn: spawn_time,
             win: win_time,
+            start_ts: first,
+            end_ts: last_hit,
+            spawn_ts,
+            win_ts,
             side: win.map(|(_, s)| s),
             duration: (last_hit - first).max(0.0),
             total,
@@ -3601,6 +4259,161 @@ pub struct FocusPoint {
     pub outgoing: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PlayerSummary {
+    pub id: u32,
+    pub nick: String,
+    pub class: String,
+    pub guild: String,
+    pub damage_out: u64,
+    pub damage_in: u64,
+    pub kills: u32,
+    pub deaths: u32,
+    pub machine_seconds: f64,
+    pub machine_windows: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlayersReport {
+    pub periods: Vec<String>,
+    pub players: Vec<PlayerSummary>,
+    pub note: String,
+}
+
+/// Сводка по всем игрокам записи: урон в обе стороны, машины, убийства/смерти.
+pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersReport, String> {
+    let conn = db.connection();
+    let sid: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE path=?1",
+            params![session_path],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
+    let (aliases, class_fallback, guild_fallback) = load_identity_fallbacks(db);
+    let mut chars: HashMap<u32, (String, String, u32)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,nickname,class,COALESCE(guild_id,0) FROM characters")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as u32,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (id, nick, class, gid) in it.flatten() {
+            chars.insert(id, (nick, class, gid));
+        }
+    }
+    let mut guilds: HashMap<u32, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,name FROM guilds")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for (gid, name) in it.flatten() {
+            guilds.insert(gid, name);
+        }
+    }
+    let info = |id: u32| -> (String, String, String) {
+        let (mut nick, mut class, gid) = chars.get(&id).cloned().unwrap_or_default();
+        if nick.is_empty() {
+            nick = aliases.get(&id).cloned().unwrap_or_default();
+        }
+        if class.is_empty() {
+            class = class_fallback.get(&id).cloned().unwrap_or_default();
+        }
+        let guild = guilds
+            .get(&gid)
+            .cloned()
+            .or_else(|| guild_fallback.get(&id).cloned())
+            .unwrap_or_default();
+        (nick, class, guild)
+    };
+    let machine_totals = structures(db, session_path, period)
+        .map(|r| r.machine_totals)
+        .unwrap_or_default();
+    let machines: HashMap<u32, (f64, usize, usize)> = machine_totals
+        .iter()
+        .map(|m| (m.player, (m.seconds, m.windows, m.machines)))
+        .collect();
+    let mut periods: BTreeSet<u32> = BTreeSet::new();
+    let mut acc: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT attacker,target,damage,time FROM damage_hits
+             WHERE session_id=?1 AND time IS NOT NULL ORDER BY \"offset\"",
+        )
+        .map_err(|e| e.to_string())?;
+    let it = stmt
+        .query_map(params![sid], |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in it.flatten() {
+        let (att, tgt, damage, time) = row;
+        let att = att.unwrap_or(0) as u32 & 0x7FFF_FFFF;
+        let tgt = tgt as u32;
+        let damage = damage.max(0) as u64;
+        if is_nonplayer(att) || is_nonplayer(tgt) {
+            continue;
+        }
+        periods.insert(period_base(time));
+        if !in_period(time, period) {
+            continue;
+        }
+        if att != 0 {
+            acc.entry(att).or_default().0 += damage;
+        }
+        if tgt != 0 {
+            acc.entry(tgt).or_default().1 += damage;
+        }
+    }
+    let mut ids: BTreeSet<u32> = acc.keys().copied().collect();
+    ids.extend(machines.keys().copied());
+    let mut players = Vec::new();
+    for id in ids {
+        let (nick, class, guild) = info(id);
+        let (out, inc) = acc.get(&id).copied().unwrap_or_default();
+        let (seconds, windows, _) = machines.get(&id).copied().unwrap_or_default();
+        players.push(PlayerSummary {
+            id,
+            nick: if nick.is_empty() { format!("id {id}") } else { nick },
+            class,
+            guild,
+            damage_out: out,
+            damage_in: inc,
+            kills: 0,
+            deaths: 0,
+            machine_seconds: seconds,
+            machine_windows: windows,
+        });
+    }
+    players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out));
+    Ok(PlayersReport {
+        periods: periods
+            .into_iter()
+            .map(|h| format!("{h:02}:00"))
+            .collect(),
+        players,
+        note: "Убийства и смерти в пакетах пока не разбираются: сервер присылает урон без флага смерти. Питомцы и призывы исключены. Время в машине — по привязке к осадной машине.".to_string(),
+    })
+}
+
 /// Разбор ГВГ вокруг одного персонажа.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct GvgFocus {
@@ -3626,6 +4439,8 @@ pub struct GvgFocus {
     pub timeline: Vec<FocusPoint>,
     /// Все участники записи для выбора.
     pub players: Vec<FocusPeer>,
+    /// Часы ГВГ, по которым есть удары.
+    pub periods: Vec<String>,
     pub note: String,
 }
 
@@ -3641,6 +4456,12 @@ fn in_period(time: f64, period: &str) -> bool {
     hour >= base && hour < base + 2
 }
 
+/// Начало двухчасового окна ГВГ по времени МСК: `20:xx` и `21:xx` → `20:00`.
+fn period_base(time: f64) -> u32 {
+    let hour = ((time + 3.0 * 3600.0) as i64).rem_euclid(86_400) / 3600;
+    (hour & !1) as u32
+}
+
 /// Разбор ГВГ по одному персонажу: входящие и исходящие удары, навыки, время.
 pub fn focus(
     db: &Db,
@@ -3652,7 +4473,7 @@ pub fn focus(
     let mut out = GvgFocus {
         id,
         period: period.to_string(),
-        note: "Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
+        note: "Питомцы и призывы исключены из урона. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
                остальные показаны номером. Время — от начала записи."
             .to_string(),
         ..Default::default()
@@ -3668,6 +4489,22 @@ pub fn focus(
     let Some((sid, started)) = row else {
         return Ok(out);
     };
+    {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT time FROM damage_hits WHERE session_id=?1 AND time IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| r.get::<_, f64>(0))
+            .map_err(|e| e.to_string())?;
+        let mut periods: BTreeSet<u32> = BTreeSet::new();
+        for t in rows.flatten() {
+            periods.insert(period_base(t));
+        }
+        out.periods = periods
+            .into_iter()
+            .map(|h| format!("{h:02}:00"))
+            .collect();
+    }
 
     let mut chars: HashMap<u32, (String, String, u32)> = HashMap::new();
     {
@@ -3701,6 +4538,7 @@ pub fn focus(
         }
     }
     let skills = load_skill_names(db);
+    let (aliases, class_fallback, guild_fallback) = load_identity_fallbacks(db);
     let skill_name = |sid: u32| -> String {
         if sid == 0 {
             return "авто".to_string();
@@ -3711,8 +4549,18 @@ pub fn focus(
             .unwrap_or_else(|| format!("навык {sid}"))
     };
     let info = |cid: u32| -> (String, String, String) {
-        let (nick, class, gid) = chars.get(&cid).cloned().unwrap_or_default();
-        let guild = guilds.get(&gid).cloned().unwrap_or_default();
+        let (mut nick, mut class, gid) = chars.get(&cid).cloned().unwrap_or_default();
+        if nick.is_empty() {
+            nick = aliases.get(&cid).cloned().unwrap_or_default();
+        }
+        if class.is_empty() {
+            class = class_fallback.get(&cid).cloned().unwrap_or_default();
+        }
+        let guild = guilds
+            .get(&gid)
+            .cloned()
+            .or_else(|| guild_fallback.get(&cid).cloned())
+            .unwrap_or_default();
         (nick, class, guild)
     };
 
@@ -3756,6 +4604,10 @@ pub fn focus(
         let tgt = tgt as u32;
         let skill = skill as u32;
         let damage = damage.max(0) as u64;
+        // Питомцы, призывы и строения не должны попадать в урон по игрокам.
+        if is_nonplayer(att) || is_nonplayer(tgt) {
+            continue;
+        }
         if let Some(time) = time {
             span = Some(match span {
                 None => (time, time),
@@ -4267,6 +5119,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn machine_ownership_totals_add_windows() {
+        let owner = |machine: u32, start: f64, end: f64| MachineOwner {
+            machine,
+            player: 10,
+            nick: "Тест".into(),
+            guild: "Aura".into(),
+            kind: "атакующих".into(),
+            start,
+            end,
+        };
+        let totals = machine_totals(&[owner(1, 100.0, 130.0), owner(2, 200.0, 240.0)]);
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].seconds, 70.0);
+        assert_eq!(totals[0].windows, 2);
+        assert_eq!(totals[0].machines, 2);
+    }
+
+    #[test]
+    fn map_crops_to_dragon_area_and_hides_outliers() {
+        let dragon = 1u32;
+        let mut by_id = BTreeMap::new();
+        by_id.insert(
+            dragon,
+            (String::new(), String::new(), vec![[0.0, 100.0, 200.0]]),
+        );
+        by_id.insert(
+            2,
+            (
+                "Игрок".into(),
+                String::new(),
+                vec![[0.0, 50.0, 150.0], [0.0, 5000.0, 5000.0]],
+            ),
+        );
+        let (min_x, max_x, min_z, max_z) =
+            map_view(&by_id, &BTreeMap::new(), &BTreeSet::from([dragon]), None);
+        assert!(min_x < 100.0 && max_x > 100.0 && min_z < 200.0 && max_z > 200.0);
+        assert!(max_x < 5000.0 && max_z < 5000.0);
+    }
+
+    #[test]
     fn focus_splits_incoming_and_outgoing() {
         let dir = std::env::temp_dir().join(format!(
             "pw-warden-focus-{}-{}",
@@ -4363,6 +5255,10 @@ mod tests {
             start: start.to_string(),
             spawn: None,
             win: None,
+            start_ts: 0.0,
+            end_ts: 0.0,
+            spawn_ts: None,
+            win_ts: None,
             side: None,
             duration,
             total: 0,

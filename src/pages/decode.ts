@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingZip, importKeys, addRecordingDir, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingRecording, importIncomingZip, importKeys, addRecordingDir, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
@@ -14,11 +14,13 @@ export async function renderDecode(): Promise<PageResult> {
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
         <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></div>
       <div class="card"><div class="hd"><span class="t">Сторонние файлы и ключи</span></div><div class="bd">
-        <div class="filelist" id="ext-list"><div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником; ZIP — кнопкой выше.</div></div>
-        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
-          <button class="btn" id="add-pcap">Добавить записи…</button>
-          <button class="btn" id="add-keys">Добавить ключи…</button>
-          <button class="btn" id="decode-ext">Расшифровать выбранные</button>
+        <div class="muted" style="font-size:12px;margin-bottom:8px">
+          Запись копируется в <code>Данные\\Записи\\Присланные\\&lt;имя записи&gt;</code> вместе с ключами и расшифровкой.
+          Ключи также дописываются в общий <code>ключи\\keys.txt</code>, чтобы работали при повторной расшифровке.
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn pri" id="add-pcap" title="Выбрать pcap, затем файл ключей (можно отменить)">Добавить запись и ключи…</button>
+          <button class="btn" id="add-keys" title="Только дописать ключи в общий файл">Добавить только ключи…</button>
         </div>
       </div></div>
       <div class="card"><div class="hd"><span class="t">Восстановить ключ</span></div><div class="bd">
@@ -96,7 +98,6 @@ export async function renderDecode(): Promise<PageResult> {
           };
         });
       };
-      const ext: string[] = [];
       let dirs: string[] = [];
       const drawDirs = () => {
         const el = root.querySelector<HTMLElement>("#dir-list");
@@ -212,25 +213,28 @@ export async function renderDecode(): Promise<PageResult> {
         trash = list;
         drawTrash();
       });
-      const drawExt = () => {
-        root.querySelector<HTMLElement>("#ext-list")!.innerHTML = ext.length
-          ? ext.map((f) => `<div class="file"><span>▣</span><span class="nm">${esc(f)}</span></div>`).join("")
-          : `<div class="muted" style="font-size:12px">Можно добавить .pcap/.pcapng и keys.txt проводником; ZIP — кнопкой выше.</div>`;
-      };
       root.querySelector("#add-pcap")?.addEventListener("click", async () => {
-        ext.push(...(await pickFiles(["pcap", "pcapng"])));
-        drawExt();
+        const files = await pickFiles(["pcap", "pcapng"]);
+        if (!files.length) return;
+        // Второй диалог — ключи; отмена оставляет запись без ключей.
+        const keys = (await pickFiles(["txt"]))[0];
+        for (const file of files) {
+          try {
+            log("копирую в Присланные: " + file);
+            const dir = await importIncomingRecording(file, keys);
+            log("папка записи: " + dir);
+            log(await decodePcap(`${dir}\\запись.pcap`, dir));
+            recs.splice(0, recs.length, ...(await recordings()));
+            drawRecs();
+          } catch (e) {
+            log(String(e));
+          }
+        }
       });
       root.querySelector("#add-keys")?.addEventListener("click", async () => {
         for (const k of await pickFiles(["txt"])) {
           log("импорт ключей " + k);
           log(await importKeys(k));
-        }
-      });
-      root.querySelector("#decode-ext")?.addEventListener("click", async () => {
-        for (const f of ext.filter((x) => /\.(pcap|pcapng)$/i.test(x))) {
-          log("расшифровка " + f);
-          log(await decodePcap(f));
         }
       });
       root.querySelector("#recover")?.addEventListener("click", async () => {
@@ -239,7 +243,6 @@ export async function renderDecode(): Promise<PageResult> {
         log(await recoverKey(dir));
       });
       drawRecs();
-      drawExt();
     },
   };
 }

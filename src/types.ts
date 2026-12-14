@@ -166,6 +166,25 @@ export interface FocusDuel {
 }
 
 /** Разбор ГВГ вокруг одного персонажа. */
+export interface PlayerSummary {
+  id: number;
+  nick: string;
+  class: string;
+  guild: string;
+  damage_out: number;
+  damage_in: number;
+  kills: number;
+  deaths: number;
+  machine_seconds: number;
+  machine_windows: number;
+}
+
+export interface PlayersReport {
+  periods: string[];
+  players: PlayerSummary[];
+  note: string;
+}
+
 export interface GvgFocus {
   id: number;
   nick: string;
@@ -185,6 +204,7 @@ export interface GvgFocus {
   outgoing_skills: FocusSkill[];
   timeline: FocusPoint[];
   players: FocusPeer[];
+  periods: string[];
   note: string;
 }
 
@@ -284,6 +304,10 @@ export interface GvgDragon {
   start: string;
   spawn?: string | null;
   win?: string | null;
+  start_ts: number;
+  end_ts: number;
+  spawn_ts?: number | null;
+  win_ts?: number | null;
   side?: string | null;
   duration: number;
   total: number;
@@ -361,9 +385,19 @@ export interface GvgMapCell {
   n: number;
 }
 
+export interface GvgMapInterval {
+  name: string;
+  start: number;
+  end: number;
+  spawn?: number | null;
+  win?: number | null;
+  side?: string | null;
+}
+
 export interface GvgMapTrack {
   id: number;
   nick: string;
+  class: string;
   guild: string;
   kind: string;
   /** [время Unix, X, Z] */
@@ -438,6 +472,16 @@ export interface MachineControlView {
   cooldown: number;
 }
 
+export interface MachineTotal {
+  player: number;
+  nick: string;
+  guild: string;
+  seconds: number;
+  windows: number;
+  machines: number;
+  kind: string;
+}
+
 export interface StructuresReport {
   series: StructureSeries[];
   machine_hits: MachineHit[];
@@ -446,6 +490,9 @@ export interface StructuresReport {
   machines: MachineOwner[];
   controls: MachineControlView[];
   losses: MachineLoss[];
+  periods: string[];
+  intervals: GvgMapInterval[];
+  machine_totals: MachineTotal[];
   note: string;
 }
 
@@ -458,8 +505,13 @@ export interface GvgMap {
   tracks: GvgMapTrack[];
   dragons: GvgMapTrack[];
   machines: GvgMapTrack[];
+  intervals: GvgMapInterval[];
   players: number;
   points: number;
+  recorder_id?: number | null;
+  recorder_nick?: string;
+  /** Часы ГВГ, по которым есть позиции. */
+  periods: string[];
   note: string;
 }
 

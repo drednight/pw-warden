@@ -40,6 +40,10 @@ export interface GridOptions {
   onDeleteRow?: (row: number) => void | Promise<void>;
   /** CSS-класс строки (например, подсветка своих сообщений). */
   rowClass?: (index: number, row: string[]) => string;
+  /** Колонки с сортировкой вместо фильтра: значение для сравнения. */
+  sortColumns?: Record<number, (row: string[]) => number>;
+  /** Показывать кнопку открытия в модальном окне. */
+  expand?: boolean;
 }
 
 type Action = "view" | "copy" | "edit" | "delete";
@@ -107,7 +111,7 @@ function autoSelectFilters(
   return out;
 }
 
-function toolbarHtml(header: string[], p: Prefs, actions: Action[]): string {
+function toolbarHtml(header: string[], p: Prefs, actions: Action[], expand: boolean): string {
   return `<div class="toolbar">
     <input type="search" placeholder="поиск по строкам…" data-gsearch />
     <span class="grow"></span>
@@ -117,6 +121,7 @@ function toolbarHtml(header: string[], p: Prefs, actions: Action[]): string {
             .map((a) => `<option value="${a}">${ACTION_TITLE[a]}</option>`)
             .join("")}</select></label>`
       : ""}
+    ${expand ? `<button class="btn sm" data-gact="expand" title="Открыть таблицу в большом окне">⤢</button>` : ""}
     <button class="btn sm ${p.wrap ? "pri" : ""}" data-gact="wrap">Перенос</button>
     <button class="btn sm ${p.dense ? "pri" : ""}" data-gact="dense">Плотно</button>
     <button class="btn sm" data-gact="export">Экспорт</button>
@@ -129,6 +134,34 @@ function toolbarHtml(header: string[], p: Prefs, actions: Action[]): string {
         .join("")}</div>
     </details>
   </div>`;
+}
+
+function openGridModal(
+  id: string,
+  header: string[],
+  rows: string[][],
+  opts: GridOptions,
+): void {
+  const overlay = document.createElement("div");
+  overlay.className = "grid-modal";
+  overlay.innerHTML = `<div class="grid-modal-panel">
+    <div class="grid-modal-head"><b>${esc(id)}</b><button class="btn sm" data-gclose>Закрыть</button></div>
+    <div data-gridbox="${id}:modal"></div>
+  </div>`;
+  document.body.append(overlay);
+  const close = () => {
+    overlay.remove();
+    document.removeEventListener("keydown", onKey);
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") close();
+  };
+  document.addEventListener("keydown", onKey);
+  overlay.querySelector<HTMLElement>("[data-gclose]")!.onclick = close;
+  overlay.onclick = (e) => {
+    if (e.target === overlay) close();
+  };
+  mountGrid(overlay, `${id}:modal`, header, rows, { ...opts, expand: false });
 }
 
 const ACTION_TITLE: Record<Action, string> = {
@@ -145,6 +178,8 @@ function tableHtml(
   p: Prefs,
   noFilter: number[],
   selectFilters: Record<number, SelectFilter>,
+  sortColumns: Record<number, (row: string[]) => number>,
+  sort?: { col: number; dir: 1 | -1 },
 ): string {
   const cls = ["grid", "firstcol", p.wrap ? "wrap" : "", p.dense ? "dense" : "", Object.keys(p.widths).length ? "sized" : ""]
     .join(" ")
@@ -172,14 +207,23 @@ function tableHtml(
           const sel = selectFilters[i];
           let control = "";
           if (!hidden && !skip) {
-            control = sel
-              ? `<select data-filter="${i}">${sel.options
-                  .map(
-                    (o) =>
-                      `<option value="${esc(o.value)}"${(filters[i] ?? "") === o.value ? " selected" : ""}>${esc(o.label)}</option>`,
-                  )
-                  .join("")}</select>`
-              : `<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`;
+            if (sortColumns[i]) {
+              const dir = sort?.col === i ? sort.dir : 0;
+              control = `<select data-sort="${i}" title="Сортировка: все / по возрастанию / по убыванию">
+                <option value="0"${dir === 0 ? " selected" : ""}>все</option>
+                <option value="1"${dir === 1 ? " selected" : ""}>↑</option>
+                <option value="-1"${dir === -1 ? " selected" : ""}>↓</option>
+              </select>`;
+            } else {
+              control = sel
+                ? `<select data-filter="${i}">${sel.options
+                    .map(
+                      (o) =>
+                        `<option value="${esc(o.value)}"${(filters[i] ?? "") === o.value ? " selected" : ""}>${esc(o.label)}</option>`,
+                    )
+                    .join("")}</select>`
+                : `<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`;
+            }
           }
           return `<th class="${hidden ? "hid" : ""}">${control}</th>`;
         })
@@ -215,6 +259,7 @@ export function mountGrid(
   if (!box) return;
   const prefs = loadPrefs(id, opts.defaultWrap);
   const noFilter = opts.noFilter ?? [];
+  const sortColumns = opts.sortColumns ?? {};
   const selectFilters = autoSelectFilters(
     header,
     rows,
@@ -224,14 +269,15 @@ export function mountGrid(
   let sel = opts.selected ?? -1;
   let query = "";
   let filters: Record<number, string> = { ...(opts.initialFilters ?? {}) };
+  let sort: { col: number; dir: 1 | -1 } | undefined;
   let action: Action = prefs.action ?? "view";
   const actions: Action[] = ["view", "copy"];
   if (opts.onEditCell) actions.push("edit");
   if (opts.onDeleteRow) actions.push("delete");
   if (!actions.includes(action)) action = "view";
 
-  const visibleIndexes = (): number[] =>
-    rows
+  const visibleIndexes = (): number[] => {
+    const out = rows
       .map((_, i) => i)
       .filter((i) => {
         const r = rows[i];
@@ -246,6 +292,12 @@ export function mountGrid(
           })
         );
       });
+    if (sort && sortColumns[sort.col]) {
+      const key = sortColumns[sort.col];
+      out.sort((a, b) => (key(rows[a]) - key(rows[b])) * sort!.dir);
+    }
+    return out;
+  };
 
   const visibleRows = (): string[][] => visibleIndexes().map((i) => rows[i]);
 
@@ -329,7 +381,7 @@ export function mountGrid(
   };
 
   const draw = () => {
-    box.innerHTML = toolbarHtml(header, prefs, actions) + tableHtml(id, header, filters, prefs, noFilter, selectFilters);
+    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, sortColumns, sort);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
@@ -404,6 +456,10 @@ export function mountGrid(
           exportCsv(id, header, visibleRows(), prefs);
           return;
         }
+        if (b.dataset.gact === "expand") {
+          openGridModal(id, header, rows, opts);
+          return;
+        }
         savePrefs(id, prefs);
         draw();
       };
@@ -433,6 +489,13 @@ export function mountGrid(
       };
       if (f.tagName === "SELECT") (f as HTMLSelectElement).onchange = apply;
       else (f as HTMLInputElement).oninput = apply;
+    });
+    box.querySelectorAll<HTMLSelectElement>("[data-sort]").forEach((s) => {
+      s.onchange = () => {
+        const v = Number(s.value);
+        sort = v === 0 ? undefined : { col: Number(s.dataset.sort), dir: v > 0 ? 1 : -1 };
+        applyFilters();
+      };
     });
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
     if (act) act.onchange = () => {

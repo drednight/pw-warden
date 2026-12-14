@@ -346,3 +346,12 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 
 .hit-out td { color: #8fb8ff; }
 .hit-in td { color: #ff9b9b; }
+
+/* Таблица в модальном окне */
+.grid-modal { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.68); display: flex; align-items: center; justify-content: center; padding: 24px; }
+.grid-modal-panel { width: min(96vw, 1500px); height: min(92vh, 950px); display: flex; flex-direction: column; overflow: hidden; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+.grid-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.grid-modal-panel > [data-gridbox] { flex: 1; min-height: 0; overflow: auto; }
+
+.grid-modal-panel > [data-gridbox] { display: flex; flex-direction: column; }
+.grid-modal .gridwrap { max-height: none; flex: 1; min-height: 0; }

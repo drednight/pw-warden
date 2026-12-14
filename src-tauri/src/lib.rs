@@ -2963,6 +2963,65 @@ fn export_recording_bundle(sessions: Vec<String>, dest: String) -> Result<String
     Ok(root.display().to_string())
 }
 
+/// Имя папки без символов, запрещённых в Windows.
+fn safe_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim();
+    if cleaned.is_empty() {
+        "присланная".into()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Свободная папка: `имя`, `имя (2)`, …
+fn unique_dir(root: &Path, name: &str) -> PathBuf {
+    let first = root.join(name);
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let p = root.join(format!("{name} ({n})"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    root.join(format!("{name} (новый)"))
+}
+
+/// Завести присланную запись: `Присланные\<имя>\запись.pcap` и `ключи.txt`.
+///
+/// Ключи копируются рядом с записью и сразу вливаются в общий `ключи\keys.txt`,
+/// чтобы запись читалась и после повторной расшифровки.
+#[tauri::command]
+fn import_incoming_recording(pcap: String, keys: Option<String>) -> Result<String, String> {
+    let src = PathBuf::from(&pcap);
+    if !src.is_file() {
+        return Err(format!("файл не найден: {pcap}"));
+    }
+    let root = paths::incoming_root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = unique_dir(&root, &safe_folder_name(&stem));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::copy(&src, dir.join("запись.pcap"))
+        .map_err(|e| format!("не удалось скопировать {pcap}: {e}"))?;
+    if let Some(k) = keys.filter(|k| !k.trim().is_empty()) {
+        if Path::new(&k).is_file() {
+            std::fs::copy(&k, dir.join("ключи.txt"))
+                .map_err(|e| format!("не удалось скопировать ключи {k}: {e}"))?;
+            import_keys(k)?;
+        }
+    }
+    Ok(dir.display().to_string())
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -3233,6 +3292,38 @@ fn save_text_file(text: String, name: String, ext: String) -> Result<String, Str
     Ok(path.display().to_string())
 }
 
+/// Сохранить бинарные данные (PNG/WebM) через диалог проводника.
+#[tauri::command]
+fn save_media(base64: String, name: String, ext: String) -> Result<String, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(&name)
+        .add_filter(ext.to_uppercase(), &[ext.as_str()])
+        .save_file()
+    else {
+        return Ok(String::new());
+    };
+    let data = b64_decode(&base64)?;
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+/// Сохранить готовый HTML-отчёт как PDF в `Данные\отчёты\ГВГ\<имя>`.
+#[tauri::command]
+fn save_html_pdf(html: String, name: String) -> Result<String, String> {
+    let dir = data_root()
+        .join("отчёты")
+        .join("ГВГ")
+        .join(safe_folder_name(&name));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
+    let html_path = dir.join("Строения_ГВГ.html");
+    std::fs::write(&html_path, html.as_bytes())
+        .map_err(|e| format!("не удалось записать {}: {e}", html_path.display()))?;
+    let pdf = dir.join("Строения_ГВГ.pdf");
+    print_html_to_pdf(&html_path, &pdf)?;
+    Ok(pdf.display().to_string())
+}
+
 /// История HP башен и кристаллов.
 #[tauri::command]
 fn gvg_structures(
@@ -3245,6 +3336,18 @@ fn gvg_structures(
     gvg::structures(&db, &session, period.as_deref().unwrap_or(""))
 }
 
+/// Строения ГВГ по нескольким записям без задвоений.
+#[tauri::command]
+fn gvg_structures_many(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+) -> Result<gvg::StructuresReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::structures_many(&db, &sessions, period.as_deref().unwrap_or(""))
+}
+
 /// Карта ГВГ по позициям X/Z.
 #[tauri::command]
 fn gvg_map(
@@ -3255,6 +3358,18 @@ fn gvg_map(
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
     gvg::map(&db, &session, period.as_deref().unwrap_or(""))
+}
+
+/// Карта ГВГ по нескольким записям без задвоения точек.
+#[tauri::command]
+fn gvg_map_many(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+) -> Result<gvg::GvgMap, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::map_many(&db, &sessions, period.as_deref().unwrap_or(""))
 }
 
 /// Разбор ГВГ вокруг одного персонажа: кто его бил и кого бил он.
@@ -3270,6 +3385,30 @@ fn gvg_focus(
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
     gvg::focus(&db, &session, id, period.as_deref().unwrap_or(""))
+}
+
+/// Сводка по игрокам: урон, полученный урон, машины, убийства/смерти.
+#[tauri::command]
+fn gvg_players(
+    state: tauri::State<DbState>,
+    session: String,
+    period: Option<String>,
+) -> Result<gvg::PlayersReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::players(&db, &session, period.as_deref().unwrap_or(""))
+}
+
+/// Сводка по игрокам из нескольких записей без задвоений.
+#[tauri::command]
+fn gvg_players_many(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+) -> Result<gvg::PlayersReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::players_many(&db, &sessions, period.as_deref().unwrap_or(""))
 }
 
 /// Выгрузить разбор фокуса ГВГ в файлы (CSV + Markdown).
@@ -3471,6 +3610,12 @@ fn write_gvg_pdf(report: &gvg::GvgReport, dir: &Path) -> Result<PathBuf, String>
         .map_err(|e| format!("не удалось записать {}: {e}", html.display()))?;
 
     let pdf = dir.join("ГВГ_разбор.pdf");
+    print_html_to_pdf(&html, &pdf)?;
+    Ok(pdf)
+}
+
+/// Напечатать HTML в PDF через headless Edge/Chrome.
+fn print_html_to_pdf(html: &Path, pdf: &Path) -> Result<(), String> {
     let browser = find_pdf_browser()
         .ok_or_else(|| "не найден Microsoft Edge или Chrome для печати PDF".to_string())?;
     let stamp = std::time::SystemTime::now()
@@ -3479,7 +3624,7 @@ fn write_gvg_pdf(report: &gvg::GvgReport, dir: &Path) -> Result<PathBuf, String>
         .unwrap_or(0);
     let mut last_err = String::new();
     for attempt in 0..2u32 {
-        let _ = std::fs::remove_file(&pdf);
+        let _ = std::fs::remove_file(pdf);
         let profile = std::env::temp_dir().join(format!(
             "pwwarden-pdf-{}-{stamp}-{attempt}",
             std::process::id()
@@ -3493,7 +3638,7 @@ fn write_gvg_pdf(report: &gvg::GvgReport, dir: &Path) -> Result<PathBuf, String>
             .arg("--no-pdf-header-footer")
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--print-to-pdf={}", pdf.display()))
-            .arg(file_url(&html))
+            .arg(file_url(html))
             .output();
         let status_err = match &out {
             Ok(o) if o.status.success() => String::new(),
@@ -3505,10 +3650,10 @@ fn write_gvg_pdf(report: &gvg::GvgReport, dir: &Path) -> Result<PathBuf, String>
         let started = std::time::Instant::now();
         let mut size = 0u64;
         while started.elapsed() < std::time::Duration::from_secs(25) {
-            size = std::fs::metadata(&pdf).map(|m| m.len()).unwrap_or(0);
+            size = std::fs::metadata(pdf).map(|m| m.len()).unwrap_or(0);
             if size > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(400));
-                let again = std::fs::metadata(&pdf).map(|m| m.len()).unwrap_or(0);
+                let again = std::fs::metadata(pdf).map(|m| m.len()).unwrap_or(0);
                 if again == size {
                     break;
                 }
@@ -3518,7 +3663,7 @@ fn write_gvg_pdf(report: &gvg::GvgReport, dir: &Path) -> Result<PathBuf, String>
         }
         let _ = std::fs::remove_dir_all(&profile);
         if size > 0 {
-            return Ok(pdf);
+            return Ok(());
         }
         last_err = if status_err.is_empty() {
             "браузер не создал PDF".to_string()
@@ -4250,7 +4395,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_structures, save_map_png, save_text_file, gvg_focus, gvg_focus_export, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -4485,6 +4630,21 @@ mod tests {
         std::fs::write(dir.join("разбор.json"), r#"{"error":""}"#).unwrap();
         assert_eq!(recording_error(&dir), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_folder_name_is_safe_and_unique() {
+        assert_eq!(safe_folder_name("13-12-2026 20-13"), "13-12-2026 20-13");
+        assert_eq!(safe_folder_name("a/b:c*?"), "a_b_c__");
+        assert_eq!(safe_folder_name("  ..  "), "присланная");
+        let root = std::env::temp_dir().join(format!(
+            "pw-incoming-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(root.join("имя")).unwrap();
+        assert_eq!(unique_dir(&root, "имя"), root.join("имя (2)"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
