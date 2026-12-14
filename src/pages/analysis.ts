@@ -1717,6 +1717,7 @@ async function drawGvgFocus(
     x.peer.guild,
     num(x.out),
     num(x.inc),
+    x.peer.machine_seconds ? spanDur(x.peer.machine_seconds) : "—",
     "—",
     x.peer.top_skill,
   ]);
@@ -1747,6 +1748,7 @@ async function drawGvgFocus(
              <div class="tile t"><div class="k">Убил</div><div class="v">—</div><div class="s">убийства пока не разбираются</div></div>
              <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
              <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
+             <div class="tile"><div class="k">В осадной машине</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">${f.machine_count ?? 0} раз</div></div>
              <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">—</div><div class="s">пока не разбираются</div></div>
              <div class="tile"><div class="k">Владение катой</div><div class="v">—</div><div class="s">данные не разобраны</div></div>
            </div>
@@ -1781,7 +1783,7 @@ async function drawGvgFocus(
     };
   }
   if (f.id) {
-    mountGrid(pane, "focus-peers", ["Персонаж", "Класс", "Гильдия", "Мой урон", "Его урон", "Убил/умер", "Топ навык"], peerGridRows, {
+    mountGrid(pane, "focus-peers", ["Персонаж", "Класс", "Гильдия", "Мой урон", "Его урон", "В машине", "Убил/умер", "Топ навык"], peerGridRows, {
       onSelect: (i) => {
         const peer = peers[i];
         if (!peer) return;

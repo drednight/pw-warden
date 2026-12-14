@@ -3335,6 +3335,8 @@ pub struct FocusPeer {
     /// Доля в общем уроне направления, %.
     pub share: f64,
     pub top_skill: String,
+    /// Сколько секунд игрок управлял осадной машиной за период.
+    pub machine_seconds: f64,
 }
 
 /// Навык в фокусе: чем били героя или чем бил он.
@@ -3368,6 +3370,9 @@ pub struct GvgFocus {
     pub total_out: u64,
     pub hits_in: u64,
     pub hits_out: u64,
+    /// Время в осадной машине за выбранный период.
+    pub machine_seconds: f64,
+    pub machine_count: u32,
     /// Кто бил героя.
     pub incoming: Vec<FocusPeer>,
     /// Кого бил герой.
@@ -3561,6 +3566,56 @@ pub fn focus(
     out.hits_in = peers[0].values().map(|v| v.0).sum();
     out.hits_out = peers[1].values().map(|v| v.0).sum();
 
+    // Время в осадных машинах: те же окна по 60 секунд, что и в «Строениях».
+    let mut machine_secs: HashMap<u32, f64> = HashMap::new();
+    let mut machine_cnt: HashMap<u32, u32> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT machine,player,time FROM machine_binds
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut cur: HashMap<u32, (u32, f64, f64)> = HashMap::new();
+        let mut spans: Vec<(u32, f64, f64)> = Vec::new();
+        for row in it.flatten() {
+            let (machine, player, time) = row;
+            if !chars.contains_key(&player) {
+                continue;
+            }
+            if let Some(c) = cur.get_mut(&player) {
+                if c.0 == machine && time - c.2 <= 60.0 {
+                    c.2 = time;
+                    continue;
+                }
+            }
+            if let Some(c) = cur.insert(player, (machine, time, time)) {
+                spans.push((player, c.1, c.2));
+            }
+        }
+        for (player, c) in cur {
+            spans.push((player, c.1, c.2));
+        }
+        for (player, start, end) in spans {
+            if !in_period(start, period) {
+                continue;
+            }
+            *machine_secs.entry(player).or_default() += (end - start).max(0.0);
+            *machine_cnt.entry(player).or_default() += 1;
+        }
+    }
+    out.machine_seconds = machine_secs.get(&id).copied().unwrap_or(0.0);
+    out.machine_count = machine_cnt.get(&id).copied().unwrap_or(0);
+
     let make_peers = |map: &HashMap<u32, (u64, u64)>,
                           tops: &HashMap<(u32, u32), u64>,
                           total: u64|
@@ -3588,6 +3643,7 @@ pub fn focus(
                         0.0
                     },
                     top_skill: top,
+                    machine_seconds: machine_secs.get(pid).copied().unwrap_or(0.0),
                 }
             })
             .collect();
@@ -3646,6 +3702,7 @@ pub fn focus(
                 guild,
                 hits,
                 damage,
+                machine_seconds: machine_secs.get(pid).copied().unwrap_or(0.0),
                 ..Default::default()
             }
         })
@@ -3667,6 +3724,11 @@ fn hms(sec: i64) -> String {
         (sec % 3600) / 60,
         sec % 60
     )
+}
+
+fn fmt_secs(sec: f64) -> String {
+    let s = sec.max(0.0).round() as i64;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 /// Выгрузить разбор фокуса: время, игроки, навыки и сводку в Markdown.
@@ -3707,22 +3769,24 @@ pub fn export_focus(
     crate::write_csv(&p, &head(&["время", "секунды", "били его", "бил он", "разница"]), &rows)?;
     files.push(p);
 
-    let mut merged: BTreeMap<u32, (String, String, String, u64, u64)> = BTreeMap::new();
+    let mut merged: BTreeMap<u32, (String, String, String, u64, u64, f64)> = BTreeMap::new();
     for x in &f.outgoing {
         let e = merged
             .entry(x.id)
-            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0, 0.0));
         e.3 += x.damage;
+        e.5 = e.5.max(x.machine_seconds);
     }
     for x in &f.incoming {
         let e = merged
             .entry(x.id)
-            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0, 0.0));
         e.4 += x.damage;
+        e.5 = e.5.max(x.machine_seconds);
     }
     let mut rows = merged
         .into_iter()
-        .map(|(pid, (nick, class, guild, out, inc))| {
+        .map(|(pid, (nick, class, guild, out, inc, machine))| {
             vec![
                 nick,
                 class,
@@ -3731,6 +3795,7 @@ pub fn export_focus(
                 num(out),
                 num(inc),
                 (out as i64 - inc as i64).to_string(),
+                fmt_secs(machine),
             ]
         })
         .collect::<Vec<_>>();
@@ -3740,7 +3805,7 @@ pub fn export_focus(
     let p = out_dir.join("игроки.csv");
     crate::write_csv(
         &p,
-        &head(&["Персонаж", "Класс", "Гильдия", "ID", "Мой урон", "Его урон", "Разница"]),
+        &head(&["Персонаж", "Класс", "Гильдия", "ID", "Мой урон", "Его урон", "Разница", "В машине"]),
         &rows,
     )?;
     files.push(p);
@@ -3769,14 +3834,15 @@ pub fn export_focus(
     );
     let _ = writeln!(
         md,
-        "| Урон по нему | Урон от него | Удары по нему | Удары от него |\n|---:|---:|---:|---:|\n| {} | {} | {} | {} |\n",
+        "| Урон по нему | Урон от него | Удары по нему | Удары от него | В машине |\n|---:|---:|---:|---:|---:|\n| {} | {} | {} | {} | {} |\n",
         num(f.total_in),
         num(f.total_out),
         f.hits_in,
-        f.hits_out
+        f.hits_out,
+        fmt_secs(f.machine_seconds)
     );
     let _ = writeln!(md, "## Игроки\n");
-    let head_ref = ["Персонаж", "Класс", "Гильдия", "ID", "Мой урон", "Его урон", "Разница"];
+    let head_ref = ["Персонаж", "Класс", "Гильдия", "ID", "Мой урон", "Его урон", "Разница", "В машине"];
     let mut top = merged_rows_for_md(&f);
     top.truncate(20);
     md.push_str(&md_table(&head_ref, &top));
@@ -3803,22 +3869,24 @@ pub fn export_focus(
 }
 
 fn merged_rows_for_md(f: &GvgFocus) -> Vec<Vec<String>> {
-    let mut merged: BTreeMap<u32, (String, String, String, u64, u64)> = BTreeMap::new();
+    let mut merged: BTreeMap<u32, (String, String, String, u64, u64, f64)> = BTreeMap::new();
     for x in &f.outgoing {
         let e = merged
             .entry(x.id)
-            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0, 0.0));
         e.3 += x.damage;
+        e.5 = e.5.max(x.machine_seconds);
     }
     for x in &f.incoming {
         let e = merged
             .entry(x.id)
-            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0));
+            .or_insert_with(|| (x.nick.clone(), x.class.clone(), x.guild.clone(), 0, 0, 0.0));
         e.4 += x.damage;
+        e.5 = e.5.max(x.machine_seconds);
     }
     let mut rows = merged
         .into_iter()
-        .map(|(pid, (nick, class, guild, out, inc))| {
+        .map(|(pid, (nick, class, guild, out, inc, machine))| {
             vec![
                 nick,
                 class,
@@ -3827,6 +3895,7 @@ fn merged_rows_for_md(f: &GvgFocus) -> Vec<Vec<String>> {
                 num(out),
                 num(inc),
                 (out as i64 - inc as i64).to_string(),
+                fmt_secs(machine),
             ]
         })
         .collect::<Vec<_>>();

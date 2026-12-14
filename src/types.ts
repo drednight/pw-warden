@@ -122,6 +122,8 @@ export interface FocusPeer {
   damage: number;
   share: number;
   top_skill: string;
+  /** Секунд в осадной машине за период. */
+  machine_seconds?: number;
 }
 
 /** Навык в фокусе ГВГ. */
@@ -175,6 +177,8 @@ export interface GvgFocus {
   total_out: number;
   hits_in: number;
   hits_out: number;
+  machine_seconds?: number;
+  machine_count?: number;
   incoming: FocusPeer[];
   outgoing: FocusPeer[];
   incoming_skills: FocusSkill[];
