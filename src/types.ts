@@ -417,12 +417,19 @@ export interface MachineOwner {
   end: number;
 }
 
+export interface MachineLoss {
+  t: number;
+  side: string;
+  count: number;
+}
+
 export interface StructuresReport {
   series: StructureSeries[];
   machine_hits: MachineHit[];
   attacks: StructureAttackView[];
   usage: MachineUsage[];
   machines: MachineOwner[];
+  losses: MachineLoss[];
   note: string;
 }
 

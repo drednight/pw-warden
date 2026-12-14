@@ -486,12 +486,20 @@ pub struct MachineOwner {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct MachineLoss {
+    pub t: f64,
+    pub side: String,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
     pub machine_hits: Vec<MachineHit>,
     pub attacks: Vec<StructureAttackView>,
     pub usage: Vec<MachineUsage>,
     pub machines: Vec<MachineOwner>,
+    pub losses: Vec<MachineLoss>,
     pub note: String,
 }
 
@@ -927,6 +935,63 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         machines.truncate(500);
     }
 
+    // Уничтожение машин по системному чату. Время чата относительное —
+    // переводим в абсолютное по started_at записи.
+    let mut losses: Vec<MachineLoss> = Vec::new();
+    {
+        let started_at: f64 = conn
+            .query_row(
+                "SELECT started_at FROM sessions WHERE id=?1",
+                params![sid],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .unwrap_or(0.0);
+        let mut stmt = conn
+            .prepare(
+                "SELECT ts,text FROM chat_messages
+                 WHERE session_id=?1 AND text LIKE '%Осадная машина%разрушена%'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut grouped: BTreeMap<(String, i64), (f64, u32)> = BTreeMap::new();
+        for row in rows.flatten() {
+            let (ts, text) = row;
+            let Some(rel) = ts.and_then(|s| s.parse::<f64>().ok()) else {
+                continue;
+            };
+            let t = if rel > 1_000_000_000.0 {
+                rel
+            } else {
+                started_at + rel
+            };
+            if !in_period(t, period) {
+                continue;
+            }
+            let side = if text.contains("атакующих") {
+                "атакующих"
+            } else if text.contains("защитников") {
+                "защитников"
+            } else {
+                continue;
+            };
+            let key = (side.to_string(), (t * 1000.0).round() as i64);
+            let e = grouped.entry(key).or_insert((t, 0));
+            e.1 += 1;
+        }
+        losses = grouped
+            .into_iter()
+            .map(|((side, _), (t, count))| MachineLoss { t, side, count })
+            .collect();
+    }
+    losses.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
     Ok(StructuresReport {
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
@@ -939,6 +1004,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         attacks,
         usage,
         machines,
+        losses,
     })
 }
 
