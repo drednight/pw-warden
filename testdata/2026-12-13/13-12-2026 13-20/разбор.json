@@ -1,7 +1,7 @@
 {
-  "parser_version": "pw-warden-parse 1.0",
+  "parser_version": "pw-warden-parse 1.1",
   "tables": {
-    "appearance_guilds": 14,
+    "appearance_guilds": 28,
     "clan": 193,
     "classes": 93,
     "diplomacy": 52,

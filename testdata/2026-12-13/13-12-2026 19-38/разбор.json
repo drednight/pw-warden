@@ -1,7 +1,7 @@
 {
-  "parser_version": "pw-warden-parse 1.0",
+  "parser_version": "pw-warden-parse 1.1",
   "tables": {
-    "appearance_guilds": 67,
+    "appearance_guilds": 111,
     "card_items": 16,
     "cards": 2,
     "clan": 193,
