@@ -1,5 +1,5 @@
 {
-  "parser_version": "pw-warden-parse 1.1",
+  "parser_version": "pw-warden-parse 1.2",
   "tables": {
     "appearance_guilds": 28,
     "clan": 193,
@@ -14,6 +14,7 @@
   "damage": 0,
   "positions": 2219,
   "structures": 0,
+  "structure_attacks": 3,
   "s2c": {
     "total": 768707,
     "covered": 768707,
