@@ -82,9 +82,6 @@ interface State {
   mapLabels?: boolean;
   mapPlayersOpen?: boolean;
   mapPanelScroll?: number;
-  mapRecorderId?: number;
-  mapCircle?: boolean;
-  mapCircleRadius?: number;
   mapHp?: boolean;
   mapStructures?: StructuresReport;
   mapStructuresKey?: string;
@@ -2065,6 +2062,7 @@ async function drawStructures(
       <div class="hd"><span class="t">Как читать</span></div>
       <div class="bd" style="font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:3px">
         <div><b>График</b> — текущий запас HP строений по времени, а не нанесённый урон. Чем ниже линия, тем сильнее повреждено.</div>
+        <div><b>старт / сейчас / минимум</b> — HP в начале записи, последнее значение и самая низкая точка за период.</div>
         <div><b>Красные / Синие: HP строений</b> — суммарный запас строений стороны. Кристалл входит в это общее значение; отдельной линии кристалла больше нет.</div>
         <div><b>Зелёный пунктир</b> — ориентир 400 кк: момент, когда у строений остаётся 400 кк и открывается кристалл.</div>
         <div><b>Оранжевые полосы</b> — появление и убийство дракона по системному чату.</div>
@@ -2549,6 +2547,8 @@ function drawStructuresCanvas(
   }
   const tMin = view && view[0] < view[1] ? view[0] : all[0];
   const tMax = view && view[0] < view[1] ? view[1] : all[1];
+  const zero = all[0];
+  const total = Math.max(0, all[1] - all[0]);
   const px = (t: number) => padL + ((t - tMin) / (tMax - tMin || 1)) * (W - padL - padR);
   const py = (v: number) => H - padB - (v / vMax) * (H - padT - padB);
   // Сетка.
@@ -2575,11 +2575,15 @@ function drawStructuresCanvas(
     ctx.moveTo(x, padT);
     ctx.lineTo(x, H - padB);
     ctx.stroke();
-    const label = mapClock(t);
+    const label = chartTime(Math.max(0, t - zero));
     ctx.fillStyle = "rgba(214,219,226,.6)";
     ctx.fillText(label, Math.min(W - padR - 24, Math.max(padL + 20, x)), H - 8);
   }
   ctx.textAlign = "start";
+  ctx.font = "10px Segoe UI";
+  ctx.fillStyle = "rgba(214,219,226,.8)";
+  const totalLabel = `длительность ${chartTime(total)}`;
+  ctx.fillText(totalLabel, W - padR - ctx.measureText(totalLabel).width, padT + 12);
   // Промежутки драконов: оранжевые полосы от появления до убийства.
   for (const it of r.intervals) {
     const a = Math.max(tMin, it.spawn ?? it.start);
@@ -2710,7 +2714,6 @@ async function drawMap(
     s.mapPanX = 0;
     s.mapPanY = 0;
     s.mapPanelScroll = 0;
-    s.mapRecorderId = undefined;
     s.mapStructures = undefined;
     s.mapStructuresKey = undefined;
     s.mapQuery = "";
@@ -2718,9 +2721,6 @@ async function drawMap(
     s.mapLabels = true;
   }
   const m = s.mapData;
-  // Кто записывал: сначала «мой ник» из настроек, иначе игрок с максимумом точек.
-  const recorder = m.recorder_id ? m.tracks.find((t) => t.id === m.recorder_id) : undefined;
-  s.mapRecorderId = recorder?.id;
   if (s.mapHp) {
     const skey = `${rec.path}|${period}`;
     if (!s.mapStructures || s.mapStructuresKey !== skey) {
@@ -2833,7 +2833,7 @@ async function drawMap(
         <div><b>Ползунок</b> — срез карты на выбранную секунду; кнопка ▶ проигрывает бой, рядом выбирается скорость.</div>
         <div><b>Приблизить</b> — колесо мыши над картой; тяни мышью, чтобы сдвинуть; двойной клик сбрасывает масштаб.</div>
         <div><b>Галочки игроков</b> — убери лишних, чтобы на карте остались только нужные треки и подписи.</div>
-        <div><b>Стоит на месте</b> — через 15 с метка становится серой, через 40 с исчезает. <b>Круг записи</b> — вокруг записывающего; вышедшие за него метки гаснут через 10 с.</div>
+        <div><b>Стоит на месте</b> — через 15 с метка становится серой, через 40 с исчезает. Ник остаётся до конца записи.</div>
         <div><b>HP строений</b> — полосы HP башен и кристаллов обеих сторон на выбранное время.</div>
         <div><b>A / B / C</b> — дороги; <b>1–4</b> — столбы телепортации. Чёрные стрелки — старт сторон, чёрные круги — респаун драконов.</div>
         <div><b>Только зона ГВГ</b> — точки до входа в локацию и после выхода скрыты, поэтому карта не растягивается на километры.</div>
@@ -2892,19 +2892,6 @@ async function drawMap(
         )
         .join("")}
       <button class="btn sm ${s.mapMachines !== false ? "pri" : ""}" data-map-machines="1" title="Показывать треки осадных машин">Машины: ${s.mapMachines !== false ? "вкл" : "выкл"}</button>
-      <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-circle" ${s.mapCircle ? "checked" : ""}/> круг записи</label>
-      <select id="map-circle-radius" title="Радиус зоны записи" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
-        ${[50, 75, 100, 200, 300, 500]
-          .map((v) => `<option value="${v}" ${(s.mapCircleRadius ?? 100) === v ? "selected" : ""}>${v}</option>`)
-          .join("")}
-      </select>
-      <span class="muted" style="font-size:11px">${
-        recorder
-          ? `записывающий: ${esc(recorder.nick)} · ${recorder.points.length} точек`
-          : m.recorder_nick
-            ? `записывающий: ${esc(m.recorder_nick)} (нет позиций в s2c)`
-            : "в записи нет ник.txt"
-      }</span>
       <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-hp" ${s.mapHp ? "checked" : ""}/> HP строений</label>
       <select id="map-trail" title="Длина следа за игроком" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
         ${[
@@ -2995,7 +2982,6 @@ async function drawMap(
       <span class="k">Запись</span><span class="v">${picked.length > 1 ? `объединённый · ${picked.length}` : esc(rec.name)}</span>
       <span class="k">Точек</span><span class="v">${m.points}</span>
       <span class="k">Игроков</span><span class="v">${visible.length}${guildFilter === "all" ? "" : ` из ${m.players}`}</span>
-      <span class="k">Записывающий</span><span class="v">${recorder ? esc(recorder.nick) : esc(m.recorder_nick || "—")}</span>
       <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
       <span class="k">Машин</span><span class="v">${m.machines.length}</span>
     </div>
@@ -3052,9 +3038,6 @@ async function drawMap(
       panY,
       trail: s.mapTrail ?? "",
       labels: true,
-      recorderId: s.mapRecorderId,
-      circle: s.mapCircle,
-      circleRadius: s.mapCircleRadius ?? 100,
       structures: s.mapStructures,
       showHp: s.mapHp,
     });
@@ -3202,14 +3185,6 @@ async function drawMap(
     zoom = 1;
     panX = 0;
     panY = 0;
-    apply();
-  };
-  pane.querySelector<HTMLInputElement>("#map-circle")!.onchange = (e) => {
-    s.mapCircle = (e.target as HTMLInputElement).checked;
-    apply();
-  };
-  pane.querySelector<HTMLSelectElement>("#map-circle-radius")!.onchange = (e) => {
-    s.mapCircleRadius = Number((e.target as HTMLSelectElement).value) || 100;
     apply();
   };
   pane.querySelector<HTMLInputElement>("#map-hp")!.onchange = (e) => {
@@ -3454,9 +3429,6 @@ interface MapDrawOpts {
   panY?: number;
   trail?: string;
   labels?: boolean;
-  recorderId?: number;
-  circle?: boolean;
-  circleRadius?: number;
   structures?: StructuresReport;
   showHp?: boolean;
 }
@@ -3520,7 +3492,7 @@ function drawMapCanvas(
   const labels = true;
   let labelCount = 0;
   const drawLabel = (x: number, z: number, text: string, color: string) => {
-    if (labelCount >= 70 || /^id /.test(text)) return;
+    if (labelCount >= 250) return;
     if (x < 0 || x > W || z < 0 || z > H) return;
     ctx.font = "11px Segoe UI";
     const tw = ctx.measureText(text).width;
@@ -3532,28 +3504,6 @@ function drawMapCanvas(
   };
   const dot = Math.max(2.2, Math.min(5, 2.2 * Math.sqrt(zoom)));
   const now = cutoff ?? Number.POSITIVE_INFINITY;
-  const recorder = opts.recorderId ? m.tracks.find((t) => t.id === opts.recorderId) : undefined;
-  const recPos = recorder ? pointAt(recorder.points, now) : undefined;
-  const radius = opts.circleRadius ?? 100;
-  const outside = (x: number, z: number) =>
-    !!opts.circle && !!recPos && Math.hypot(x - recPos.x, z - recPos.z) > radius;
-  if (opts.circle && recPos && cutoff != null) {
-    const rx = radius * (iw / spanX) * zoom;
-    const ry = radius * (ih / spanZ) * zoom;
-    ctx.save();
-    ctx.setLineDash([8, 6]);
-    ctx.strokeStyle = "rgba(240,240,245,.6)";
-    ctx.fillStyle = "rgba(240,240,245,.035)";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.ellipse(px(recPos.x), pz(recPos.z), rx, ry, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-    ctx.fillStyle = "rgba(230,232,238,.75)";
-    ctx.font = "11px Segoe UI";
-    ctx.fillText("зона записи", px(recPos.x) + rx + 4, pz(recPos.z));
-  }
   // Треки игроков: фоном. Сначала активные — им и достанутся подписи.
   for (const t of [...m.tracks].sort((a, b) => b.points.length - a.points.length)) {
     if (selected && t.id === selected.id) continue;
@@ -3563,10 +3513,8 @@ function drawMapCanvas(
     if (cur) pts.push([cutoff!, cur.x, cur.z]);
     if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
     const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
-    const out = cur ? outside(cur.x, cur.z) : false;
-    const expiredOutside = out && cutoff != null && cur != null && cutoff - cur.time > 10;
-    const hide = cutoff != null && (still >= 40 || expiredOutside);
-    const grey = still >= 15 || out;
+    const hide = cutoff != null && still >= 40;
+    const grey = still >= 15;
     const color = grey ? "#8a93a0" : guildColor(t.guild);
     ctx.strokeStyle = color + "55";
     ctx.lineWidth = Math.min(3, 0.8 + zoom * 0.35);
@@ -3627,10 +3575,8 @@ function drawMapCanvas(
     if (cur) pts.push([cutoff!, cur.x, cur.z]);
     if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
     const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
-    const out = cur ? outside(cur.x, cur.z) : false;
-    const expiredOutside = out && cutoff != null && cur != null && cutoff - cur.time > 10;
-    const hide = cutoff != null && (still >= 40 || expiredOutside);
-    const grey = still >= 15 || out;
+    const hide = cutoff != null && still >= 40;
+    const grey = still >= 15;
     const color = grey ? "#8a93a0" : guildColor(t.guild);
     ctx.save();
     ctx.setLineDash([6, 4]);
@@ -3682,10 +3628,8 @@ function drawMapCanvas(
       ctx.stroke();
     }
     const still = cutoff == null ? 0 : stillSeconds(cur.points, cutoff);
-    const out = pos ? outside(pos.x, pos.z) : false;
-    const expiredOutside = out && cutoff != null && pos != null && cutoff - pos.time > 10;
-    const hide = cutoff != null && (still >= 40 || expiredOutside);
-    const grey = still >= 15 || out;
+    const hide = cutoff != null && still >= 40;
+    const grey = still >= 15;
     const color = grey ? "#8a93a0" : guildColor(cur.guild);
     const first = pts[0];
     const last = pts[pts.length - 1];
@@ -3722,10 +3666,7 @@ function drawMapCanvas(
       const last = t.points[t.points.length - 1];
       if (!last) continue;
       const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
-      const out = pos ? outside(pos.x, pos.z) : false;
-      const expired = out && cutoff != null && pos != null && cutoff - pos.time > 10;
-      if (still >= 40 || expired) continue;
-      const color = still >= 15 || out ? "#8a93a0" : guildColor(t.guild);
+      const color = still >= 15 ? "#8a93a0" : guildColor(t.guild);
       const label = still >= 15 ? `${t.nick} · стоит` : t.nick;
       drawLabel(px(pos?.x ?? last[1]), pz(pos?.z ?? last[2]), label, color);
     }

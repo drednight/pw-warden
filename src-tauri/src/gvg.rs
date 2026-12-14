@@ -2373,7 +2373,8 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
     });
 
     let mut events: BTreeMap<String, Vec<GvgDragon>> = BTreeMap::new();
-    for (i, mob) in mobs.iter().enumerate() {
+    let mut event_counters: BTreeMap<String, usize> = BTreeMap::new();
+    for (_i, mob) in mobs.iter().enumerate() {
         let rs: Vec<&Hit> = hits
             .iter()
             .filter(|h| h.target == *mob && h.damage <= CAP && !is_nonplayer(h.attacker))
@@ -2651,7 +2652,15 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             .map(|(n, _, _)| n.clone())
             .unwrap_or_else(|| format!("id {killer}"));
 
-        let n = i + 1;
+        let event = msk_event(first);
+        let date = msk_date(first);
+        let n = {
+            let e = event_counters
+                .entry(format!("{event}|{date}"))
+                .or_insert(0);
+            *e += 1;
+            *e
+        };
         let spawn_time = spawn
             .as_ref()
             .and_then(|(off, _)| time_at_offset(&time_pairs, *off))
@@ -2671,8 +2680,8 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             title: format!("Дракон {n} ({name})"),
             name,
             mob: *mob,
-            event: msk_event(first),
-            date: msk_date(first),
+            event,
+            date,
             start: msk_time(first),
             spawn: spawn_time,
             win: win_time,

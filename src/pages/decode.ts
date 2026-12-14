@@ -1,7 +1,7 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
 import { decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
-import { bytes, esc } from "../util";
+import { bytes, esc, mskTime } from "../util";
 
 export async function renderDecode(): Promise<PageResult> {
   const recs = await recordings();
@@ -172,8 +172,12 @@ export async function renderDecode(): Promise<PageResult> {
           return;
         }
         try {
+          const first = recs.find((r) => selected.has(r.path));
+          const date = first?.started ? mskTime(first.started).slice(0, 10) : first?.name || "ГВГ";
+          const name = prompt("Название объединённой записи", `${date} — объединённая`);
+          if (name === null) return;
           log("объединяю отмеченные записи: " + paths.length);
-          const dir = await mergePcaps(paths);
+          const dir = await mergePcaps(paths, undefined, name);
           log("объединённая запись: " + dir);
           log(await decodePcap(`${dir}\\запись.pcap`, dir));
           selected.clear();
@@ -289,8 +293,11 @@ export async function renderDecode(): Promise<PageResult> {
         // Ключи — необязательный второй шаг; отмена оставляет рукопожатия.
         const keys = (await pickFiles(["txt"]))[0];
         try {
+          const stem = (files[0].split(/[\\/]/).pop() || "ГВГ").replace(/\.(pcapng|pcap)$/i, "");
+          const name = prompt("Название объединённой записи", `${stem} — объединённая`);
+          if (name === null) return;
           log("объединяю pcap: " + files.length);
-          const dir = await mergePcaps(files, keys);
+          const dir = await mergePcaps(files, keys, name);
           log("объединённая запись: " + dir);
           log(await decodePcap(`${dir}\\запись.pcap`, dir));
           recs.splice(0, recs.length, ...(await recordings()));

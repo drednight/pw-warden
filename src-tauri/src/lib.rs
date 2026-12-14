@@ -3,7 +3,7 @@
 //! Интерфейс на TypeScript вызывает эти команды через Tauri. Свои данные
 //! лежат в `Данные`, записи — в `Данные\Записи`; PWtool читается только для импорта.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::io::BufWriter;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2334,6 +2334,39 @@ fn merge_parses(
             let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
             av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
         });
+        // Объединённый pcap от нескольких обзерверов содержит одни и те же
+        // события в разных соединениях. Одинаковый удар в пределах секунды
+        // считаем дублем и оставляем только из одного потока.
+        let col = |name: &str| dmg_header.iter().position(|x| x == name);
+        if let (Some(ti), Some(ai), Some(gi), Some(si), Some(di), Some(pi)) = (
+            col("время"),
+            col("атакующий"),
+            col("цель"),
+            col("навык"),
+            col("урон"),
+            col("поток"),
+        ) {
+            let mut seen: HashMap<(i64, String, String, String, String), String> = HashMap::new();
+            dmg_rows.retain(|r| {
+                let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                let stream = r.get(pi).cloned().unwrap_or_default();
+                let k = (
+                    (t * 2.0).round() as i64,
+                    r.get(ai).cloned().unwrap_or_default(),
+                    r.get(gi).cloned().unwrap_or_default(),
+                    r.get(si).cloned().unwrap_or_default(),
+                    r.get(di).cloned().unwrap_or_default(),
+                );
+                match seen.get(&k) {
+                    Some(prev) if prev != &stream => false,
+                    Some(_) => true,
+                    None => {
+                        seen.insert(k, stream);
+                        true
+                    }
+                }
+            });
+        }
         write_csv(&dst.join("damage.csv"), &dmg_header, &dmg_rows)?;
     }
     report.damage = dmg_rows.len();
@@ -3192,7 +3225,11 @@ fn merge_pcap_files(paths: &[String], out: &Path) -> Result<usize, String> {
 
 /// Слить несколько сторонних pcap в одну запись в «Присланные».
 #[tauri::command]
-fn merge_pcaps(paths: Vec<String>, keys: Option<String>) -> Result<String, String> {
+fn merge_pcaps(
+    paths: Vec<String>,
+    keys: Option<String>,
+    name: Option<String>,
+) -> Result<String, String> {
     if paths.len() < 2 {
         return Err("выберите хотя бы два pcap".into());
     }
@@ -3206,7 +3243,10 @@ fn merge_pcaps(paths: Vec<String>, keys: Option<String>) -> Result<String, Strin
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "объединённая".to_string());
-    let name = safe_folder_name(&format!("{stem} объединённая"));
+    let requested = name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("{stem} объединённая"));
+    let name = safe_folder_name(&requested);
     let dir = unique_dir(&root, &name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("запись.pcap");
