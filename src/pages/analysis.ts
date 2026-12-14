@@ -1891,17 +1891,24 @@ async function drawStructures(
         )
         .join("")}
     </div>
-    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Крупные удары по строениям — кто и когда бил машиной:</div>
+    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Удары осадных машин по строениям:</div>
     <div style="margin-top:4px;max-height:220px;overflow:auto">
       ${
-        r.machine_hits.length
-          ? r.machine_hits
+        r.attacks.length
+          ? r.attacks
               .map(
                 (h) =>
-                  `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${num(h.damage)}</span></div>`,
+                  `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${hex(h.structure)}</span></div>`,
               )
               .join("")
-          : `<div class="muted" style="font-size:12px">ударов по строениям не найдено</div>`
+          : r.machine_hits.length
+            ? r.machine_hits
+                .map(
+                  (h) =>
+                    `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${num(h.damage)}</span></div>`,
+                )
+                .join("")
+            : `<div class="muted" style="font-size:12px">ударов по строениям не найдено</div>`
       }
     </div>`;
   insp.innerHTML = `
@@ -1909,7 +1916,7 @@ async function drawStructures(
     <div class="kv">
       <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
       <span class="k">Линий</span><span class="v">${r.series.length}</span>
-      <span class="k">Ударов по строениям</span><span class="v">${r.machine_hits.length}</span>
+      <span class="k">Ударов по строениям</span><span class="v">${r.attacks.length || r.machine_hits.length}</span>
     </div>
     <div style="margin-top:10px">
       ${r.series
@@ -1934,6 +1941,10 @@ async function drawStructures(
       void s.redraw?.();
     };
   });
+}
+
+function hex(n: number): string {
+  return "0x" + n.toString(16);
 }
 
 function fmtHp(v: number): string {

@@ -382,9 +382,19 @@ pub struct MachineHit {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct StructureAttackView {
+    pub t: f64,
+    pub attacker: u32,
+    pub nick: String,
+    pub guild: String,
+    pub structure: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
     pub machine_hits: Vec<MachineHit>,
+    pub attacks: Vec<StructureAttackView>,
     pub note: String,
 }
 
@@ -544,14 +554,65 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
     }
     machine_hits.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     machine_hits.truncate(500);
+
+    let mut attacks = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT attacker,structure,time FROM structure_attacks
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in it.flatten() {
+            let (attacker, structure, time) = row;
+            if !in_period(time, period) {
+                continue;
+            }
+            // Нас интересует только игрок → строение. Служебные пары
+            // «строение → строение» и удары по персонажам отбрасываем.
+            let kind = structure >> 20;
+            if !chars.contains_key(&attacker)
+                || chars.contains_key(&structure)
+                || attacker == structure
+                || !matches!(kind, 0x87f | 0xa7f)
+                || dragon_ids.contains(&structure)
+            {
+                continue;
+            }
+            let (nick, guild_id) = chars
+                .get(&attacker)
+                .cloned()
+                .unwrap_or_else(|| (format!("id {attacker}"), 0));
+            attacks.push(StructureAttackView {
+                t: time,
+                attacker,
+                nick,
+                guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
+                structure,
+            });
+        }
+    }
+    attacks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    attacks.truncate(500);
+
     Ok(StructuresReport {
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
         } else {
-            "HP строений по 0x195xx; крупные удары по не-персонажам — осадные машины.".to_string()
+            "HP строений по 0x195xx; удары машин — по маркеру 22 0b 0a 14 00.".to_string()
         },
         series,
         machine_hits,
+        attacks,
     })
 }
 

@@ -387,9 +387,18 @@ export interface MachineHit {
   damage: number;
 }
 
+export interface StructureAttackView {
+  t: number;
+  attacker: number;
+  nick: string;
+  guild: string;
+  structure: number;
+}
+
 export interface StructuresReport {
   series: StructureSeries[];
   machine_hits: MachineHit[];
+  attacks: StructureAttackView[];
   note: string;
 }
 

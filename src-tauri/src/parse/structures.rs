@@ -6,6 +6,16 @@
 use super::frame::Pkt;
 
 const MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0x0a, 0x01];
+/// Удар машины по строению: WID строения + WID атакующего.
+const ATTACK_MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0x14, 0x00];
+
+#[derive(Clone, Debug)]
+pub struct StructureAttack {
+    pub offset: usize,
+    pub time: Option<f64>,
+    pub structure: u32,
+    pub attacker: u32,
+}
 
 #[derive(Clone, Debug)]
 pub struct StructureValue {
@@ -66,6 +76,50 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureValue> {
             }
         }
         i += MARKER.len();
+    }
+    out
+}
+
+pub fn extract_attacks(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureAttack> {
+    let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
+    sorted.sort_by_key(|p| p.offset);
+    let packet_for = |k: usize| -> Option<&Pkt> {
+        let idx = sorted.partition_point(|p| p.offset <= k);
+        if idx == 0 {
+            return None;
+        }
+        let p = sorted[idx - 1];
+        if p.body <= k && k < p.body + p.len {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<StructureAttack> = Vec::new();
+    let mut i = 0usize;
+    while i + ATTACK_MARKER.len() <= s2c.len() {
+        if s2c[i..i + ATTACK_MARKER.len()] != ATTACK_MARKER {
+            i += 1;
+            continue;
+        }
+        let (Some(structure), Some(attacker)) = (u32_at(s2c, i + 5), u32_at(s2c, i + 9)) else {
+            break;
+        };
+        if structure != 0 && attacker != 0 {
+            let same = out
+                .last()
+                .map(|p| p.structure == structure && p.attacker == attacker)
+                .unwrap_or(false);
+            if !same {
+                out.push(StructureAttack {
+                    offset: i,
+                    time: packet_for(i).and_then(|p| p.ts),
+                    structure,
+                    attacker,
+                });
+            }
+        }
+        i += ATTACK_MARKER.len();
     }
     out
 }
