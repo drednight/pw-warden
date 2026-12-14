@@ -378,8 +378,18 @@ export interface StructureSeries {
   points: StructurePoint[];
 }
 
+export interface MachineHit {
+  t: number;
+  attacker: number;
+  nick: string;
+  guild: string;
+  target: number;
+  damage: number;
+}
+
 export interface StructuresReport {
   series: StructureSeries[];
+  machine_hits: MachineHit[];
   note: string;
 }
 

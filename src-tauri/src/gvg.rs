@@ -372,8 +372,19 @@ pub struct StructureSeries {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct MachineHit {
+    pub t: f64,
+    pub attacker: u32,
+    pub nick: String,
+    pub guild: String,
+    pub target: u32,
+    pub damage: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
+    pub machine_hits: Vec<MachineHit>,
     pub note: String,
 }
 
@@ -444,13 +455,103 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
             })
         })
         .collect::<Vec<_>>();
+
+    // Крупные удары по целям, которых нет среди персонажей: это удары
+    // осадных машин по строениям. Цели-драконы (кап 100 000) исключаем.
+    let mut chars: HashMap<u32, (String, u32)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,nickname,COALESCE(guild_id,0) FROM characters")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u32),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            chars.insert(row.0, row.1);
+        }
+    }
+    let mut guilds: HashMap<u32, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,name FROM guilds")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            guilds.insert(row.0, row.1);
+        }
+    }
+    let mut dragon_ids: HashSet<u32> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT target FROM damage_hits WHERE session_id=?1 AND damage=100000",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| Ok(r.get::<_, i64>(0)? as u32))
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            dragon_ids.insert(row);
+        }
+    }
+    let mut machine_hits = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT attacker,target,damage,time FROM damage_hits
+                 WHERE session_id=?1 AND damage>=1000000 ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, Option<f64>>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in it.flatten() {
+            let (attacker, target, damage, time) = row;
+            let Some(time) = time else { continue };
+            if attacker == 0 || chars.contains_key(&target) || dragon_ids.contains(&target) {
+                continue;
+            }
+            if !in_period(time, period) {
+                continue;
+            }
+            let (nick, guild_id) = chars
+                .get(&attacker)
+                .cloned()
+                .unwrap_or_else(|| (format!("id {attacker}"), 0));
+            machine_hits.push(MachineHit {
+                t: time,
+                attacker,
+                nick,
+                guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
+                target,
+                damage,
+            });
+        }
+    }
+    machine_hits.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    machine_hits.truncate(500);
     Ok(StructuresReport {
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
         } else {
-            "HP строений по глобальным переменным ГВГ 0x195xx.".to_string()
+            "HP строений по 0x195xx; крупные удары по не-персонажам — осадные машины.".to_string()
         },
         series,
+        machine_hits,
     })
 }
 
