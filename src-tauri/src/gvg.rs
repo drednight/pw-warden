@@ -2728,13 +2728,143 @@ pub fn history_many(db: &Db, sessions: &[String]) -> Result<GvgHistory, String> 
 /// Выгрузить разбор ГВГ: сводку по драконам, игроков и Markdown.
 pub fn export(db: &Db, session: &str, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let r = build(db, session)?;
-    export_report(&r, out_dir)
+    let mut files = export_report(&r, out_dir)?;
+    if let Some(p) = export_machines(db, &[session.to_string()], out_dir)? {
+        files.push(p);
+    }
+    Ok(files)
 }
 
 /// Выгрузить объединённый разбор нескольких записей.
 pub fn export_many(db: &Db, sessions: &[String], out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let r = build_many(db, sessions)?;
-    export_report(&r, out_dir)
+    let mut files = export_report(&r, out_dir)?;
+    if let Some(p) = export_machines(db, sessions, out_dir)? {
+        files.push(p);
+    }
+    Ok(files)
+}
+
+/// Кто и когда управлял осадными машинами — по маркеру привязки.
+fn export_machines(
+    db: &Db,
+    sessions: &[String],
+    out_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let conn = db.connection();
+    let mut chars: HashMap<u32, (String, u32)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,nickname,COALESCE(guild_id,0) FROM characters")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u32),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            chars.insert(row.0, row.1);
+        }
+    }
+    let mut guilds: HashMap<u32, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id,name FROM guilds")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            guilds.insert(row.0, row.1);
+        }
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for session in sessions {
+        let sid: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE path=?1",
+                params![session],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(sid) = sid else { continue };
+        let label = Path::new(session)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| session.clone());
+        let mut stmt = conn
+            .prepare(
+                "SELECT machine,player,time FROM machine_binds
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut current: HashMap<u32, (u32, f64, f64)> = HashMap::new();
+        let mut spans: Vec<(u32, u32, f64, f64)> = Vec::new();
+        for row in it.flatten() {
+            let (machine, player, time) = row;
+            if !chars.contains_key(&player) {
+                continue;
+            }
+            if let Some(cur) = current.get_mut(&player) {
+                if cur.0 == machine && time - cur.2 <= 60.0 {
+                    cur.2 = time;
+                    continue;
+                }
+            }
+            if let Some(cur) = current.insert(player, (machine, time, time)) {
+                spans.push((cur.0, player, cur.1, cur.2));
+            }
+        }
+        for (player, cur) in current {
+            spans.push((cur.0, player, cur.1, cur.2));
+        }
+        spans.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        for (machine, player, start, end) in spans {
+            let (nick, guild_id) = chars
+                .get(&player)
+                .cloned()
+                .unwrap_or_else(|| (format!("id {player}"), 0));
+            rows.push(vec![
+                label.clone(),
+                format!("{machine:#x}"),
+                nick,
+                player.to_string(),
+                guilds.get(&guild_id).cloned().unwrap_or_default(),
+                crate::msk_datetime_ms(start),
+                crate::msk_datetime_ms(end),
+                format!("{:.1}", end - start),
+            ]);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let head = vec![
+        "Запись".to_string(),
+        "Машина".to_string(),
+        "Игрок".to_string(),
+        "ID".to_string(),
+        "Клан".to_string(),
+        "Начало".to_string(),
+        "Конец".to_string(),
+        "Секунд".to_string(),
+    ];
+    let path = out_dir.join("ГВГ_машины.csv");
+    crate::write_csv(&path, &head, &rows)?;
+    Ok(Some(path))
 }
 
 fn export_report(r: &GvgReport, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
