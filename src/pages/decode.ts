@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { decodePcap, deleteRecording, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc } from "../util";
 
@@ -17,9 +17,11 @@ export async function renderDecode(): Promise<PageResult> {
         <div class="muted" style="font-size:12px;margin-bottom:8px">
           Запись копируется в <code>Данные\\Записи\\Присланные\\&lt;имя записи&gt;</code> вместе с ключами и расшифровкой.
           Ключи также дописываются в общий <code>ключи\\keys.txt</code>, чтобы работали при повторной расшифровке.
+          Несколько pcap от разных обзерверов можно склеить в одну запись — дубли соединений отсеиваются при разборе.
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn pri" id="add-pcap" title="Выбрать pcap, затем файл ключей (можно отменить)">Добавить запись и ключи…</button>
+          <button class="btn" id="merge-pcap" title="Склеить несколько pcap/pcapng в одну запись для более точной статистики">Объединить pcap…</button>
           <button class="btn" id="add-keys" title="Только дописать ключи в общий файл">Добавить только ключи…</button>
         </div>
       </div></div>
@@ -227,6 +229,25 @@ export async function renderDecode(): Promise<PageResult> {
           } catch (e) {
             log(String(e));
           }
+        }
+      });
+      root.querySelector("#merge-pcap")?.addEventListener("click", async () => {
+        const files = await pickFiles(["pcap", "pcapng"]);
+        if (files.length < 2) {
+          log("для объединения выберите хотя бы два pcap/pcapng");
+          return;
+        }
+        // Ключи — необязательный второй шаг; отмена оставляет рукопожатия.
+        const keys = (await pickFiles(["txt"]))[0];
+        try {
+          log("объединяю pcap: " + files.length);
+          const dir = await mergePcaps(files, keys);
+          log("объединённая запись: " + dir);
+          log(await decodePcap(`${dir}\\запись.pcap`, dir));
+          recs.splice(0, recs.length, ...(await recordings()));
+          drawRecs();
+        } catch (e) {
+          log(String(e));
         }
       });
       root.querySelector("#add-keys")?.addEventListener("click", async () => {

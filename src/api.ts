@@ -676,6 +676,12 @@ export async function importIncomingFolder(dir: string): Promise<string> {
   return invoke<string>("import_incoming_folder", { dir });
 }
 
+/** Слить несколько pcap/pcapng в одну запись в «Присланные». */
+export async function mergePcaps(paths: string[], keys?: string): Promise<string> {
+  if (!inTauri()) throw new Error("объединение pcap доступно только в приложении PW Warden");
+  return invoke<string>("merge_pcaps", { paths, keys: keys ?? null });
+}
+
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */
 export async function stopCapture(): Promise<string | null> {
   if (!inTauri()) return null;

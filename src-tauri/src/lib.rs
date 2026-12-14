@@ -3116,6 +3116,87 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Слить несколько pcap/pcapng в один pcap по времени.
+fn merge_pcap_files(paths: &[String], out: &Path) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("не выбрано ни одного pcap".into());
+    }
+    let mut readers: Vec<(PcapInput, Option<(f64, Vec<u8>)>)> = Vec::new();
+    let mut linktype = None;
+    for path in paths {
+        let mut reader = PcapInput::open(path)?;
+        let lt = reader.linktype();
+        match linktype {
+            None => linktype = Some(lt),
+            Some(expected) if expected != lt => {
+                return Err(format!(
+                    "разные типы кадров в pcap: {expected} и {lt} ({path})"
+                ))
+            }
+            _ => {}
+        }
+        let first = reader.next().map_err(|e| e.to_string())?;
+        readers.push((reader, first));
+    }
+    let Some(linktype) = linktype else {
+        return Err("не удалось определить тип кадров".into());
+    };
+    let mut writer = pwcap::pcapio::PcapWriter::create(&out.display().to_string(), linktype)
+        .map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    loop {
+        let next = readers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, pkt))| pkt.as_ref().map(|(t, _)| (i, *t)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let Some((i, t)) = next else { break };
+        let (_, pkt) = readers[i].1.take().unwrap();
+        writer
+            .write_packet(t, &pkt)
+            .map_err(|e| format!("не удалось записать merged pcap: {e}"))?;
+        written += 1;
+        readers[i].1 = readers[i].0.next().map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    if written == 0 {
+        let _ = std::fs::remove_file(out);
+        return Err("в выбранных pcap нет пакетов".into());
+    }
+    Ok(written)
+}
+
+/// Слить несколько сторонних pcap в одну запись в «Присланные».
+#[tauri::command]
+fn merge_pcaps(paths: Vec<String>, keys: Option<String>) -> Result<String, String> {
+    if paths.len() < 2 {
+        return Err("выберите хотя бы два pcap".into());
+    }
+    let first = Path::new(&paths[0]);
+    if !first.is_file() {
+        return Err(format!("файл не найден: {}", paths[0]));
+    }
+    let root = paths::incoming_root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let stem = first
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "объединённая".to_string());
+    let name = safe_folder_name(&format!("{stem} объединённая"));
+    let dir = unique_dir(&root, &name);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join("запись.pcap");
+    merge_pcap_files(&paths, &out)?;
+    if let Some(k) = keys.filter(|k| !k.trim().is_empty()) {
+        if Path::new(&k).is_file() {
+            std::fs::copy(&k, dir.join("ключи.txt"))
+                .map_err(|e| format!("не удалось скопировать ключи {k}: {e}"))?;
+            import_keys(k)?;
+        }
+    }
+    Ok(dir.display().to_string())
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -4489,7 +4570,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -4739,6 +4820,47 @@ mod tests {
         std::fs::create_dir_all(root.join("имя")).unwrap();
         assert_eq!(unique_dir(&root, "имя"), root.join("имя (2)"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_pcap_files_orders_by_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-merge-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.pcap");
+        let b = dir.join("b.pcap");
+        {
+            let mut w = pwcap::pcapio::PcapWriter::create(&a.display().to_string(), 1).unwrap();
+            w.write_packet(2.0, b"b").unwrap();
+            w.write_packet(4.0, b"d").unwrap();
+            w.flush().unwrap();
+        }
+        {
+            let mut w = pwcap::pcapio::PcapWriter::create(&b.display().to_string(), 1).unwrap();
+            w.write_packet(1.0, b"a").unwrap();
+            w.write_packet(3.0, b"c").unwrap();
+            w.flush().unwrap();
+        }
+        let out = dir.join("out.pcap");
+        let n = merge_pcap_files(
+            &[a.display().to_string(), b.display().to_string()],
+            &out,
+        )
+        .unwrap();
+        assert_eq!(n, 4);
+        let mut reader = PcapInput::open(&out.display().to_string()).unwrap();
+        let mut packets = Vec::new();
+        while let Some((_, data)) = reader.next().unwrap() {
+            packets.push(data);
+        }
+        assert_eq!(
+            packets,
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
