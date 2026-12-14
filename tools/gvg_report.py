@@ -167,6 +167,44 @@ class Book:
             self.icon[i] = ic
         for gid, name in q("select id, name from guilds where name in (?, ?)", (OUR_CLAN, ENEMY_CLAN)):
             self.clan_ids[name] = gid
+        self.guild: dict[int, str] = {}
+        try:
+            for cid, gname in q("select c.id, coalesce(g.name,'') from characters c "
+                                "left join guilds g on g.id=c.guild_id"):
+                self.guild[cid] = gname
+        except sqlite3.OperationalError:
+            pass
+
+    def machines(self):
+        """Владение осадными машинами: пары machine ← player из machine_binds."""
+        if not self.con or self.session is None:
+            return []
+        try:
+            rows = self.con.execute(
+                "select machine, player, time from machine_binds "
+                "where session_id=? and time is not null order by time",
+                (self.session,)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        cur: dict[int, list] = {}
+        spans = []
+        for machine, player, t in rows:
+            if player not in self.nick:
+                continue
+            c = cur.get(player)
+            if c and c[0] == machine and t - c[2] <= 60:
+                c[2] = t
+                continue
+            if c:
+                spans.append((c[0], player, c[1], c[2]))
+            cur[player] = [machine, t, t]
+        for player, c in cur.items():
+            spans.append((c[0], player, c[1], c[2]))
+        spans.sort(key=lambda x: x[2])
+        return [dict(machine=m, player=p, nick=self.nick.get(p, ""),
+                     guild=self.guild.get(p, ""), start=datetime.datetime.fromtimestamp(a, MSK),
+                     end=datetime.datetime.fromtimestamp(b, MSK))
+                for m, p, a, b in spans]
 
     def skill_name(self, k) -> str:
         if k is None or k == "авто":
@@ -416,7 +454,8 @@ def build(rec: Path, db: Path | None, pc_tz, locations: dict[str, str]):
     totals = {c: sum(a["total"] for a in summary[c]) for c in summary}
     summary_dragons = [dict(n=d.n, name=d.name, title=d.title, event=d.event, date=d.date) for d in dragons]
     return dict(rec=rec, dragons=dragons, events=list(events.values()), summary=summary, totals=totals,
-                summary_dragons=summary_dragons, info=info, book=book, tmap=tmap)
+                summary_dragons=summary_dragons, info=info, book=book, tmap=tmap,
+                machines=book.machines())
 
 
 # ---------------------------------------------------------------- текст дракона (формат из задания)
@@ -537,6 +576,14 @@ def write_markdown(R, path: Path):
         for r in ros[clan]:
             rows.append([who_md(r["id"], r["nick"]), r["cls"]] + [fmt(r["by"].get(d["n"], 0)) if r["by"].get(d["n"]) else "—" for d in R["summary_dragons"]] + [r["dragons"], fmt(r["total"])])
         L += [f"### {clan}", "", md_table(head, [[i] + row for i, row in enumerate(rows, 1)]), ""]
+    if R.get("machines"):
+        L += ["## Осадные машины", "", "| Машина | Игрок | Клан | Начало | Конец | Время |", "|---|---|---|---|---|---|"]
+        for m in R["machines"]:
+            sec = max(0, (m["end"] - m["start"]).total_seconds())
+            L.append(f"| 0x{m['machine']:08x} | {who_md(m['player'], m['nick'])} | {m['guild']} | "
+                     f"{m['start'].strftime('%H:%M:%S')} | {m['end'].strftime('%H:%M:%S')} | "
+                     f"{int(sec // 60)}:{int(sec % 60):02d} |")
+        L += ["", "Время — по пакету привязки игрока к осадной машине.", ""]
     L += ["## Примечания", ""] + [f"- {n}" for n in NOTES] + [""]
     path.write_text("\n".join(L), encoding="utf-8")
 
@@ -575,6 +622,13 @@ def write_tables(R, out: Path) -> list[Path]:
                         + [r["by"].get(d["n"], 0) for d in R["summary_dragons"]]
                         + [r["dragons"], r["total"]])
     write_csv(p, head, rows); files.append(p)
+    if R.get("machines"):
+        p = out / "ГВГ_машины.csv"
+        write_csv(p, ["Запись", "Машина", "Игрок", "ID", "Клан", "Начало", "Конец", "Секунд"],
+                  [[R["rec"].name, f"0x{m['machine']:08x}", m["nick"] or f"id {m['player']}", m["player"], m["guild"],
+                    m["start"].strftime("%H:%M:%S"), m["end"].strftime("%H:%M:%S"),
+                    f"{(m['end'] - m['start']).total_seconds():.1f}"] for m in R["machines"]])
+        files.append(p)
     return files
 
 
@@ -897,6 +951,16 @@ def write_pdf(R, path: Path, icons_dir: Path | None) -> None:
             rows.append([f"ГВГ {d.event}", d.title, (d.spawn or d.first).strftime("%H:%M:%S"), d.last_hit.strftime("%H:%M:%S"), f"{(d.last_hit - d.first).total_seconds():.1f}", fmt(len(d.hits)), fmt(d.total), len(d.rows),
                          Paragraph(who(d.killer, info(d.killer)[0]), SMALL)])
     story.append(table(rows, [22 * mm, 56 * mm, 24 * mm, 22 * mm, 18 * mm, 20 * mm, 36 * mm, 18 * mm, 57 * mm], align_right=(4, 5, 6, 7)))
+    if R.get("machines"):
+        story += [Spacer(1, 12), Paragraph("Осадные машины", H1), Spacer(1, 6)]
+        rows = [["Машина", "Игрок", "Клан", "Начало", "Конец", "Время"]]
+        for m in R["machines"][:40]:
+            sec = max(0, (m["end"] - m["start"]).total_seconds())
+            rows.append([f"0x{m['machine']:08x}", Paragraph(who(m["player"], m["nick"]), SMALL),
+                         m["guild"], m["start"].strftime("%H:%M:%S"), m["end"].strftime("%H:%M:%S"),
+                         f"{int(sec // 60)}:{int(sec % 60):02d}"])
+        story.append(table(rows, [28 * mm, 65 * mm, 32 * mm, 26 * mm, 26 * mm, 22 * mm], align_right=(5,)))
+        story += [Spacer(1, 4), Paragraph("Время — по пакету привязки игрока к осадной машине.", SMALL)]
     story += [Spacer(1, 12), Paragraph("Примечания", H1), Spacer(1, 6)] + [x for n_ in NOTES for x in (Paragraph("•&nbsp;&nbsp;" + esc(n_), P), Spacer(1, 3))]
     doc.build(story)
     for f in tmp:

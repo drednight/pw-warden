@@ -174,6 +174,53 @@ def _load(con, sid: int, ref_db: Path | None):
     return book, hits_all, spawns, wins, locs, players, tmap
 
 
+def load_machines(con, sid, book):
+    """Владение осадными машинами из machine_binds: пары machine ← player."""
+    try:
+        rows = con.execute(
+            "select machine,player,time from machine_binds "
+            "where session_id=? and time is not null order by time",
+            (sid,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    guild = {}
+    try:
+        for cid, gname in con.execute(
+            "select c.id, coalesce(g.name,'') from characters c "
+            "left join guilds g on g.id=c.guild_id"
+        ):
+            guild[cid] = gname or ""
+    except sqlite3.Error:
+        pass
+    cur = {}
+    spans = []
+    for machine, player, t in rows:
+        if player not in book.nick:
+            continue
+        c = cur.get(player)
+        if c and c[0] == machine and t - c[2] <= 60:
+            c[2] = t
+            continue
+        if c:
+            spans.append((c[0], player, c[1], c[2]))
+        cur[player] = [machine, t, t]
+    for player, c in cur.items():
+        spans.append((c[0], player, c[1], c[2]))
+    spans.sort(key=lambda x: x[2])
+    return [
+        dict(
+            machine=m,
+            player=p,
+            nick=book.nick.get(p, ""),
+            guild=guild.get(p, ""),
+            start=datetime.datetime.fromtimestamp(a, MSK),
+            end=datetime.datetime.fromtimestamp(b, MSK),
+        )
+        for m, p, a, b in spans
+    ]
+
+
 def build_from_db(db_path: Path, session_path: str, ref_db: Path | None = None):
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     row = con.execute(
@@ -362,6 +409,7 @@ def build_from_db(db_path: Path, session_path: str, ref_db: Path | None = None):
         info=info,
         book=book,
         tmap=tmap,
+        machines=load_machines(con, sid, book),
     )
 
 
