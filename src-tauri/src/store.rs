@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -193,6 +193,14 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
     if version < 9 {
         // Таблица structure_hp создаётся идемпотентно в основной схеме.
         version = 9;
+    }
+    if version < 10 {
+        // Таблица structure_targets создаётся идемпотентно в основной схеме.
+        version = 10;
+    }
+    if version < 11 {
+        // Таблица machine_binds создаётся идемпотентно в основной схеме.
+        version = 11;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -558,6 +566,24 @@ impl Db {
                     packet_offset INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS structure_hp_session ON structure_hp(session_id, structure, time);
+                 CREATE TABLE IF NOT EXISTS structure_targets (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    player INTEGER NOT NULL,
+                    target INTEGER NOT NULL,
+                    time REAL,
+                    packet_offset INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS structure_targets_session ON structure_targets(session_id, player, time);
+                 CREATE TABLE IF NOT EXISTS machine_binds (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    machine INTEGER NOT NULL,
+                    player INTEGER NOT NULL,
+                    time REAL,
+                    packet_offset INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS machine_binds_session ON machine_binds(session_id, player, time);
                  CREATE TABLE IF NOT EXISTS card_items (
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     character_id INTEGER NOT NULL,
@@ -717,6 +743,8 @@ impl Db {
                  DELETE FROM structures;
                  DELETE FROM structure_attacks;
                  DELETE FROM structure_hp;
+                 DELETE FROM structure_targets;
+                 DELETE FROM machine_binds;
                  DELETE FROM character_names;
                  DELETE FROM guild_names;
                  DELETE FROM characters;
@@ -1106,6 +1134,8 @@ impl Db {
             "structures",
             "structure_attacks",
             "structure_hp",
+            "structure_targets",
+            "machine_binds",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), params![sid])
                 .map_err(|e| e.to_string())?;
@@ -1451,6 +1481,66 @@ impl Db {
                     sid,
                     structure,
                     text(r, col(&h, "HP")).parse::<i64>().unwrap_or(0),
+                    text(r, col(&h, "время")).parse::<f64>().ok(),
+                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("structure_targets.csv")) {
+            let parse_hex = |s: &str| {
+                s.trim()
+                    .strip_prefix("0x")
+                    .and_then(|x| i64::from_str_radix(x, 16).ok())
+                    .unwrap_or(0)
+            };
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO structure_targets(session_id,player,target,time,packet_offset)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                let player = parse_hex(&text(r, col(&h, "игрок")));
+                let target = parse_hex(&text(r, col(&h, "цель")));
+                if player == 0 || target == 0 {
+                    continue;
+                }
+                stmt.execute(params![
+                    sid,
+                    player,
+                    target,
+                    text(r, col(&h, "время")).parse::<f64>().ok(),
+                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("machine_binds.csv")) {
+            let parse_hex = |s: &str| {
+                s.trim()
+                    .strip_prefix("0x")
+                    .and_then(|x| i64::from_str_radix(x, 16).ok())
+                    .unwrap_or(0)
+            };
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO machine_binds(session_id,machine,player,time,packet_offset)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                let machine = parse_hex(&text(r, col(&h, "машина")));
+                let player = parse_hex(&text(r, col(&h, "игрок")));
+                if machine == 0 || player == 0 {
+                    continue;
+                }
+                stmt.execute(params![
+                    sid,
+                    machine,
+                    player,
                     text(r, col(&h, "время")).parse::<f64>().ok(),
                     text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
                 ])
@@ -3352,6 +3442,8 @@ mod tests {
             ("structures", "SELECT count(*) FROM structures"),
             ("structure_attacks", "SELECT count(*) FROM structure_attacks"),
             ("structure_hp", "SELECT count(*) FROM structure_hp"),
+            ("structure_targets", "SELECT count(*) FROM structure_targets"),
+            ("machine_binds", "SELECT count(*) FROM machine_binds"),
             ("observations", "SELECT count(*) FROM observations"),
             ("membership", "SELECT count(*) FROM guild_membership"),
             ("membership_seen", "SELECT coalesce(sum(length(seen_at)),0) FROM guild_membership"),

@@ -397,10 +397,32 @@ export interface StructureAttackView {
   kind: string;
 }
 
+export interface MachineUsage {
+  player: number;
+  nick: string;
+  guild: string;
+  start: number;
+  end: number;
+  target: number;
+  kind: string;
+  max_hp: number;
+}
+
+export interface MachineOwner {
+  machine: number;
+  player: number;
+  nick: string;
+  guild: string;
+  start: number;
+  end: number;
+}
+
 export interface StructuresReport {
   series: StructureSeries[];
   machine_hits: MachineHit[];
   attacks: StructureAttackView[];
+  usage: MachineUsage[];
+  machines: MachineOwner[];
   note: string;
 }
 

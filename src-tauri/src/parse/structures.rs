@@ -10,6 +10,10 @@ const MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0x0a, 0x01];
 const ATTACK_MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0x14, 0x00];
 /// Текущее HP конкретного строения: WID + HP.
 const HP_MARKER: [u8; 5] = [0x22, 0x1b, 0x1a, 0x21, 0x00];
+/// Текущая цель игрока: игрок + цель. Если цель — строение, игрок в машине.
+const TARGET_MARKER: [u8; 5] = [0x22, 0x12, 0x11, 0x55, 0x00];
+/// Привязка игрока к осадной машине: WID машины + WID игрока.
+const BIND_MARKER: [u8; 5] = [0x22, 0x0b, 0x0a, 0xf4, 0x00];
 
 #[derive(Clone, Debug)]
 pub struct StructureAttack {
@@ -25,6 +29,22 @@ pub struct StructureHp {
     pub time: Option<f64>,
     pub structure: u32,
     pub hp: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructureTarget {
+    pub offset: usize,
+    pub time: Option<f64>,
+    pub player: u32,
+    pub target: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct MachineBind {
+    pub offset: usize,
+    pub time: Option<f64>,
+    pub machine: u32,
+    pub player: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +154,94 @@ pub fn extract_attacks(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureAttack> {
     out
 }
 
+pub fn extract_targets(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureTarget> {
+    let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
+    sorted.sort_by_key(|p| p.offset);
+    let packet_for = |k: usize| -> Option<&Pkt> {
+        let idx = sorted.partition_point(|p| p.offset <= k);
+        if idx == 0 {
+            return None;
+        }
+        let p = sorted[idx - 1];
+        if p.body <= k && k < p.body + p.len {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<StructureTarget> = Vec::new();
+    let mut i = 0usize;
+    while i + TARGET_MARKER.len() <= s2c.len() {
+        if s2c[i..i + TARGET_MARKER.len()] != TARGET_MARKER {
+            i += 1;
+            continue;
+        }
+        let (Some(player), Some(target)) = (u32_at(s2c, i + 5), u32_at(s2c, i + 9)) else {
+            break;
+        };
+        if player != 0 && target != 0 && player != target {
+            let same = out
+                .last()
+                .map(|p| p.player == player && p.target == target)
+                .unwrap_or(false);
+            if !same {
+                out.push(StructureTarget {
+                    offset: i,
+                    time: packet_for(i).and_then(|p| p.ts),
+                    player,
+                    target,
+                });
+            }
+        }
+        i += TARGET_MARKER.len();
+    }
+    out
+}
+
+pub fn extract_machine_binds(s2c: &[u8], packets: &[Pkt]) -> Vec<MachineBind> {
+    let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
+    sorted.sort_by_key(|p| p.offset);
+    let packet_for = |k: usize| -> Option<&Pkt> {
+        let idx = sorted.partition_point(|p| p.offset <= k);
+        if idx == 0 {
+            return None;
+        }
+        let p = sorted[idx - 1];
+        if p.body <= k && k < p.body + p.len {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<MachineBind> = Vec::new();
+    let mut i = 0usize;
+    while i + BIND_MARKER.len() <= s2c.len() {
+        if s2c[i..i + BIND_MARKER.len()] != BIND_MARKER {
+            i += 1;
+            continue;
+        }
+        let (Some(machine), Some(player)) = (u32_at(s2c, i + 5), u32_at(s2c, i + 9)) else {
+            break;
+        };
+        if machine != 0 && player != 0 {
+            let same = out
+                .last()
+                .map(|p| p.machine == machine && p.player == player)
+                .unwrap_or(false);
+            if !same {
+                out.push(MachineBind {
+                    offset: i,
+                    time: packet_for(i).and_then(|p| p.ts),
+                    machine,
+                    player,
+                });
+            }
+        }
+        i += BIND_MARKER.len();
+    }
+    out
+}
+
 pub fn extract_hp(s2c: &[u8], packets: &[Pkt]) -> Vec<StructureHp> {
     let mut sorted: Vec<&Pkt> = packets.iter().filter(|p| p.depth == 0).collect();
     sorted.sort_by_key(|p| p.offset);
@@ -192,5 +300,17 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].key, 0x1955f);
         assert_eq!(out[0].value, 737000000);
+    }
+
+    #[test]
+    fn reads_machine_bind() {
+        let mut b = vec![0u8; 24];
+        b[2..7].copy_from_slice(&BIND_MARKER);
+        b[7..11].copy_from_slice(&0x87f052e6u32.to_le_bytes());
+        b[11..15].copy_from_slice(&154684736u32.to_le_bytes());
+        let out = extract_machine_binds(&b, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].machine, 0x87f052e6);
+        assert_eq!(out[0].player, 154684736);
     }
 }

@@ -393,10 +393,34 @@ pub struct StructureAttackView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct MachineUsage {
+    pub player: u32,
+    pub nick: String,
+    pub guild: String,
+    pub start: f64,
+    pub end: f64,
+    pub target: u32,
+    pub kind: String,
+    pub max_hp: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MachineOwner {
+    pub machine: u32,
+    pub player: u32,
+    pub nick: String,
+    pub guild: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
     pub machine_hits: Vec<MachineHit>,
     pub attacks: Vec<StructureAttackView>,
+    pub usage: Vec<MachineUsage>,
+    pub machines: Vec<MachineOwner>,
     pub note: String,
 }
 
@@ -635,17 +659,215 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         }
     }
     attacks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Время «в машине»: цель игрока — строение. Соседние записи с той же
+    // целью в пределах 30 секунд считаем одним непрерывным использованием.
+    let mut usage = Vec::new();
+    {
+        let kind_of = |target: u32| -> Option<(u64, &'static str)> {
+            let in_hp = max_hp.get(&target).copied();
+            let looks_structure = matches!(target >> 20, 0x87f | 0xa7f)
+                && !chars.contains_key(&target)
+                && !dragon_ids.contains(&target);
+            if in_hp.is_none() && !looks_structure {
+                return None;
+            }
+            let hp = in_hp.unwrap_or(0);
+            let kind = if hp >= 300_000_000 {
+                "кристалл"
+            } else if hp >= 50_000_000 {
+                "башня"
+            } else {
+                "строение"
+            };
+            Some((hp, kind))
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT player,target,time FROM structure_targets
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        struct Cur {
+            target: u32,
+            hp: u64,
+            kind: &'static str,
+            start: f64,
+            end: f64,
+        }
+        let mut current: HashMap<u32, Cur> = HashMap::new();
+        let mut push = |player: u32, cur: &Cur, out: &mut Vec<(u32, MachineUsage)>| {
+            let (nick, guild_id) = chars
+                .get(&player)
+                .cloned()
+                .unwrap_or_else(|| (format!("id {player}"), 0));
+            out.push((
+                player,
+                MachineUsage {
+                    player,
+                    nick,
+                    guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
+                    start: cur.start,
+                    end: cur.end,
+                    target: cur.target,
+                    kind: cur.kind.to_string(),
+                    max_hp: cur.hp,
+                },
+            ));
+        };
+        let mut done: Vec<(u32, MachineUsage)> = Vec::new();
+        for row in rows.flatten() {
+            let (player, target, time) = row;
+            if !chars.contains_key(&player) {
+                continue;
+            }
+            let Some((hp, kind)) = kind_of(target) else {
+                if let Some(cur) = current.remove(&player) {
+                    if in_period(cur.start, period) {
+                        push(player, &cur, &mut done);
+                    }
+                }
+                continue;
+            };
+            if let Some(cur) = current.get_mut(&player) {
+                if cur.target == target && time - cur.end <= 30.0 {
+                    cur.end = time;
+                    continue;
+                }
+            }
+            if let Some(cur) = current.insert(
+                player,
+                Cur {
+                    target,
+                    hp,
+                    kind,
+                    start: time,
+                    end: time,
+                },
+            ) {
+                if in_period(cur.start, period) {
+                    push(player, &cur, &mut done);
+                }
+            }
+        }
+        for (player, cur) in current {
+            if in_period(cur.start, period) {
+                push(player, &cur, &mut done);
+            }
+        }
+        usage = done.into_iter().map(|(_, u)| u).collect();
+        // Удар машиной подтверждает, что игрок был в ней: продлеваем
+        // ближайшее окно до времени удара.
+        for u in usage.iter_mut() {
+            let mut end = u.end;
+            for a in attacks.iter() {
+                if a.attacker == u.player
+                    && a.t >= u.start - 120.0
+                    && a.t <= end + 120.0
+                {
+                    end = end.max(a.t);
+                }
+            }
+            u.end = end;
+        }
+        usage.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        usage.truncate(500);
+    }
+
     attacks.truncate(500);
+
+    // Владение машиной: прямой маркер «WID машины + WID игрока».
+    let mut machines = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT machine,player,time FROM machine_binds
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        struct Cur {
+            machine: u32,
+            start: f64,
+            end: f64,
+        }
+        let mut current: HashMap<u32, Cur> = HashMap::new();
+        let mut spans: Vec<(u32, u32, f64, f64)> = Vec::new();
+        for row in rows.flatten() {
+            let (machine, player, time) = row;
+            if !chars.contains_key(&player) {
+                continue;
+            }
+            if let Some(cur) = current.get_mut(&player) {
+                if cur.machine == machine && time - cur.end <= 60.0 {
+                    cur.end = time;
+                    continue;
+                }
+            }
+            if let Some(cur) = current.insert(
+                player,
+                Cur {
+                    machine,
+                    start: time,
+                    end: time,
+                },
+            ) {
+                spans.push((cur.machine, player, cur.start, cur.end));
+            }
+        }
+        for (player, cur) in current {
+            spans.push((cur.machine, player, cur.start, cur.end));
+        }
+        for (machine, player, start, end) in spans {
+            if !in_period(start, period) {
+                continue;
+            }
+            let (nick, guild_id) = chars
+                .get(&player)
+                .cloned()
+                .unwrap_or_else(|| (format!("id {player}"), 0));
+            machines.push(MachineOwner {
+                machine,
+                player,
+                nick,
+                guild: guilds.get(&guild_id).cloned().unwrap_or_default(),
+                start,
+                end,
+            });
+        }
+        machines.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        machines.truncate(500);
+    }
 
     Ok(StructuresReport {
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
         } else {
-            "HP строений по 0x195xx; удары машин — по маркеру 22 0b 0a 14 00.".to_string()
+            "HP строений по 0x195xx; машины — по маркеру 22 0b 0a f4 00, удары — 22 0b 0a 14 00."
+                .to_string()
         },
         series,
         machine_hits,
         attacks,
+        usage,
+        machines,
     })
 }
 

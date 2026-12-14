@@ -1891,6 +1891,14 @@ async function drawStructures(
         )
         .join("")}
     </div>
+    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Осадные машины — кто управлял:</div>
+    <div style="margin-top:4px;max-height:220px;overflow:auto">
+      ${machineRows(r)}
+    </div>
+    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Игроки, державшие строение целью (косвенный признак):</div>
+    <div style="margin-top:4px;max-height:200px;overflow:auto">
+      ${machineUsageRows(r)}
+    </div>
     <div style="margin-top:12px;font-size:12px;color:var(--muted)">Удары осадных машин по строениям:</div>
     <div style="margin-top:4px;max-height:220px;overflow:auto">
       ${
@@ -1917,6 +1925,7 @@ async function drawStructures(
       <span class="k">Запись</span><span class="v">${esc(rec.name)}</span>
       <span class="k">Линий</span><span class="v">${r.series.length}</span>
       <span class="k">Ударов по строениям</span><span class="v">${r.attacks.length || r.machine_hits.length}</span>
+      <span class="k">Игроков в машинах</span><span class="v">${new Set(r.machines.map((u) => u.player)).size || new Set(r.usage.map((u) => u.player)).size}</span>
     </div>
     <div style="margin-top:10px">
       ${r.series
@@ -1949,6 +1958,53 @@ function hex(n: number): string {
 
 function fmtHp(v: number): string {
   return v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)} млн` : String(v);
+}
+
+function spanDur(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  return m ? `${m} мин ${s % 60} с` : `${s} с`;
+}
+
+function machineRows(r: StructuresReport): string {
+  if (!r.machines.length) {
+    return `<div class="muted" style="font-size:12px">привязок к машинам не найдено</div>`;
+  }
+  return r.machines
+    .slice(0, 80)
+    .map(
+      (u) =>
+        `<div class="file"><span>⚙</span><span class="nm">${mapClock(u.start)}–${mapClock(u.end)} · ${esc(u.nick)}${u.guild ? ` · ${esc(u.guild)}` : ""}</span><span class="sz">${hex(u.machine)} · ${spanDur(u.end - u.start)}</span></div>`,
+    )
+    .join("");
+}
+
+function machineUsageRows(r: StructuresReport): string {
+  if (!r.usage.length) {
+    return `<div class="muted" style="font-size:12px">целей-строений у игроков не найдено</div>`;
+  }
+  const by = new Map<number, { nick: string; guild: string; total: number; count: number; first: number; last: number; kind: string }>();
+  for (const u of r.usage) {
+    const d = Math.max(0, u.end - u.start);
+    const cur = by.get(u.player);
+    if (cur) {
+      cur.total += d;
+      cur.count += 1;
+      cur.first = Math.min(cur.first, u.start);
+      cur.last = Math.max(cur.last, u.end);
+      if (u.end >= cur.last) cur.kind = u.kind;
+    } else {
+      by.set(u.player, { nick: u.nick, guild: u.guild, total: d, count: 1, first: u.start, last: u.end, kind: u.kind });
+    }
+  }
+  return [...by.values()]
+    .sort((a, b) => b.total - a.total)
+    .slice(0, 40)
+    .map(
+      (u) =>
+        `<div class="file"><span>⚙</span><span class="nm">${esc(u.nick)}${u.guild ? ` · ${esc(u.guild)}` : ""} → ${esc(u.kind)}</span><span class="sz">${spanDur(u.total)}${u.count > 1 ? ` · ${u.count}×` : ""}</span></div>`,
+    )
+    .join("");
 }
 
 function drawStructuresCanvas(canvas: HTMLCanvasElement, r: StructuresReport): void {

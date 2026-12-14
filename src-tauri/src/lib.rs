@@ -2428,6 +2428,62 @@ fn merge_parses(
     }
     report.structure_hp = sh_rows.len();
 
+    let mut stg_header: Vec<String> = Vec::new();
+    let mut stg_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("structure_targets.csv")) {
+            if stg_header.is_empty() {
+                stg_header = h;
+                stg_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            stg_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !stg_rows.is_empty() {
+        let key = stg_header.iter().position(|x| x == "время").unwrap_or(0);
+        stg_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        write_csv(&dst.join("structure_targets.csv"), &stg_header, &stg_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("structure_targets.csv"));
+    }
+    report.structure_targets = stg_rows.len();
+
+    let mut mb_header: Vec<String> = Vec::new();
+    let mut mb_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("machine_binds.csv")) {
+            if mb_header.is_empty() {
+                mb_header = h;
+                mb_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            mb_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !mb_rows.is_empty() {
+        let key = mb_header.iter().position(|x| x == "время").unwrap_or(0);
+        mb_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        write_csv(&dst.join("machine_binds.csv"), &mb_header, &mb_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("machine_binds.csv"));
+    }
+    report.machine_binds = mb_rows.len();
+
     // Покрытие и отчёт.
     for (_, r) in reports {
         report.s2c.total += r.s2c.total;
