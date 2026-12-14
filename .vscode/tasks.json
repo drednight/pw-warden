@@ -49,6 +49,13 @@
       "problemMatcher": ["$rustc"]
     },
     {
+      "label": "PW Warden: опубликовать записи",
+      "detail": "собрать pcap + ключи из всех записей в Данные/Записи/Мои",
+      "type": "shell",
+      "command": "python tools\\publish_recordings.py",
+      "problemMatcher": []
+    },
+    {
       "label": "Recorder: собрать установщик",
       "detail": "tauri build в recorder/",
       "type": "shell",

@@ -1,2 +1,4 @@
 testdata/**/*.pcap filter=lfs diff=lfs merge=lfs -text
 testdata/**/*.bin filter=lfs diff=lfs merge=lfs -text
+Данные/Записи/Мои/**/*.pcap filter=lfs diff=lfs merge=lfs -text
+Данные/Записи/Мои/**/*.pcapng filter=lfs diff=lfs merge=lfs -text
