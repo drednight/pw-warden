@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgCoverageUnion, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -271,7 +271,7 @@ export async function gvgReport(session: string): Promise<GvgReport> {
 
 /** История HP башен и кристаллов. */
 export async function gvgStructures(session: string, period?: string): Promise<StructuresReport> {
-  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
+  if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null });
 }
 
@@ -280,16 +280,24 @@ export async function gvgStructuresMany(
   sessions: string[],
   period?: string,
 ): Promise<StructuresReport> {
-  if (!inTauri()) return { series: [], machine_hits: [], attacks: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
+  if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null });
+}
+
+/** Лог смертей игроков по записям (период: пусто, 20:00 или 22:00). */
+export async function gvgDeaths(sessions: string[], period?: string): Promise<GvgDeaths> {
+  if (!inTauri()) {
+    return { session: sessions.join(" | "), period: period ?? "", note: "лог смертей доступен только в приложении PW Warden", periods: [], deaths: [], players: [], clan_stats: [], other_kills: 0, classes: [], clans: [] };
+  }
+  return invoke<GvgDeaths>("gvg_deaths", { sessions, period: period ?? null });
 }
 
 /** Карта ГВГ по позициям X/Z. */
 export async function gvgMap(session: string, period?: string): Promise<GvgMap> {
   if (!inTauri()) {
     return {
-      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], intervals: [],
-      recorder_id: null, recorder_nick: "",
+      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
+      recorder_id: null, recorder_nick: "", self_tracks: [], observers: [],
       players: 0, points: 0, periods: [], note: "карта доступна только в приложении PW Warden",
     };
   }
@@ -300,8 +308,8 @@ export async function gvgMap(session: string, period?: string): Promise<GvgMap> 
 export async function gvgMapMany(sessions: string[], period?: string): Promise<GvgMap> {
   if (!inTauri()) {
     return {
-      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], intervals: [],
-      recorder_id: null, recorder_nick: "",
+      min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
+      recorder_id: null, recorder_nick: "", self_tracks: [], observers: [],
       players: 0, points: 0, periods: [], note: "карта доступна только в приложении PW Warden",
     };
   }
@@ -345,6 +353,30 @@ export async function gvgPlayersMany(
 ): Promise<PlayersReport> {
   if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
   return invoke<PlayersReport>("gvg_players_many", { sessions, period: period ?? null });
+}
+
+/** Кто держал персонажа в ассисте (выделял целью) в записи. */
+export async function gvgAssist(session: string, query: string): Promise<GvgAssist> {
+  if (!inTauri()) {
+    return {
+      session,
+      query,
+      note: "ассист доступен только в приложении PW Warden",
+      players: [],
+      candidates: [],
+      id: 0,
+      nick: "",
+      class: "",
+      clan: "",
+      records: 0,
+      first_time: "",
+      last_time: "",
+      entries: [],
+      classes: [],
+      clans: [],
+    };
+  }
+  return invoke<GvgAssist>("gvg_assist", { session, query });
 }
 
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
@@ -425,6 +457,12 @@ export interface PdfCheck {
 export async function gvgPdf(session: string): Promise<PdfResult> {
   if (!inTauri()) throw new Error("PDF доступен только в приложении PW Warden");
   return invoke<PdfResult>("gvg_pdf", { session });
+}
+
+/** Полный PDF по ГВГ за период (`20:00`/`22:00`): драконы, смерти, машины. */
+export async function gvgPeriodPdf(sessions: string[], period: string): Promise<PdfResult> {
+  if (!inTauri()) throw new Error("PDF доступен только в приложении PW Warden");
+  return invoke<PdfResult>("gvg_period_pdf", { sessions, period });
 }
 
 /** Проверить, готов ли точный PDF: Python и пакеты. */

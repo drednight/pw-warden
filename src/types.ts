@@ -194,6 +194,8 @@ export interface GvgFocus {
   period?: string;
   total_in: number;
   total_out: number;
+  kills?: number;
+  deaths?: number;
   hits_in: number;
   hits_out: number;
   machine_seconds?: number;
@@ -206,6 +208,47 @@ export interface GvgFocus {
   players: FocusPeer[];
   periods: string[];
   note: string;
+}
+
+/** Кандидат при поиске персонажа для ассиста. */
+export interface GvgAssistCandidate {
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  records: number;
+}
+
+/** Кто держал персонажа в ассисте. */
+export interface GvgAssistEntry {
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  records: number;
+  first?: number;
+  last?: number;
+  first_time: string;
+  last_time: string;
+  share: number;
+}
+
+export interface GvgAssist {
+  session: string;
+  query: string;
+  note: string;
+  players: GvgAssistCandidate[];
+  candidates: GvgAssistCandidate[];
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  records: number;
+  first_time: string;
+  last_time: string;
+  entries: GvgAssistEntry[];
+  classes: string[];
+  clans: string[];
 }
 
 export interface PageResult {
@@ -400,8 +443,25 @@ export interface GvgMapTrack {
   class: string;
   guild: string;
   kind: string;
+  /** Номер соединения в объединённой записи; 0 — обычный трек. */
+  stream: number;
   /** [время Unix, X, Z] */
   points: [number, number, number][];
+}
+
+/** Наблюдатель (своё соединение) внутри объединённой записи. */
+export interface GvgMapObserver {
+  stream: number;
+  wid: number;
+  nick: string;
+  guild: string;
+  points: number;
+  players: number;
+  hits: number;
+  damage: number;
+  chat: number;
+  first: string;
+  last: string;
 }
 
 export interface StructurePoint {
@@ -414,25 +474,6 @@ export interface StructureSeries {
   label: string;
   color: string;
   points: StructurePoint[];
-}
-
-export interface MachineHit {
-  t: number;
-  attacker: number;
-  nick: string;
-  guild: string;
-  target: number;
-  damage: number;
-}
-
-export interface StructureAttackView {
-  t: number;
-  attacker: number;
-  nick: string;
-  guild: string;
-  structure: number;
-  max_hp: number;
-  kind: string;
 }
 
 export interface MachineUsage {
@@ -484,8 +525,6 @@ export interface MachineTotal {
 
 export interface StructuresReport {
   series: StructureSeries[];
-  machine_hits: MachineHit[];
-  attacks: StructureAttackView[];
   usage: MachineUsage[];
   machines: MachineOwner[];
   controls: MachineControlView[];
@@ -494,6 +533,54 @@ export interface StructuresReport {
   intervals: GvgMapInterval[];
   machine_totals: MachineTotal[];
   note: string;
+}
+
+export interface GvgDeath {
+  time: number;
+  time_text: string;
+  killer: number;
+  killer_nick: string;
+  killer_class: string;
+  killer_clan: string;
+  victim: number;
+  victim_nick: string;
+  victim_class: string;
+  victim_clan: string;
+  x?: number | null;
+  y?: number | null;
+  z?: number | null;
+}
+
+export interface GvgDeathPlayer {
+  rank: number;
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  deaths: number;
+  kills: number;
+  kd: number;
+}
+
+export interface GvgClanDeaths {
+  name: string;
+  kills: number;
+  deaths: number;
+  players: number;
+  kd: number;
+}
+
+export interface GvgDeaths {
+  session: string;
+  period: string;
+  note: string;
+  periods: string[];
+  deaths: GvgDeath[];
+  players: GvgDeathPlayer[];
+  clan_stats: GvgClanDeaths[];
+  other_kills: number;
+  classes: string[];
+  clans: string[];
 }
 
 export interface GvgMap {
@@ -505,11 +592,16 @@ export interface GvgMap {
   tracks: GvgMapTrack[];
   dragons: GvgMapTrack[];
   machines: GvgMapTrack[];
+  deaths: GvgDeath[];
   intervals: GvgMapInterval[];
   players: number;
   points: number;
   recorder_id?: number | null;
   recorder_nick?: string;
+  /** Треки собственных персонажей наблюдателей, по одному на поток. */
+  self_tracks?: GvgMapTrack[];
+  /** Сводка по всем потокам объединённой записи. */
+  observers?: GvgMapObserver[];
   /** Часы ГВГ, по которым есть позиции. */
   periods: string[];
   note: string;
@@ -548,6 +640,7 @@ export interface GvgHistoryEntry {
 export interface GvgHistory {
   entries: GvgHistoryEntry[];
   summary: GvgSummary;
+  deaths?: GvgDeaths | null;
   sessions: number;
   dragons: number;
   note: string;

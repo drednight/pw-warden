@@ -33,6 +33,18 @@ export const NAV: NavGroup[] = [
     ],
   },
   {
+    title: "ГВГ",
+    items: [
+      {
+        id: "gvg",
+        icon: "♞",
+        title: "ГВГ",
+        hint: "драконы, строения, карта, игроки, ассист и отчёты",
+        render: () => renderAnalysis({ gvgOnly: true }),
+      },
+    ],
+  },
+  {
     title: "Данные",
     items: [
       { id: "base", icon: "◈", title: "База", hint: "персонажи, гильдии, события", render: renderBase },
@@ -45,6 +57,7 @@ export const NAV: NavGroup[] = [
 
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
+  gvg: "ГВГ",
   base: "База", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
 };
 

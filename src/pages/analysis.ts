@@ -1,7 +1,7 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, exportRecordingBundle, pickFolder, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeaths, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { bytes, esc, mskTime, num } from "../util";
 
@@ -15,6 +15,8 @@ const VIEWS = [
   ["gvg_structures", "▥", "Строения ГВГ"],
   ["gvg_map", "⌖", "Карта ГВГ"],
   ["gvg_focus", "☄", "ГВГ · по игроку"],
+  ["gvg_assist", "⚑", "ГВГ · ассист"],
+  ["gvg_deaths", "☠", "ГВГ · смерти"],
   ["players", "★", "Итоги игроков"],
   ["gvg_all", "♛", "Всё ГВГ"],
   ["zone", "◎", "Монитор зоны"],
@@ -71,6 +73,9 @@ interface State {
   mapGuild?: string;
   mapDragon?: number;
   mapMachines?: boolean;
+  mapSelf?: boolean;
+  mapStreamsOpen?: boolean;
+  mapDeaths?: boolean;
   mapTime?: number;
   mapTimer?: number;
   mapZoom?: number;
@@ -102,6 +107,19 @@ interface State {
   playersPeriod?: string;
   focusDuel?: FocusDuel;
   focusDuelKey?: string;
+  assistData?: GvgAssist;
+  assistKey?: string;
+  assistQuery?: string;
+  assistId?: number;
+  assistFocus?: boolean;
+  assistClass?: string;
+  assistClan?: string;
+  deathsData?: GvgDeaths;
+  deathsKey?: string;
+  deathsPeriod?: string;
+  deathsClass?: string;
+  deathsClan?: string;
+  deathsPlayer?: number;
   newInfo?: NewInfo;
   newInfoRec?: string;
   newTab?: string;
@@ -139,17 +157,31 @@ function decodeProgressText(p: DecodeProgress): string {
   return `${p.done}/${p.total}${queued} · ${p.name} · ${stages[p.status] ?? p.status}${pct}`;
 }
 
-export async function renderAnalysis(): Promise<PageResult> {
+export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<PageResult> {
   decodeUnlisten.forEach((un) => un());
   decodeUnlisten = [];
   const recs = await recordings();
   const settings = await settingsGet();
+  const gvgIds = new Set<ViewId>([
+    "gvg",
+    "gvg_structures",
+    "gvg_map",
+    "gvg_focus",
+    "gvg_assist",
+    "gvg_deaths",
+    "players",
+    "gvg_all",
+  ]);
+  const views = opts?.gvgOnly ? VIEWS.filter(([id]) => gvgIds.has(id as ViewId)) : VIEWS;
+  const initialView: ViewId = opts?.gvgOnly ? "gvg" : "summary";
   return {
     html: `
-      <div class="title-row"><h1>Разборы</h1><span class="sub">записи, таблицы, чат и отчёты</span><span style="flex:1"></span><button data-focus title="Скрыть боковые панели">⇔ во всю ширину</button></div>
-      <div class="tabs" id="an-tabs">${VIEWS.map(
-        ([id, ic, title], i) =>
-          `<button data-view="${id}" class="${i === 0 ? "on" : ""}">${ic} ${title}</button>`,
+      <div class="title-row"><h1>${opts?.gvgOnly ? "ГВГ" : "Разборы"}</h1><span class="sub">${
+        opts?.gvgOnly ? "драконы, строения, карта, игроки, ассист и выгрузка отчётов" : "записи, таблицы, чат и отчёты"
+      }</span><span style="flex:1"></span><button data-focus title="Скрыть боковые панели">⇔ во всю ширину</button></div>
+      <div class="tabs" id="an-tabs">${views.map(
+        ([id, ic, title]) =>
+          `<button data-view="${id}" class="${id === initialView ? "on" : ""}">${ic} ${title}</button>`,
       ).join("")}</div>
       <div class="ws">
         <aside class="list" id="an-list"></aside>
@@ -157,7 +189,7 @@ export async function renderAnalysis(): Promise<PageResult> {
         <aside class="inspector" id="an-insp"></aside>
       </div>`,
     mount: (root) => {
-      const state: State = { view: "summary", recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick, recFilter: "all" };
+      const state: State = { view: initialView, recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick, recFilter: "all" };
       const draw = async () => {
         root.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => {
           b.classList.toggle("on", b.dataset.view === state.view);
@@ -723,6 +755,27 @@ export async function renderAnalysis(): Promise<PageResult> {
           }
           return;
         }
+        const periodPdfBtn = t.closest<HTMLElement>("[data-gvg-period-pdf]");
+        if (periodPdfBtn) {
+          const cur = state.recs[state.rec];
+          const picked = gvgSelected(state, cur, false);
+          const period = periodPdfBtn.dataset.gvgPeriodPdf || "";
+          if (picked.length && period) {
+            const box = document.getElementById("gvg-export-status");
+            if (box) box.textContent = `собираю полный PDF за ${period}…`;
+            void gvgPeriodPdf(picked, period)
+              .then((res) => {
+                const out = document.getElementById("gvg-export-status");
+                if (!out) return;
+                out.innerHTML = `Полный PDF за ${esc(period)} готов:<br><code>${esc(res.path)}</code>`;
+              })
+              .catch((e) => {
+                const out = document.getElementById("gvg-export-status");
+                if (out) out.textContent = `PDF за ${period} не собран: ` + String(e);
+              });
+          }
+          return;
+        }
         const zex = t.closest<HTMLElement>("[data-zone-export]");
         if (zex) {
           const cur = state.recs[state.rec];
@@ -931,6 +984,10 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
     await drawMap(s, rec, list, pane, insp);
   } else if (s.view === "gvg_focus") {
     await drawGvgFocus(root, s, rec, list, pane, insp);
+  } else if (s.view === "gvg_assist") {
+    await drawGvgAssist(s, rec, list, pane, insp);
+  } else if (s.view === "gvg_deaths") {
+    await drawGvgDeaths(s, rec, list, pane, insp);
   } else if (s.view === "players") {
     await drawPlayers(s, rec, list, pane, insp);
   } else if (s.view === "cats") {
@@ -1514,6 +1571,12 @@ async function drawGvg(
     <div class="muted" style="font-size:12px;margin:10px 0 6px">Составы — только те, кто нанёс урон драконам; урон разложен по каждому дракону. При нескольких записях у игрока берётся максимальный урон, без двойного счёта.</div>
     <button class="btn" data-gvg-export style="width:100%">⇩ Выгрузить CSV + Markdown</button>
     ${picked.length === 1 ? `<button class="btn" data-gvg-pdf style="width:100%;margin-top:6px">⇩ Собрать PDF-разбор</button>` : ""}
+    ${r.events
+      .map(
+        (ev) =>
+          `<button class="btn" data-gvg-period-pdf="${esc(ev.event)}" style="width:100%;margin-top:6px">⇩ Полный PDF · ГВГ ${esc(ev.event)}</button>`,
+      )
+      .join("")}
     <div id="gvg-pdf-check" class="muted" style="font-size:11px;margin-top:4px"></div>
     <div id="gvg-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>
     <div class="muted" style="font-size:11px;margin-top:8px">Папка: <code>Данные\\отчёты\\ГВГ\\${picked.length === 1 ? esc(singleRec?.name ?? "") : "объединённый"}</code></div>`;
@@ -1874,8 +1937,8 @@ async function drawGvgFocus(
     ${
       f.id
         ? `<div class="tiles">
-             <div class="tile w"><div class="k">Умер</div><div class="v">—</div><div class="s">смерти пока не разбираются</div></div>
-             <div class="tile t"><div class="k">Убил</div><div class="v">—</div><div class="s">убийства пока не разбираются</div></div>
+             <div class="tile w"><div class="k">Умер</div><div class="v">${f.deaths ?? 0}</div><div class="s">смертей (PLAYER_DEAD)</div></div>
+             <div class="tile t"><div class="k">Убил</div><div class="v">${f.kills ?? 0}</div><div class="s">убийств (PLAYER_DEAD)</div></div>
              <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
              <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
              <div class="tile"><div class="k">Осадная машина</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">подхвачено ${f.machine_count ?? 0} раз · время владения</div></div>
@@ -2032,9 +2095,7 @@ async function drawStructures(
     !r.series.length &&
     !r.machines.length &&
     !r.controls.length &&
-    !r.losses.length &&
-    !r.attacks.length &&
-    !r.machine_hits.length
+    !r.losses.length
   ) {
     pane.innerHTML = `<div class="empty"><b>Строений нет</b>${esc(r.note)}</div>`;
     insp.innerHTML = `<h3>Строения ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
@@ -2043,7 +2104,7 @@ async function drawStructures(
   // Клан для фильтра списков машин.
   const clanOptions = [
     ...new Set(
-      [...r.machines, ...r.controls, ...r.attacks, ...r.machine_hits]
+      [...r.machines, ...r.controls]
         .map((x) => x.guild)
         .filter(Boolean),
     ),
@@ -2121,17 +2182,12 @@ async function drawStructures(
     <div style="margin-top:14px;font-size:12px;color:var(--muted)">Уничтожение машин (системный чат):</div>
     <div style="margin-top:4px;max-height:160px;overflow:auto">
       ${lossRows(r, clan)}
-    </div>
-    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Удары осадных машин по строениям:</div>
-    <div style="margin-top:4px;max-height:220px;overflow:auto">
-      ${attackRows(r, clan)}
     </div>`;
   insp.innerHTML = `
     <h3>Строения ГВГ</h3>
     <div class="kv">
       <span class="k">Запись</span><span class="v">${picked.length > 1 ? `объединённый · ${picked.length}` : esc(rec.name)}</span>
       <span class="k">Линий</span><span class="v">${r.series.length}</span>
-      <span class="k">Ударов по строениям</span><span class="v">${r.attacks.length || r.machine_hits.length}</span>
       <span class="k">Игроков в машинах</span><span class="v">${r.machine_totals.length}</span>
       <span class="k">Машин уничтожено</span><span class="v">${r.losses.reduce((n, l) => n + l.count, 0)}</span>
       <span class="k">Использований чертежа</span><span class="v">${r.controls.length}</span>
@@ -2284,13 +2340,6 @@ async function drawStructures(
             `<tr><td>${mapClock(l.t)}</td><td>${esc(l.side)}</td><td>${l.count}</td></tr>`,
         )
         .join("");
-      const attackList = r.attacks
-        .filter((h) => clanMatch(h.guild))
-        .map(
-          (h) =>
-            `<tr><td>${mapClock(h.t)}</td><td>${esc(h.nick)}</td><td>${esc(h.guild) || "—"}</td><td>${esc(h.kind)}</td><td>${hex(h.structure)}</td></tr>`,
-        )
-        .join("");
       const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>
         body{font:13px Segoe UI,Arial,sans-serif;color:#1f2430;margin:24px}
         h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:18px 0 6px}
@@ -2317,8 +2366,6 @@ async function drawStructures(
       <table><thead><tr><th>Время</th><th>Игрок</th><th>Клан</th><th>Машина</th><th>Перезарядка</th></tr></thead><tbody>${controlList || `<tr><td colspan="5">нет данных</td></tr>`}</tbody></table>
       <h2>Уничтожение машин</h2>
       <table><thead><tr><th>Время</th><th>Сторона</th><th>Количество</th></tr></thead><tbody>${lossList || `<tr><td colspan="3">нет данных</td></tr>`}</tbody></table>
-      <h2>Удары по строениям</h2>
-      <table><thead><tr><th>Время</th><th>Игрок</th><th>Клан</th><th>Тип цели</th><th>Строение</th></tr></thead><tbody>${attackList || `<tr><td colspan="5">нет данных</td></tr>`}</tbody></table>
       </body></html>`;
       const path = await saveHtmlPdf(html, rec.name);
       if (status) status.textContent = path ? "PDF: " + path : "отменено";
@@ -2326,6 +2373,471 @@ async function drawStructures(
       if (status) status.textContent = String(e);
     }
   };
+}
+
+async function drawGvgAssist(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  list.innerHTML = recList(s);
+  if (s.assistData && s.assistData.session !== rec.path) {
+    s.assistId = 0;
+    s.assistClass = undefined;
+    s.assistClan = undefined;
+  }
+  const selectedId = s.assistId ?? 0;
+  const key = `${rec.path}|${selectedId}`;
+  if (s.assistKey !== key) {
+    s.assistKey = key;
+    s.assistData = await gvgAssist(rec.path, selectedId ? String(selectedId) : "");
+    s.assistClass = undefined;
+    s.assistClan = undefined;
+  }
+  const a = s.assistData;
+  const classFilter = s.assistClass ?? "";
+  const clanFilter = s.assistClan ?? "";
+  const entries = (a?.entries ?? []).filter(
+    (e) =>
+      (!classFilter || e.class === classFilter) &&
+      (!clanFilter || e.clan === clanFilter),
+  );
+  const players = new Set(entries.map((e) => e.id)).size;
+  const options = (values: string[], current: string, all: string) =>
+    `<option value="">${all}</option>` +
+    values
+      .map(
+        (v) =>
+          `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(v)}</option>`,
+      )
+      .join("");
+  const filter = (s.assistQuery ?? "").trim().toLowerCase();
+  const allPlayers = a?.players ?? [];
+  const visiblePlayers = allPlayers.filter(
+    (p) =>
+      p.id === selectedId ||
+      !filter ||
+      `${p.nick} ${p.class} ${p.clan} #${p.id}`.toLowerCase().includes(filter),
+  );
+  const playerOptions =
+    `<option value="0">— выберите персонажа —</option>` +
+    visiblePlayers
+      .map(
+        (p) =>
+          `<option value="${p.id}"${p.id === selectedId ? " selected" : ""}>${esc(
+            p.nick || "#" + p.id,
+          )}${p.class ? " · " + esc(p.class) : ""}${p.clan ? " · " + esc(p.clan) : ""}${
+            p.records ? ` · ${p.records}` : ""
+          }</option>`,
+      )
+      .join("");
+  const candidates = (a?.candidates ?? []).length;
+  const candidatesHtml =
+    candidates > 1
+      ? `<div class="card"><div class="hd"><span class="t">Уточните персонажа · ${candidates}</span></div>
+           <div class="bd" style="display:flex;gap:6px;flex-wrap:wrap">
+             ${a!.candidates
+               .map(
+                 (c) =>
+                   `<button class="btn sm" data-assist-id="${c.id}">${esc(c.nick || "#" + c.id)}${
+                     c.class ? " · " + esc(c.class) : ""
+                   }${c.clan ? " · " + esc(c.clan) : ""}${
+                     c.records ? " · " + c.records : ""
+                   }</button>`,
+               )
+               .join("")}
+           </div></div>`
+      : "";
+  pane.innerHTML = `
+    <div class="card" style="margin:0 0 10px">
+      <div class="hd"><span class="t">Ассист по персонажу</span>
+        <span class="right">${a?.id ? `<span class="chip">${esc(a.nick || "#" + a.id)}</span>` : ""}${
+          allPlayers.length ? `<span class="chip">${visiblePlayers.length} из ${allPlayers.length} участников</span>` : ""
+        }</span></div>
+      <div class="bd" style="display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <input id="assist-query" value="${esc(s.assistQuery ?? "")}" placeholder="фильтр: ник, класс, клан, ID" style="flex:1;min-width:200px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px" />
+          <select id="assist-select" style="flex:1;min-width:260px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">${playerOptions}</select>
+          <span class="muted" style="font-size:11px;max-width:420px">${esc(a?.note ?? "Выберите персонажа из списка участников ГВГ.")}</span>
+        </div>
+      </div>
+    </div>
+    ${candidatesHtml}
+    ${
+      a?.id
+        ? `<div class="tiles">
+             <div class="tile t"><div class="k">Записей ассиста</div><div class="v">${num(a.records)}</div><div class="s">выделений целью</div></div>
+             <div class="tile"><div class="k">Держали в ассисте</div><div class="v">${players}</div><div class="s">уникальных игроков</div></div>
+             <div class="tile"><div class="k">Первый / последний</div><div class="v" style="font-size:15px">${esc(a.first_time || "—")} – ${esc(a.last_time || "—")}</div><div class="s">по времени записи</div></div>
+           </div>
+           <div class="card"><div class="hd"><span class="t">Кто выделял · ${entries.length}${
+             entries.length === a.entries.length ? "" : ` из ${a.entries.length}`
+           }</span>
+             <span class="right"><span class="chip">${esc(a.class || "класс неизвестен")}</span><span class="chip">${esc(a.clan || "клан неизвестен")}</span></span></div>
+             <div class="bd" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+               <span class="muted" style="font-size:11px">Класс:</span>
+               <select id="assist-class" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 8px">${options(a.classes, classFilter, "все классы")}</select>
+               <span class="muted" style="font-size:11px">Клан:</span>
+               <select id="assist-clan" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 8px">${options(a.clans, clanFilter, "все кланы")}</select>
+               <span class="chip">${entries.length} игроков</span>
+             </div>
+             <div data-gridbox="assist-entries"></div>
+             <div class="foot"><span>Ассист — это цель, удерживаемая игроком: отдельного пакета ассиста в клиенте нет.</span></div></div>`
+        : selectedId && a && a.candidates.length === 0
+          ? `<div class="empty"><b>Персонаж не найден</b>Проверьте ник или укажите ID.</div>`
+          : `<div class="empty"><b>Выберите персонажа</b>Покажем всех, кто выделял его целью в этой записи.</div>`
+    }`;
+  const input = pane.querySelector<HTMLInputElement>("#assist-query");
+  const select = pane.querySelector<HTMLSelectElement>("#assist-select");
+  if (input) {
+    input.oninput = () => {
+      s.assistQuery = input.value;
+      s.assistFocus = true;
+      void drawGvgAssist(s, rec, list, pane, insp);
+    };
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        const one = visiblePlayers.length === 1 ? visiblePlayers[0] : undefined;
+        if (one) {
+          s.assistId = one.id;
+          s.assistClass = undefined;
+          s.assistClan = undefined;
+          void drawGvgAssist(s, rec, list, pane, insp);
+        }
+      }
+    };
+    if (s.assistFocus) {
+      s.assistFocus = false;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  }
+  if (select) {
+    select.onchange = () => {
+      s.assistId = Number(select.value) || 0;
+      s.assistClass = undefined;
+      s.assistClan = undefined;
+      void drawGvgAssist(s, rec, list, pane, insp);
+    };
+  }
+  pane.querySelectorAll<HTMLButtonElement>("[data-assist-id]").forEach((b) => {
+    b.addEventListener("click", () => {
+      s.assistId = Number(b.dataset.assistId) || 0;
+      s.assistClass = undefined;
+      s.assistClan = undefined;
+      void drawGvgAssist(s, rec, list, pane, insp);
+    });
+  });
+  pane.querySelector<HTMLSelectElement>("#assist-class")?.addEventListener("change", (e) => {
+    s.assistClass = (e.target as HTMLSelectElement).value || undefined;
+    void drawGvgAssist(s, rec, list, pane, insp);
+  });
+  pane.querySelector<HTMLSelectElement>("#assist-clan")?.addEventListener("change", (e) => {
+    s.assistClan = (e.target as HTMLSelectElement).value || undefined;
+    void drawGvgAssist(s, rec, list, pane, insp);
+  });
+  if (a?.id) {
+    mountGrid(
+      pane,
+      "assist-entries",
+      ["Персонаж", "Класс", "Клан", "Записей", "Доля", "Первый", "Последний"],
+      entries.map((e) => [
+        e.nick || "#" + e.id,
+        e.class,
+        e.clan,
+        num(e.records),
+        e.share.toFixed(1) + "%",
+        e.first_time,
+        e.last_time,
+      ]),
+      {
+        sortColumns: {
+          3: (r) => Number((r[3] || "").replace(/\s/g, "")) || 0,
+          4: (r) => Number((r[4] || "").replace(/[^\d.]/g, "")) || 0,
+        },
+      },
+    );
+  }
+  insp.innerHTML = a?.id
+    ? `<h3>${esc(a.nick || "#" + a.id)}</h3>
+       <div class="muted" style="font-size:12px;line-height:1.5">
+         ${esc(a.class || "класс неизвестен")} · ${esc(a.clan || "клан неизвестен")}<br>
+         Записей: ${num(a.records)}<br>
+         Держали: ${players}<br>
+         ${esc(a.first_time || "—")} – ${esc(a.last_time || "—")}
+       </div>`
+    : `<h3>Ассист</h3><div class="muted" style="font-size:12px">Выберите персонажа и посмотрите, кто держал его целью.</div>`;
+}
+
+function kdFmt(kills: number, deaths: number): string {
+  return deaths > 0 ? (kills / deaths).toFixed(2) : "—";
+}
+
+function gvgDeathsTablesHtml(d: GvgDeaths | null | undefined): string {
+  if (!d || !d.deaths?.length) return "";
+  const clans = d.clan_stats ?? [];
+  const clanRows = clans
+    .map(
+      (c) => `<tr>
+        <td><span class="gvg-dot" style="background:${gvgColor(c.name)}"></span>${esc(c.name)}</td>
+        <td>${c.kills}</td><td>${c.deaths}</td><td>${c.players}</td><td>${kdFmt(c.kills, c.deaths)}</td>
+      </tr>`,
+    )
+    .join("");
+  const playerRows = (d.players ?? [])
+    .map(
+      (p) => `<tr>
+        <td>${p.rank}</td>
+        <td class="nm">${esc(p.nick) || "id " + p.id}${p.class ? ` <span class="muted">${esc(p.class)}</span>` : ""}</td>
+        <td>${esc(p.clan)}</td>
+        <td><b>${p.kills}</b></td>
+        <td>${p.deaths}</td>
+        <td>${kdFmt(p.kills, p.deaths)}</td>
+        <td>${p.kills + p.deaths}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<div class="card" style="margin:0 0 10px">
+      <div class="hd"><span class="t">Убийства и смерти по кланам</span>
+        <span class="right"><span class="chip">убийства / смерти</span></span></div>
+      <div class="bd">
+        <table class="gvg-table"><thead><tr><th>Клан</th><th>Убийств</th><th>Смертей</th><th>Игроков</th><th>K/D</th></tr></thead><tbody>${clanRows}</tbody></table>
+        ${d.other_kills > 0 ? `<div class="muted" style="font-size:11px;margin-top:6px">Убийств мобами/неизвестными (не засчитаны кланам): ${d.other_kills}.</div>` : ""}
+      </div>
+    </div>
+    <div class="card" style="margin:0 0 10px">
+      <div class="hd"><span class="t">Убийства и смерти за все ГВГ · ${(d.players ?? []).length}</span>
+        <span class="right"><span class="chip">по убыванию убийств</span></span></div>
+      <div class="bd" style="max-height:340px;overflow:auto">
+        <table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Убийств</th><th>Смертей</th><th>K/D</th><th>Всего</th></tr></thead><tbody>${playerRows}</tbody></table>
+      </div>
+    </div>`;
+}
+
+async function drawGvgDeaths(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
+  list.innerHTML = recListPick(s, new Set(picked));
+  const period = s.deathsPeriod ?? "";
+  const key = `${picked.join("|")}|${period}`;
+  if (s.deathsKey !== key) {
+    s.deathsKey = key;
+    s.deathsData = await gvgDeaths(picked, period || undefined);
+    s.deathsClass = undefined;
+    s.deathsClan = undefined;
+    s.deathsPlayer = undefined;
+  }
+  const d = s.deathsData;
+  const cls = s.deathsClass ?? "";
+  const clan = s.deathsClan ?? "";
+  const player = s.deathsPlayer ?? 0;
+  const all = d?.deaths ?? [];
+  const rows = all.filter(
+    (x) =>
+      (!cls || x.victim_class === cls || x.killer_class === cls) &&
+      (!clan || x.victim_clan === clan || x.killer_clan === clan) &&
+      (!player || x.victim === player || x.killer === player),
+  );
+  const victims = new Set(rows.map((x) => x.victim)).size;
+  const killers = new Set(rows.filter((x) => x.killer && x.killer_nick !== "моб/не игрок").map((x) => x.killer)).size;
+  const opt = (vals: string[], cur: string, allLabel: string) =>
+    `<option value="">${allLabel}</option>` +
+    vals.map((v) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(v)}</option>`).join("");
+  const periods: [string, string][] = [
+    ["", "всё ГВГ"],
+    ...(d?.periods ?? []).map((p) => [p, p] as [string, string]),
+  ];
+  pane.innerHTML = `
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <span class="muted" style="font-size:11px">Период:</span>
+      ${periods
+        .map(
+          ([p, label]) =>
+            `<button class="btn sm ${period === p ? "pri" : ""}" data-deaths-period="${p}">${label}</button>`,
+        )
+        .join("")}
+      <span style="flex:1"></span>
+      <span class="chip">${rows.length}${rows.length === all.length ? "" : ` из ${all.length}`} смертей</span>
+      <button class="btn sm" id="deaths-csv">⇩ CSV лог</button>
+      <button class="btn sm" id="deaths-summary-csv">⇩ CSV итоги</button>
+      <span id="deaths-status" class="muted" style="font-size:11px"></span>
+    </div>
+    <div class="card" style="margin:0 0 10px">
+      <div class="hd"><span class="t">Лог смертей</span><span class="right"><span class="chip">кто, кого, когда</span></span></div>
+      <div class="bd" style="display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="muted" style="font-size:11px">Класс:</span>
+          <select id="deaths-class" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 8px">${opt(d?.classes ?? [], cls, "все классы")}</select>
+          <span class="muted" style="font-size:11px">Клан:</span>
+          <select id="deaths-clan" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 8px">${opt(d?.clans ?? [], clan, "все кланы")}</select>
+          <span class="muted" style="font-size:11px">Персонаж:</span>
+          <select id="deaths-player" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 8px;min-width:220px">
+            <option value="0">все персонажи</option>
+            ${(d?.players ?? [])
+              .map(
+                (p) =>
+                  `<option value="${p.id}"${p.id === player ? " selected" : ""}>${esc(p.nick || "#" + p.id)}${
+                    p.class ? " · " + esc(p.class) : ""
+                  }${p.clan ? " · " + esc(p.clan) : ""} · смертей ${p.deaths}, убийств ${p.kills}</option>`,
+              )
+              .join("")}
+          </select>
+          <span class="muted" style="font-size:11px;max-width:420px">${esc(d?.note ?? "")}</span>
+        </div>
+        <div class="muted" style="font-size:11px">Фильтры класса, клана и персонажа ищут по жертве и убийце. Время — МСК.</div>
+      </div>
+    </div>
+    ${
+      all.length === 0
+        ? `<div class="empty"><b>Смертей нет</b>${
+            picked.length && d?.note ? esc(d.note) : "В выбранных записях не найдено пакетов PLAYER_DEAD за этот период. Если запись старая — переразбери её в «Расшифровке»."
+          }</div>`
+        : `<div class="tiles">
+             <div class="tile w"><div class="k">Смертей</div><div class="v">${rows.length}</div><div class="s">${esc(period || "всё ГВГ")}</div></div>
+             <div class="tile"><div class="k">Погибло игроков</div><div class="v">${victims}</div><div class="s">уникальных жертв</div></div>
+             <div class="tile"><div class="k">Убийц</div><div class="v">${killers}</div><div class="s">без мобов/NPC</div></div>
+             <div class="tile"><div class="k">Первый / последний</div><div class="v" style="font-size:15px">${esc(rows[0]?.time_text ?? "—")} – ${esc(rows[rows.length - 1]?.time_text ?? "—")}</div><div class="s">по МСК</div></div>
+           </div>
+           ${gvgDeathsTablesHtml(d)}
+           <div class="card" style="margin:0"><div class="hd"><span class="t">Кто когда умер · ${rows.length}</span>
+             <span class="right"><span class="chip">☠ жертва → убийца</span></span></div>
+             <div data-gridbox="deaths-grid"></div>
+             <div class="foot"><span>Смерти — по PLAYER_DEAD (S2C::CMD 27). Черепки на карте ГВГ ставятся в последней известной точке жертвы.</span></div></div>`
+    }`;
+  const drawGrid = () => {
+    if (!rows.length) return;
+    mountGrid(
+      pane,
+      "deaths-grid",
+      ["Время", "Жертва", "Класс", "Клан", "Убийца", "Класс убийцы", "Клан убийцы", "Координаты"],
+      rows.map((x) => [
+        x.time_text,
+        x.victim_nick || "#" + x.victim,
+        x.victim_class,
+        x.victim_clan,
+        x.killer_nick || (x.killer ? "#" + x.killer : "—"),
+        x.killer_class,
+        x.killer_clan,
+        x.x != null && x.z != null ? `${x.x.toFixed(0)}, ${x.z.toFixed(0)}` : "—",
+      ]),
+      {
+        rowClass: (i) => (rows[i]?.victim_clan === "Eternals" ? "hit-out" : "hit-in"),
+      },
+    );
+  };
+  drawGrid();
+  const reload = () => {
+    s.deathsKey = undefined;
+    void drawGvgDeaths(s, rec, list, pane, insp);
+  };
+  pane.querySelectorAll<HTMLElement>("[data-deaths-period]").forEach((b) => {
+    b.onclick = () => {
+      s.deathsPeriod = b.dataset.deathsPeriod || "";
+      s.deathsClass = undefined;
+      s.deathsClan = undefined;
+      s.deathsPlayer = undefined;
+      reload();
+    };
+  });
+  pane.querySelector<HTMLSelectElement>("#deaths-class")!.onchange = (e) => {
+    s.deathsClass = (e.target as HTMLSelectElement).value || undefined;
+    void drawGvgDeaths(s, rec, list, pane, insp);
+  };
+  pane.querySelector<HTMLSelectElement>("#deaths-clan")!.onchange = (e) => {
+    s.deathsClan = (e.target as HTMLSelectElement).value || undefined;
+    void drawGvgDeaths(s, rec, list, pane, insp);
+  };
+  pane.querySelector<HTMLSelectElement>("#deaths-player")!.onchange = (e) => {
+    s.deathsPlayer = Number((e.target as HTMLSelectElement).value) || undefined;
+    void drawGvgDeaths(s, rec, list, pane, insp);
+  };
+  pane.querySelector<HTMLElement>("#deaths-csv")!.onclick = async () => {
+    const status = pane.querySelector<HTMLElement>("#deaths-status");
+    try {
+      const lines = [
+        "Время;Жертва;ID жертвы;Класс жертвы;Клан жертвы;Убийца;ID убийцы;Класс убийцы;Клан убийцы;X;Z",
+      ];
+      for (const x of rows) {
+        lines.push(
+          [
+            x.time_text,
+            x.victim_nick,
+            String(x.victim),
+            x.victim_class,
+            x.victim_clan,
+            x.killer_nick,
+            String(x.killer),
+            x.killer_class,
+            x.killer_clan,
+            x.x != null ? x.x.toFixed(1) : "",
+            x.z != null ? x.z.toFixed(1) : "",
+          ]
+            .map((v) => (/[";\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v))
+            .join(";"),
+        );
+      }
+      const path = await saveTextFile("\uFEFF" + lines.join("\r\n"), `ГВГ смерти${period ? " " + period : ""}.csv`, "csv");
+      if (status) status.textContent = path ? "CSV: " + path : "отменено";
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  };
+  pane.querySelector<HTMLElement>("#deaths-summary-csv")!.onclick = async () => {
+    const status = pane.querySelector<HTMLElement>("#deaths-status");
+    try {
+      const lines: string[] = [];
+      lines.push("Убийства и смерти по кланам");
+      lines.push("Клан;Убийств;Смертей;Игроков;K/D");
+      for (const c of d?.clan_stats ?? []) {
+        lines.push([c.name, c.kills, c.deaths, c.players, kdFmt(c.kills, c.deaths)].join(";"));
+      }
+      if ((d?.other_kills ?? 0) > 0) lines.push(`Мобы/неизвестные;${d!.other_kills};;;;`);
+      lines.push("");
+      lines.push("Убийства и смерти за все ГВГ по игрокам");
+      lines.push("№;Игрок;ID;Класс;Клан;Убийств;Смертей;K/D;Всего");
+      for (const p of d?.players ?? []) {
+        lines.push(
+          [
+            p.rank,
+            `"${(p.nick || "id " + p.id).replace(/"/g, '""')}"`,
+            p.id,
+            p.class,
+            p.clan,
+            p.kills,
+            p.deaths,
+            kdFmt(p.kills, p.deaths),
+            p.kills + p.deaths,
+          ].join(";"),
+        );
+      }
+      const path = await saveTextFile(
+        "\uFEFF" + lines.join("\r\n"),
+        `ГВГ смерти итоги${period ? " " + period : ""}.csv`,
+        "csv",
+      );
+      if (status) status.textContent = path ? "CSV: " + path : "отменено";
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  };
+  insp.innerHTML = `
+    <h3>Лог смертей</h3>
+    <div class="kv">
+      <span class="k">Записей</span><span class="v">${picked.length}</span>
+      <span class="k">Период</span><span class="v">${period ? esc(period) : "всё ГВГ"}</span>
+      <span class="k">Смертей</span><span class="v">${rows.length}${rows.length === all.length ? "" : ` из ${all.length}`}</span>
+      <span class="k">Жертв</span><span class="v">${victims}</span>
+      <span class="k">Убийц</span><span class="v">${killers}</span>
+    </div>
+    <div class="muted" style="font-size:11px;margin-top:8px">${esc(d?.note ?? "")}</div>`;
 }
 
 async function drawPlayers(
@@ -2357,17 +2869,17 @@ async function drawPlayers(
     ["", "всё ГВГ"],
     ...r.periods.map((p) => [p, p] as [string, string]),
   ];
-  const rows = r.players.map((p) => [
-    p.nick,
-    p.class,
-    p.guild,
-    num(p.damage_out),
-    num(p.damage_in),
-    "—",
-    "—",
-    String(Math.round(p.machine_seconds)),
-    String(p.machine_windows),
-  ]);
+    const rows = r.players.map((p) => [
+      p.nick,
+      p.class,
+      p.guild,
+      num(p.damage_out),
+      num(p.damage_in),
+      String(p.kills),
+      String(p.deaths),
+      String(Math.round(p.machine_seconds)),
+      String(p.machine_windows),
+    ]);
   pane.innerHTML = `
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <span class="muted" style="font-size:11px">Период:</span>
@@ -2488,30 +3000,6 @@ function machineTotalsHtml(totals: MachineTotal[]): string {
     )
     .join("");
   return `<table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Владение</th><th>Подхватов</th><th>Машин</th><th>Машина</th></tr></thead><tbody>${rows}</tbody></table>`;
-}
-
-function attackRows(r: StructuresReport, clan = "all"): string {
-  const attacks = r.attacks.filter((h) => clan === "all" || h.guild === clan);
-  if (attacks.length) {
-    return attacks
-      .slice(0, 300)
-      .map(
-        (h) =>
-          `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""} → ${esc(h.kind)}</span><span class="sz">${hex(h.structure)}</span></div>`,
-      )
-      .join("");
-  }
-  const hits = r.machine_hits.filter((h) => clan === "all" || h.guild === clan);
-  if (hits.length) {
-    return hits
-      .slice(0, 300)
-      .map(
-        (h) =>
-          `<div class="file"><span>⚔</span><span class="nm">${mapClock(h.t)} · ${esc(h.nick)}${h.guild ? ` · ${esc(h.guild)}` : ""}</span><span class="sz">${num(h.damage)}</span></div>`,
-      )
-      .join("");
-  }
-  return `<div class="muted" style="font-size:12px">ударов по строениям не найдено</div>`;
 }
 
 function chartRange(r: StructuresReport): [number, number] {
@@ -2765,10 +3253,24 @@ async function drawMap(
   );
   const hidden = s.mapHidden ?? new Set<number>();
   const visible = guildTracks.filter((t) => !hidden.has(t.id));
+  const selected = visible.find((t) => t.id === s.mapPlayer);
+  const showDeaths = s.mapDeaths !== false;
+  const visibleDeaths = showDeaths
+    ? (m.deaths ?? []).filter((d) => {
+        if (selected && d.victim !== selected.id) return false;
+        if (hidden.has(d.victim)) return false;
+        if (!guildMatch(d.victim_clan)) return false;
+        if (classFilter.size && !classFilter.has(d.victim_class)) return false;
+        if (nickQuery && !(d.victim_nick || "").toLowerCase().includes(nickQuery)) return false;
+        return true;
+      })
+    : [];
   const view: GvgMap = {
     ...m,
     tracks: visible,
     machines: s.mapMachines === false ? [] : m.machines,
+    self_tracks: s.mapSelf === false ? [] : m.self_tracks ?? [],
+    deaths: visibleDeaths,
     heat: mapHeat(visible, m),
   };
   const dragonsForDist = s.mapDragon
@@ -2780,7 +3282,7 @@ async function drawMap(
   }
   let tMin = Infinity;
   let tMax = -Infinity;
-  for (const t of [...m.tracks, ...m.dragons, ...m.machines]) {
+  for (const t of [...m.tracks, ...m.dragons, ...m.machines, ...(view.self_tracks ?? [])]) {
     for (const p of t.points) {
       if (p[0] < tMin) tMin = p[0];
       if (p[0] > tMax) tMax = p[0];
@@ -2792,7 +3294,6 @@ async function drawMap(
   }
   if (s.mapTime === undefined || s.mapTime < tMin || s.mapTime > tMax) s.mapTime = tMax;
   const cutoff = s.mapTime;
-  const selected = visible.find((t) => t.id === s.mapPlayer);
   const dist = selected ? mapDistance(selected, dragonsForDist) : undefined;
   const selStats = selected ? mapStats(selected, dragonsForDist) : undefined;
   const stats = visible
@@ -2834,7 +3335,9 @@ async function drawMap(
         <div><b>Приблизить</b> — колесо мыши над картой; тяни мышью, чтобы сдвинуть; двойной клик сбрасывает масштаб.</div>
         <div><b>Галочки игроков</b> — убери лишних, чтобы на карте остались только нужные треки и подписи.</div>
         <div><b>Стоит на месте</b> — через 15 с метка становится серой, через 40 с исчезает. Ник остаётся до конца записи.</div>
+        <div><b>☠ Черепок</b> — игрок умер в этом месте (по логу смертей). Нажми на время, чтобы увидеть, кто был мёртв к этой секунде.</div>
         <div><b>HP строений</b> — полосы HP башен и кристаллов обеих сторон на выбранное время.</div>
+        <div><b>Наблюдатели</b> — зелёные линии с квадратом: перемещения собственных персонажей по потокам объединённой записи; список с уроном и числом игроков ниже карты.</div>
         <div><b>A / B / C</b> — дороги; <b>1–4</b> — столбы телепортации. Чёрные стрелки — старт сторон, чёрные круги — респаун драконов.</div>
         <div><b>Только зона ГВГ</b> — точки до входа в локацию и после выхода скрыты, поэтому карта не растягивается на километры.</div>
         <div class="muted">Подложка — схема локации (дороги A/B/C, замки, башни); положение треков точное.</div>
@@ -2892,6 +3395,8 @@ async function drawMap(
         )
         .join("")}
       <button class="btn sm ${s.mapMachines !== false ? "pri" : ""}" data-map-machines="1" title="Показывать треки осадных машин">Машины: ${s.mapMachines !== false ? "вкл" : "выкл"}</button>
+      <button class="btn sm ${s.mapSelf !== false ? "pri" : ""}" data-map-self="1" title="Показывать перемещения наблюдателей (свои треки по потокам)">Наблюдатели: ${s.mapSelf !== false ? "вкл" : "выкл"}</button>
+      <button class="btn sm ${showDeaths ? "pri" : ""}" id="map-deaths" title="Показывать черепки смертей игроков">☠ Смерти: ${showDeaths ? "вкл" : "выкл"}</button>
       <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-hp" ${s.mapHp ? "checked" : ""}/> HP строений</label>
       <select id="map-trail" title="Длина следа за игроком" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
         ${[
@@ -2952,11 +3457,33 @@ async function drawMap(
           .join("")}
       </div>
     </details>
+    ${
+      (m.observers ?? []).length
+        ? `<details class="card" id="map-streams" ${s.mapStreamsOpen !== false ? "open" : ""} style="margin-top:8px">
+             <summary style="cursor:pointer;font-size:12px;padding:7px 9px">Наблюдатели / потоки: ${m.observers!.length}</summary>
+             <div class="muted" style="font-size:11px;margin:0 9px 6px">Свои треки каждого клиента в объединённой записи. Нажми на строку, чтобы выделить его персонажа на карте.</div>
+             <div style="padding:0 9px 8px">
+               ${m.observers!
+                 .map(
+                   (o) =>
+                     `<div class="file" style="cursor:pointer" data-map-pick="${o.wid}">
+                        <span style="color:#5cc896">●</span>
+                        <span class="nm">поток ${o.stream} · ${esc(o.nick)}${o.guild ? ` · ${esc(o.guild)}` : ""}</span>
+                        <span class="sz" title="урон / удары / сообщения / точек / игроков в потоке">${o.damage} · ${o.hits} · ${o.chat} · ${o.points} · ${o.players}</span>
+                      </div>`,
+                 )
+                 .join("")}
+             </div>
+           </details>`
+        : ""
+    }
     <div class="muted" style="font-size:12px;margin-top:8px;display:flex;gap:14px;flex-wrap:wrap">
       <span><b style="color:#6aa0f0">━</b> Eternals</span>
       <span><b style="color:#f05a60">━</b> Aura</span>
       <span><b style="color:#8a93a0">━</b> другие</span>
       <span><b style="color:#f0ba62">━</b> дракон</span>
+      <span><b style="color:#5cc896">━</b> свой персонаж наблюдателя</span>
+      <span><b>☠</b> смерть игрока (${visibleDeaths.length})</span>
       <span>${esc(m.note)}</span>
     </div>
     ${
@@ -2984,6 +3511,8 @@ async function drawMap(
       <span class="k">Игроков</span><span class="v">${visible.length}${guildFilter === "all" ? "" : ` из ${m.players}`}</span>
       <span class="k">Драконов</span><span class="v">${m.dragons.length}</span>
       <span class="k">Машин</span><span class="v">${m.machines.length}</span>
+      <span class="k">Наблюдателей</span><span class="v">${m.observers?.length ?? 0}</span>
+      <span class="k">Смертей на карте</span><span class="v">${visibleDeaths.length}</span>
     </div>
     <div class="muted" style="font-size:11px;margin-top:8px;word-break:break-word">X ${m.min_x.toFixed(0)}…${m.max_x.toFixed(0)} · Z ${m.min_z.toFixed(0)}…${m.max_z.toFixed(0)}</div>
     ${
@@ -3181,6 +3710,14 @@ async function drawMap(
     s.mapMachines = s.mapMachines === false;
     void s.redraw?.();
   };
+  pane.querySelector<HTMLElement>("[data-map-self]")!.onclick = () => {
+    s.mapSelf = s.mapSelf === false;
+    void s.redraw?.();
+  };
+  pane.querySelector<HTMLElement>("#map-deaths")!.onclick = () => {
+    s.mapDeaths = s.mapDeaths === false;
+    void s.redraw?.();
+  };
   pane.querySelector<HTMLElement>("#map-reset")!.onclick = () => {
     zoom = 1;
     panX = 0;
@@ -3202,6 +3739,12 @@ async function drawMap(
   };
   const playerList = pane.querySelector<HTMLElement>("#map-player-list");
   if (playerList) playerList.scrollTop = s.mapPanelScroll ?? 0;
+  const streamsBox = pane.querySelector<HTMLDetailsElement>("#map-streams");
+  if (streamsBox) {
+    streamsBox.ontoggle = () => {
+      s.mapStreamsOpen = streamsBox.open;
+    };
+  }
   const playersBox = pane.querySelector<HTMLDetailsElement>("#map-players");
   if (playersBox) {
     playersBox.ontoggle = () => {
@@ -3316,6 +3859,29 @@ async function drawMap(
             .map(csvCell)
             .join(";"),
         );
+      }
+      if ((m.observers ?? []).length) {
+        lines.push("");
+        lines.push("Поток;WID;Ник;Гильдия;Точки своего трека;Игроков в потоке;Удары;Урон;Сообщений;Первая точка;Последняя точка");
+        for (const o of m.observers ?? []) {
+          lines.push(
+            [
+              String(o.stream),
+              String(o.wid),
+              o.nick,
+              o.guild,
+              String(o.points),
+              String(o.players),
+              String(o.hits),
+              String(o.damage),
+              String(o.chat),
+              o.first,
+              o.last,
+            ]
+              .map(csvCell)
+              .join(";"),
+          );
+        }
       }
       const path = await saveTextFile("\uFEFF" + lines.join("\r\n"), `${rec.name} — карта.csv`, "csv");
       if (status) status.textContent = path ? "CSV: " + path : "отменено";
@@ -3599,6 +4165,78 @@ function drawMapCanvas(
       ctx.fillStyle = "rgba(214,219,226,.8)";
       ctx.font = "10px Segoe UI";
       ctx.fillText(t.nick, x + 6, z + 3);
+    }
+  }
+  // Свои персонажи наблюдателей: отдельный зелёный слой с квадратной меткой.
+  for (const t of m.self_tracks ?? []) {
+    const pts = upto(t.points);
+    if (!pts.length) continue;
+    const cur = cutoff == null ? undefined : pointAt(t.points, cutoff);
+    if (cur) pts.push([cutoff!, cur.x, cur.z]);
+    if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
+    const color = "#5cc896";
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.min(4, 2 + zoom * 0.4);
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = px(p[1]), z = pz(p[2]);
+      if (i === 0) ctx.moveTo(x, z);
+      else ctx.lineTo(x, z);
+    });
+    ctx.stroke();
+    ctx.restore();
+    const last = pts[pts.length - 1];
+    if (last) {
+      const x = px(last[1]), z = pz(last[2]);
+      ctx.fillStyle = color;
+      ctx.fillRect(x - 3, z - 3, 6, 6);
+      ctx.strokeStyle = "rgba(255,255,255,.9)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x - 3, z - 3, 6, 6);
+      if (labels) {
+        ctx.font = "10px Segoe UI";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(10,12,16,.8)";
+        ctx.strokeText(t.nick, x + 6, z + 3);
+        ctx.fillStyle = color;
+        ctx.fillText(t.nick, x + 6, z + 3);
+      }
+    }
+  }
+  // Смерти игроков: черепок в точке гибели; видно только после времени смерти.
+  for (const d of m.deaths ?? []) {
+    if (d.x == null || d.z == null) continue;
+    if (cutoff != null && d.time > cutoff) continue;
+    const x = px(d.x);
+    const z = pz(d.z);
+    if (x < -20 || x > W + 20 || z < -20 || z > H + 20) continue;
+    const ring =
+      d.victim_clan === "Eternals" ? "#6aa0f0" : d.victim_clan === "Aura" ? "#f05a60" : "#c9d1dc";
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, z, 8.5, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(10,12,16,.88)";
+    ctx.fill();
+    ctx.strokeStyle = ring;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.font = "13px Segoe UI Symbol, Segoe UI";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#f2f5fa";
+    ctx.fillText("☠", x, z + 1);
+    ctx.restore();
+    if (zoom >= 1.55 || (selected && d.victim === selected.id)) {
+      ctx.font = "10px Segoe UI";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      const label = `${d.victim_nick || "#" + d.victim} · ${d.time_text}`;
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(8,10,14,.78)";
+      ctx.fillRect(x + 9, z - 11, tw + 8, 14);
+      ctx.fillStyle = "#f0b4b4";
+      ctx.fillText(label, x + 12, z);
     }
   }
   // Выбранный игрок.
@@ -4077,7 +4715,7 @@ async function drawGvgAll(
   pane.innerHTML = r.entries.length
     ? `<div class="gvg"><div class="gvg-session">▤ ${esc(r.entries[0].session_name)}</div>${r.entries
         .map((ev) => gvgEventHtml(ev))
-        .join("")}${gvgSummaryHtml(r.summary)}</div>`
+        .join("")}${gvgSummaryHtml(r.summary)}${gvgDeathsTablesHtml(r.deaths)}</div>`
     : `<div class="empty"><b>ГВГ пока нет</b>В выбранных записях нет драконов.</div>`;
   insp.innerHTML = `
     <h3>Всё ГВГ</h3>
