@@ -2166,15 +2166,19 @@ pub fn build_many(db: &Db, sessions: &[String]) -> Result<GvgReport, String> {
     })
 }
 
-/// Отчёт по нескольким записям только за один период ГВГ (`20:00`/`22:00`).
+/// Отчёт по нескольким записям только за один период ГВГ (`20:00`/`22:00`),
+/// при необходимости с датой: `13.12.2026 22:00`.
 pub fn build_period(db: &Db, sessions: &[String], period: &str) -> Result<GvgReport, String> {
     let mut r = if sessions.len() == 1 {
         build(db, &sessions[0])?
     } else {
         build_many(db, sessions)?
     };
-    if !period.trim().is_empty() {
-        r.events.retain(|e| e.event == period);
+    let (date, hour) = split_period(period);
+    if date.is_some() || !hour.is_empty() {
+        r.events.retain(|e| {
+            date.map(|d| e.date == d).unwrap_or(true) && (hour.is_empty() || e.event == hour)
+        });
         r.summary = build_summary(&r.events);
     }
     Ok(r)
@@ -5768,12 +5772,36 @@ fn gvg_window(ts: f64) -> Option<u32> {
     }
 }
 
+/// Период ГВГ может быть с датой: `13.12.2026 22:00` или просто `22:00`.
+/// Возвращает (дата, окно).
+fn split_period(period: &str) -> (Option<&str>, &str) {
+    let p = period.trim();
+    if let Some((a, b)) = p.split_once(' ') {
+        (Some(a.trim()), b.trim())
+    } else if p.contains(':') {
+        (None, p)
+    } else if p.contains('.') {
+        (Some(p), "")
+    } else {
+        (None, p)
+    }
+}
+
 /// Час попадает в выбранный период ГВГ: `20:00` → [20:00, 22:00) МСК.
 fn in_period(time: f64, period: &str) -> bool {
     if period.trim().is_empty() {
         return true;
     }
-    let Some(base) = period.split(':').next().and_then(|x| x.parse::<i64>().ok()) else {
+    let (date, hour) = split_period(period);
+    if let Some(date) = date {
+        if msk_date(time) != date {
+            return false;
+        }
+    }
+    if hour.trim().is_empty() {
+        return date.is_some();
+    }
+    let Some(base) = hour.split(':').next().and_then(|x| x.parse::<i64>().ok()) else {
         return true;
     };
     // Периодов вне окон ГВГ не существует.
@@ -5790,8 +5818,8 @@ fn in_period(time: f64, period: &str) -> bool {
     if !valid_day {
         return false;
     }
-    let hour = ((time + 3.0 * 3600.0) as i64).rem_euclid(86_400) / 3600;
-    hour >= base && hour < base + 2
+    let h = ((time + 3.0 * 3600.0) as i64).rem_euclid(86_400) / 3600;
+    h >= base && h < base + 2
 }
 
 /// Начало двухчасового окна ГВГ по времени МСК: `20:xx` и `21:xx` → `20:00`.
@@ -6834,6 +6862,12 @@ mod tests {
         assert!(!in_period(at(17, 20, 30), "20:00"));
         // Другие дни недели не ГВГ.
         assert_eq!(gvg_window(at(14, 20, 30)), None);
+        // Дата в периоде фильтрует конкретное событие.
+        assert_eq!(split_period("13.12.2026 22:00"), (Some("13.12.2026"), "22:00"));
+        assert!(in_period(at(13, 20, 30), "13.12.2026 20:00"));
+        assert!(!in_period(at(13, 20, 30), "14.12.2026 20:00"));
+        assert!(in_period(at(13, 20, 30), "13.12.2026"));
+        assert!(in_period(at(13, 20, 30), ""));
     }
 
     #[test]

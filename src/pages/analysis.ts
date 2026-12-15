@@ -703,7 +703,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           if (!cur || !id) return;
           const out = document.getElementById("focus-export-status");
           if (out) out.textContent = "выгружаю…";
-          void gvgFocusExport(cur.path, id, state.focusPeriod || undefined)
+          void gvgFocusExport(cur.path, id, state.focusPeriod || undefined, gvgDate(state))
             .then((files) => {
               const el = document.getElementById("focus-export-status");
               if (el) {
@@ -902,7 +902,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           if (picked.length && period) {
             const box = document.getElementById("gvg-export-status");
             if (box) box.textContent = `собираю полный PDF за ${period}…`;
-            void gvgPeriodPdf(picked, period)
+            void gvgPeriodPdf(picked, period, gvgDate(state))
               .then((res) => {
                 const out = document.getElementById("gvg-export-status");
                 if (!out) return;
@@ -1320,6 +1320,11 @@ function attachPaneExport(root: HTMLElement, s: State): void {
       .catch((e) => alert(String(e)));
   });
   pane.append(bar);
+}
+
+/** Дата выбранного события для фильтра ГВГ (только в режиме событий). */
+function gvgDate(s: State): string | undefined {
+  return s.eventMode ? s.gvgEventDate : undefined;
 }
 
 function visibleRecs(s: State): { r: Recording; i: number }[] {
@@ -1895,11 +1900,11 @@ async function drawGvg(
     insp.innerHTML = `<h3>Драконы ГВГ</h3><div class="muted" style="font-size:12px">Выберите одну или несколько записей.</div>`;
     return;
   }
-  const key = `${picked.join("|")}|${s.eventMode ? s.gvgEventPeriod ?? "" : ""}`;
+  const key = `${picked.join("|")}|${s.eventMode ? s.gvgEventPeriod ?? "" : ""}|${gvgDate(s) ?? ""}`;
   if (!s.gvg || s.gvgRec !== key) {
     s.gvg =
       s.eventMode && s.gvgEventPeriod
-        ? await gvgReportManyPeriod(picked, s.gvgEventPeriod)
+        ? await gvgReportManyPeriod(picked, s.gvgEventPeriod, gvgDate(s))
         : picked.length === 1
           ? await gvgReport(picked[0])
           : await gvgReportMany(picked);
@@ -2222,7 +2227,7 @@ async function drawGvgFocus(
 ): Promise<void> {
   list.innerHTML = recList(s);
   const period = s.focusPeriod ?? "";
-  const focusKey = `${rec.path}|${period}`;
+  const focusKey = `${rec.path}|${period}|${gvgDate(s) ?? ""}`;
   if (s.focusRec !== focusKey) {
     s.focusData = undefined;
     s.focusId = 0;
@@ -2230,7 +2235,7 @@ async function drawGvgFocus(
     s.focusDuel = undefined;
     s.focusDuelKey = undefined;
   }
-  if (!s.focusData) s.focusData = await gvgFocus(rec.path, s.focusId ?? 0, period || undefined);
+  if (!s.focusData) s.focusData = await gvgFocus(rec.path, s.focusId ?? 0, period || undefined, gvgDate(s));
   const f = s.focusData;
   if (period && f.periods.length && !f.periods.includes(period)) {
     s.focusPeriod = "";
@@ -2370,14 +2375,14 @@ async function drawGvgFocus(
       onSelect: (i) => {
         const peer = peers[i];
         if (!peer) return;
-        const key = `${rec.path}|${f.id}|${peer.peer.id}|${period}`;
+        const key = `${rec.path}|${f.id}|${peer.peer.id}|${period}|${gvgDate(s) ?? ""}`;
         if (s.focusDuelKey === key) {
           s.focusDuelKey = undefined;
           s.focusDuel = undefined;
           void drawView(root, s);
           return;
         }
-        void gvgDuel(rec.path, f.id, peer.peer.id, period || undefined)
+        void gvgDuel(rec.path, f.id, peer.peer.id, period || undefined, gvgDate(s))
           .then((d) => {
             s.focusDuel = d;
             s.focusDuelKey = key;
@@ -2454,12 +2459,12 @@ async function drawStructures(
   const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
   list.innerHTML = recListPick(s, new Set(picked));
   const period = s.structuresPeriod ?? "";
-  const key = `${picked.join("|")}|${period}`;
+  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
   if (!s.structures || s.structuresKey !== key) {
     s.structures =
       picked.length > 1
-        ? await gvgStructuresMany(picked, period)
-        : await gvgStructures(rec.path, period);
+        ? await gvgStructuresMany(picked, period, gvgDate(s))
+        : await gvgStructures(rec.path, period, gvgDate(s));
     s.structuresKey = key;
     s.stView = undefined;
   }
@@ -3006,10 +3011,10 @@ async function drawGvgDeaths(
   const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
   list.innerHTML = recListPick(s, new Set(picked));
   const period = s.deathsPeriod ?? "";
-  const key = `${picked.join("|")}|${period}`;
+  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
   if (s.deathsKey !== key) {
     s.deathsKey = key;
-    s.deathsData = await gvgDeaths(picked, period || undefined);
+    s.deathsData = await gvgDeaths(picked, period || undefined, gvgDate(s));
     s.deathsClass = undefined;
     s.deathsClan = undefined;
     s.deathsPlayer = undefined;
@@ -3230,12 +3235,12 @@ async function drawPlayers(
   const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
   list.innerHTML = recListPick(s, new Set(picked));
   const period = s.playersPeriod ?? "";
-  const key = `${picked.join("|")}|${period}`;
+  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
   if (!s.playersReport || s.playersKey !== key) {
     s.playersReport =
       picked.length > 1
-        ? await gvgPlayersMany(picked, period || undefined)
-        : await gvgPlayers(rec.path, period || undefined);
+        ? await gvgPlayersMany(picked, period || undefined, gvgDate(s))
+        : await gvgPlayers(rec.path, period || undefined, gvgDate(s));
     s.playersKey = key;
   }
   const r = s.playersReport;
@@ -3569,12 +3574,12 @@ async function drawMap(
   const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
   list.innerHTML = recListPick(s, new Set(picked));
   const period = s.mapPeriod ?? "";
-  const key = `${picked.join("|")}|${period}`;
+  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
   if (!s.mapData || s.mapKey !== key) {
     s.mapData =
       picked.length > 1
-        ? await gvgMapMany(picked, period)
-        : await gvgMap(rec.path, period);
+        ? await gvgMapMany(picked, period, gvgDate(s))
+        : await gvgMap(rec.path, period, gvgDate(s));
     s.mapKey = key;
     s.mapPlayer = undefined;
     s.mapHidden = new Set();
@@ -3591,10 +3596,10 @@ async function drawMap(
   }
   const m = s.mapData;
   if (s.mapHp) {
-    const skey = `${rec.path}|${period}`;
+    const skey = `${rec.path}|${period}|${gvgDate(s) ?? ""}`;
     if (!s.mapStructures || s.mapStructuresKey !== skey) {
       try {
-        s.mapStructures = await gvgStructures(rec.path, period);
+        s.mapStructures = await gvgStructures(rec.path, period, gvgDate(s));
         s.mapStructuresKey = skey;
       } catch {
         s.mapStructures = undefined;

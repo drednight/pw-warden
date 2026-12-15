@@ -276,30 +276,31 @@ export async function gvgReport(session: string): Promise<GvgReport> {
 }
 
 /** История HP башен и кристаллов. */
-export async function gvgStructures(session: string, period?: string): Promise<StructuresReport> {
+export async function gvgStructures(session: string, period?: string, date?: string): Promise<StructuresReport> {
   if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
-  return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null });
+  return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null, date: date ?? null });
 }
 
 /** Строения ГВГ по нескольким записям без задвоений. */
 export async function gvgStructuresMany(
   sessions: string[],
   period?: string,
+  date?: string,
 ): Promise<StructuresReport> {
   if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
-  return invoke<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null });
+  return invoke<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null, date: date ?? null });
 }
 
 /** Лог смертей игроков по записям (период: пусто, 20:00 или 22:00). */
-export async function gvgDeaths(sessions: string[], period?: string): Promise<GvgDeaths> {
+export async function gvgDeaths(sessions: string[], period?: string, date?: string): Promise<GvgDeaths> {
   if (!inTauri()) {
     return { session: sessions.join(" | "), period: period ?? "", note: "лог смертей доступен только в приложении PW Warden", periods: [], deaths: [], players: [], clan_stats: [], other_kills: 0, classes: [], clans: [] };
   }
-  return invoke<GvgDeaths>("gvg_deaths", { sessions, period: period ?? null });
+  return invoke<GvgDeaths>("gvg_deaths", { sessions, period: period ?? null, date: date ?? null });
 }
 
 /** Карта ГВГ по позициям X/Z. */
-export async function gvgMap(session: string, period?: string): Promise<GvgMap> {
+export async function gvgMap(session: string, period?: string, date?: string): Promise<GvgMap> {
   if (!inTauri()) {
     return {
       min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
@@ -307,11 +308,11 @@ export async function gvgMap(session: string, period?: string): Promise<GvgMap> 
       players: 0, points: 0, periods: [], note: "карта доступна только в приложении PW Warden",
     };
   }
-  return invoke<GvgMap>("gvg_map", { session, period: period ?? null });
+  return invoke<GvgMap>("gvg_map", { session, period: period ?? null, date: date ?? null });
 }
 
 /** Карта ГВГ по нескольким записям без задвоения точек. */
-export async function gvgMapMany(sessions: string[], period?: string): Promise<GvgMap> {
+export async function gvgMapMany(sessions: string[], period?: string, date?: string): Promise<GvgMap> {
   if (!inTauri()) {
     return {
       min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
@@ -319,7 +320,7 @@ export async function gvgMapMany(sessions: string[], period?: string): Promise<G
       players: 0, points: 0, periods: [], note: "карта доступна только в приложении PW Warden",
     };
   }
-  return invoke<GvgMap>("gvg_map_many", { sessions, period: period ?? null });
+  return invoke<GvgMap>("gvg_map_many", { sessions, period: period ?? null, date: date ?? null });
 }
 
 /** Сохранить PNG карты ГВГ. `base64` — данные canvas без префикса data:. */
@@ -347,18 +348,19 @@ export async function saveHtmlPdf(html: string, name: string): Promise<string> {
 }
 
 /** Сводка по всем игрокам записи. */
-export async function gvgPlayers(session: string, period?: string): Promise<PlayersReport> {
+export async function gvgPlayers(session: string, period?: string, date?: string): Promise<PlayersReport> {
   if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
-  return invoke<PlayersReport>("gvg_players", { session, period: period ?? null });
+  return invoke<PlayersReport>("gvg_players", { session, period: period ?? null, date: date ?? null });
 }
 
 /** Сводка по игрокам из нескольких записей без задвоений. */
 export async function gvgPlayersMany(
   sessions: string[],
   period?: string,
+  date?: string,
 ): Promise<PlayersReport> {
   if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
-  return invoke<PlayersReport>("gvg_players_many", { sessions, period: period ?? null });
+  return invoke<PlayersReport>("gvg_players_many", { sessions, period: period ?? null, date: date ?? null });
 }
 
 /** Кто держал персонажа в ассисте (выделял целью) в записи. */
@@ -386,7 +388,7 @@ export async function gvgAssist(session: string, query: string): Promise<GvgAssi
 }
 
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
-export async function gvgFocus(session: string, id: number, period?: string): Promise<GvgFocus> {
+export async function gvgFocus(session: string, id: number, period?: string, date?: string): Promise<GvgFocus> {
   if (!inTauri()) {
     return {
       id,
@@ -408,13 +410,13 @@ export async function gvgFocus(session: string, id: number, period?: string): Pr
       note: "разбор ГВГ доступен только в приложении PW Warden",
     };
   }
-  return invoke<GvgFocus>("gvg_focus", { session, id, period: period ?? null });
+  return invoke<GvgFocus>("gvg_focus", { session, id, period: period ?? null, date: date ?? null });
 }
 
 /** Выгрузить разбор фокуса ГВГ в CSV + Markdown. */
-export async function gvgFocusExport(session: string, id: number, period?: string): Promise<string[]> {
+export async function gvgFocusExport(session: string, id: number, period?: string, date?: string): Promise<string[]> {
   if (!inTauri()) return [];
-  return invoke<string[]>("gvg_focus_export", { session, id, period: period ?? null });
+  return invoke<string[]>("gvg_focus_export", { session, id, period: period ?? null, date: date ?? null });
 }
 
 /** Удары между двумя персонажами: A по B и B по A. */
@@ -423,11 +425,12 @@ export async function gvgDuel(
   a: number,
   b: number,
   period?: string,
+  date?: string,
 ): Promise<FocusDuel> {
   if (!inTauri()) {
     return { a, b, a_nick: "", b_nick: "", a_damage: 0, b_damage: 0, a_hits: 0, b_hits: 0, hits: [], note: "только в приложении" };
   }
-  return invoke<FocusDuel>("gvg_duel", { session, a, b, period: period ?? null });
+  return invoke<FocusDuel>("gvg_duel", { session, a, b, period: period ?? null, date: date ?? null });
 }
 
 /** Отчёт ГВГ по выбранным записям без двойного счёта. */
@@ -437,9 +440,9 @@ export async function gvgReportMany(sessions: string[]): Promise<GvgReport> {
 }
 
 /** Отчёт ГВГ по выбранным записям только за один период. */
-export async function gvgReportManyPeriod(sessions: string[], period: string): Promise<GvgReport> {
+export async function gvgReportManyPeriod(sessions: string[], period: string, date?: string): Promise<GvgReport> {
   if (!inTauri()) return { session: "объединённый", events: [], summary: { dragons: [], clans: [] }, note: "только в приложении" };
-  return invoke<GvgReport>("gvg_report_many_period", { sessions, period });
+  return invoke<GvgReport>("gvg_report_many_period", { sessions, period, date: date ?? null });
 }
 
 /** Список ГВГ-событий (дата + окно) со всеми источниками. */
@@ -478,9 +481,9 @@ export async function gvgPdf(session: string): Promise<PdfResult> {
 }
 
 /** Полный PDF по ГВГ за период (`20:00`/`22:00`): драконы, смерти, машины. */
-export async function gvgPeriodPdf(sessions: string[], period: string): Promise<PdfResult> {
+export async function gvgPeriodPdf(sessions: string[], period: string, date?: string): Promise<PdfResult> {
   if (!inTauri()) throw new Error("PDF доступен только в приложении PW Warden");
-  return invoke<PdfResult>("gvg_period_pdf", { sessions, period });
+  return invoke<PdfResult>("gvg_period_pdf", { sessions, period, date: date ?? null });
 }
 
 /** Проверить, готов ли точный PDF: Python и пакеты. */

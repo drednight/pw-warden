@@ -3720,16 +3720,29 @@ fn gvg_assist(
     gvg::assist(&db, &session, &query)
 }
 
+/// Период ГВГ с датой: `13.12.2026 22:00`, если дата передана.
+fn event_period(period: Option<String>, date: Option<String>) -> String {
+    let p = period.unwrap_or_default();
+    let d = date.unwrap_or_default();
+    match (p.trim().is_empty(), d.trim().is_empty()) {
+        (false, false) => format!("{} {}", d.trim(), p.trim()),
+        (false, true) => p,
+        (true, false) => d,
+        _ => String::new(),
+    }
+}
+
 /// Лог смертей игроков по одной или нескольким записям (с периодом ГВГ).
 #[tauri::command]
 fn gvg_deaths(
     state: tauri::State<DbState>,
     sessions: Vec<String>,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::GvgDeaths, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::deaths(&db, &sessions, period.as_deref().unwrap_or(""))
+    gvg::deaths(&db, &sessions, &event_period(period, date))
 }
 
 /// Декодер base64 для PNG из canvas (без внешних крейтов).
@@ -3823,10 +3836,11 @@ fn gvg_structures(
     state: tauri::State<DbState>,
     session: String,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::StructuresReport, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::structures(&db, &session, period.as_deref().unwrap_or(""))
+    gvg::structures(&db, &session, &event_period(period, date))
 }
 
 /// Строения ГВГ по нескольким записям без задвоений.
@@ -3835,10 +3849,11 @@ fn gvg_structures_many(
     state: tauri::State<DbState>,
     sessions: Vec<String>,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::StructuresReport, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::structures_many(&db, &sessions, period.as_deref().unwrap_or(""))
+    gvg::structures_many(&db, &sessions, &event_period(period, date))
 }
 
 /// Карта ГВГ по позициям X/Z.
@@ -3847,10 +3862,11 @@ fn gvg_map(
     state: tauri::State<DbState>,
     session: String,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::GvgMap, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::map(&db, &session, period.as_deref().unwrap_or(""))
+    gvg::map(&db, &session, &event_period(period, date))
 }
 
 /// Карта ГВГ по нескольким записям без задвоения точек.
@@ -3859,10 +3875,11 @@ fn gvg_map_many(
     state: tauri::State<DbState>,
     sessions: Vec<String>,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::GvgMap, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::map_many(&db, &sessions, period.as_deref().unwrap_or(""))
+    gvg::map_many(&db, &sessions, &event_period(period, date))
 }
 
 /// Разбор ГВГ вокруг одного персонажа: кто его бил и кого бил он.
@@ -3874,10 +3891,11 @@ fn gvg_focus(
     session: String,
     id: u32,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::GvgFocus, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::focus(&db, &session, id, period.as_deref().unwrap_or(""))
+    gvg::focus(&db, &session, id, &event_period(period, date))
 }
 
 /// Сводка по игрокам: урон, полученный урон, машины, убийства/смерти.
@@ -3886,10 +3904,11 @@ fn gvg_players(
     state: tauri::State<DbState>,
     session: String,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::PlayersReport, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::players(&db, &session, period.as_deref().unwrap_or(""))
+    gvg::players(&db, &session, &event_period(period, date))
 }
 
 /// Сводка по игрокам из нескольких записей без задвоений.
@@ -3898,10 +3917,11 @@ fn gvg_players_many(
     state: tauri::State<DbState>,
     sessions: Vec<String>,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::PlayersReport, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::players_many(&db, &sessions, period.as_deref().unwrap_or(""))
+    gvg::players_many(&db, &sessions, &event_period(period, date))
 }
 
 /// Выгрузить разбор фокуса ГВГ в файлы (CSV + Markdown).
@@ -3911,6 +3931,7 @@ fn gvg_focus_export(
     session: String,
     id: u32,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<Vec<String>, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
@@ -3923,7 +3944,7 @@ fn gvg_focus_export(
         &db,
         &session,
         id,
-        period.as_deref().unwrap_or(""),
+        &event_period(period, date),
         &dir,
     )?;
     Ok(files
@@ -3940,10 +3961,11 @@ fn gvg_duel(
     a: u32,
     b: u32,
     period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::FocusDuel, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::duel(&db, &session, a, b, period.as_deref().unwrap_or(""))
+    gvg::duel(&db, &session, a, b, &event_period(period, date))
 }
 
 /// Отчёт ГВГ по выбранным записям без двойного счёта.
@@ -3963,10 +3985,11 @@ fn gvg_report_many_period(
     state: tauri::State<DbState>,
     sessions: Vec<String>,
     period: String,
+    date: Option<String>,
 ) -> Result<gvg::GvgReport, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::build_period(&db, &sessions, &period)
+    gvg::build_period(&db, &sessions, &event_period(Some(period), date))
 }
 
 /// Список ГВГ-событий (дата + окно) со всеми источниками.
@@ -4344,16 +4367,19 @@ fn gvg_period_pdf(
     state: tauri::State<DbState>,
     sessions: Vec<String>,
     period: String,
+    date: Option<String>,
 ) -> Result<PdfResult, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    let report = gvg::build_period(&db, &sessions, &period)?;
+    // Фильтр может быть с датой, а подписи в PDF остаются по окну ГВГ.
+    let filter = event_period(Some(period.clone()), date.clone());
+    let report = gvg::build_period(&db, &sessions, &filter)?;
     if report.events.is_empty() {
         return Err(format!("нет ГВГ за период {period}"));
     }
-    let death_info = gvg::deaths(&db, &sessions, &period)?;
+    let death_info = gvg::deaths(&db, &sessions, &filter)?;
     let death_all = gvg::deaths(&db, &sessions, "")?;
-    let structs = gvg::structures_many(&db, &sessions, &period)?;
+    let structs = gvg::structures_many(&db, &sessions, &filter)?;
     drop(db);
     let dir = if sessions.len() == 1 {
         let name = Path::new(&sessions[0])
@@ -4366,7 +4392,10 @@ fn gvg_period_pdf(
     };
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
-    let tag = period.replace(':', "-");
+    let tag = match date {
+        Some(d) if !d.trim().is_empty() => format!("{}_{}", d.replace('.', "-"), period.replace(':', "-")),
+        _ => period.replace(':', "-"),
+    };
     let html_path = dir.join(format!("ГВГ_{tag}_полный.html"));
     std::fs::write(&html_path, gvg::html_full(&report, &period, Some(&death_info), Some(&structs), Some(&death_all)))
         .map_err(|e| format!("не удалось записать {}: {e}", html_path.display()))?;
