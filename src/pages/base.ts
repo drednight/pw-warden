@@ -164,8 +164,8 @@ export async function renderBase(): Promise<PageResult> {
             ? `<div class="card" style="margin:0"><div class="hd"><span class="t">Скрытые</span><span class="right"><span class="chip">${data.rows.length}</span></span></div>
                  <div class="bd"><div class="filelist">${data.rows
                    .map(
-                     (r, i) => `<div class="file"><span>${r[0] === "guild" ? "♜" : "◈"}</span>
-                       <span class="nm">${esc(r[0] === "guild" ? r[3] : r[2]) || "без имени"}</span>
+                     (r, i) => `<div class="file"><span>${r[0].endsWith("guild") ? "♜" : "◈"}</span>
+                       <span class="nm">${esc(r[0].endsWith("guild") ? r[3] : r[2]) || "без имени"}</span>
                        <span class="sz">${esc(r[0])} · ${esc(r[1])}</span>
                        <button class="btn sm" data-restore-hidden="${i}">вернуть</button></div>`,
                    )

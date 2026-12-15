@@ -2042,6 +2042,8 @@ impl Db {
                 "SELECT m.character_id,m.nickname,s.started_at,m.merit
                  FROM clan_members m JOIN sessions s ON s.id=m.session_id
                  WHERE s.started_at>0 AND m.merit<>''
+                   AND NOT EXISTS (SELECT 1 FROM hidden_entities h
+                                   WHERE h.entity='merit_character' AND h.entity_id=m.character_id)
                  ORDER BY s.started_at, m.character_id",
             )
             .map_err(|e| e.to_string())?;
@@ -2075,6 +2077,8 @@ impl Db {
                  LEFT JOIN guilds g ON g.id=CAST(o.entity_key AS INTEGER)
                  WHERE o.parser='tables.guilds' AND o.field='Рейтинг единства'
                    AND s.started_at>0
+                   AND NOT EXISTS (SELECT 1 FROM hidden_entities h
+                                   WHERE h.entity='merit_guild' AND h.entity_id=CAST(o.entity_key AS INTEGER))
                  ORDER BY s.started_at",
             )
             .map_err(|e| e.to_string())?;
@@ -2725,8 +2729,8 @@ impl Db {
         let mut rows: Vec<Vec<String>> = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
             "SELECT h.entity,h.entity_id,COALESCE(c.nickname,'')
-             FROM hidden_entities h LEFT JOIN characters c ON h.entity='character' AND c.id=h.entity_id
-             WHERE h.entity='character' ORDER BY h.entity_id",
+             FROM hidden_entities h LEFT JOIN characters c ON h.entity IN ('character','merit_character') AND c.id=h.entity_id
+             WHERE h.entity IN ('character','merit_character') ORDER BY h.entity_id",
         ) {
             if let Ok(it) = stmt.query_map([], |r| {
                 Ok(vec![
@@ -2743,8 +2747,8 @@ impl Db {
         }
         if let Ok(mut stmt) = self.conn.prepare(
             "SELECT h.entity,h.entity_id,COALESCE(g.name,'')
-             FROM hidden_entities h LEFT JOIN guilds g ON h.entity='guild' AND g.id=h.entity_id
-             WHERE h.entity='guild' ORDER BY h.entity_id",
+             FROM hidden_entities h LEFT JOIN guilds g ON h.entity IN ('guild','merit_guild') AND g.id=h.entity_id
+             WHERE h.entity IN ('guild','merit_guild') ORDER BY h.entity_id",
         ) {
             if let Ok(it) = stmt.query_map([], |r| {
                 Ok(vec![
@@ -3742,6 +3746,54 @@ mod tests {
         assert_eq!(count("SELECT COUNT(*) FROM characters"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM manual_overrides"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM hidden_entities"), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merit_hides_only_merit_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-merit-{}-{}",
+            std::process::id(),
+            now_iso()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.conn
+            .execute("INSERT INTO sessions(id,path,started_at) VALUES(1,'/a',100)", [])
+            .unwrap();
+        db.conn
+            .execute("INSERT INTO characters(id,nickname) VALUES(1,'A'),(2,'B')", [])
+            .unwrap();
+        db.conn
+            .execute("INSERT INTO guilds(id,name,unity) VALUES(10,'G1',5),(20,'G2',7)", [])
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO clan_members(session_id,character_id,nickname,merit)
+                 VALUES(1,1,'A','10'),(1,2,'B','20')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO observations(session_id,parser,entity,entity_key,field,value)
+                 VALUES(1,'tables.guilds','guild','10','Рейтинг единства','100'),
+                       (1,'tables.guilds','guild','20','Рейтинг единства','200')",
+                [],
+            )
+            .unwrap();
+
+        db.hide_entity("merit_character", 1).unwrap();
+        db.hide_entity("merit_guild", 10).unwrap();
+
+        let merit_ids: Vec<u32> = db.merit_points().unwrap().into_iter().map(|p| p.0).collect();
+        let unity_ids: Vec<u32> = db.unity_points().unwrap().into_iter().map(|p| p.0).collect();
+        assert_eq!(merit_ids, vec![2]);
+        assert_eq!(unity_ids, vec![20]);
+        assert_eq!(db.characters().unwrap().len(), 2);
+        assert_eq!(db.guilds().unwrap().len(), 2);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

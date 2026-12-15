@@ -1,5 +1,5 @@
 /** «Доблесть»: недельная доблесть клана и месячное единство гильдий. */
-import { meritClan, meritUnity, rosterExport } from "../api";
+import { meritClan, meritHide, meritUnity, rosterExport } from "../api";
 import { mountGrid } from "../components/grid";
 import type { MeritPoint, PageResult, UnityPoint } from "../types";
 import { esc, num } from "../util";
@@ -195,12 +195,36 @@ export async function renderMerit(): Promise<PageResult> {
       let sortDir = "desc";
       let filterDay = 0;
 
-      const weeks = Array.from(new Set(clan.map((p) => weekStartOf(p.ts)))).sort().reverse();
-      const months = Array.from(new Set(unity.map((p) => unityMonthKey(p.ts)))).sort();
+      let weeks = Array.from(new Set(clan.map((p) => weekStartOf(p.ts)))).sort().reverse();
+      let months = Array.from(new Set(unity.map((p) => unityMonthKey(p.ts)))).sort();
       week = weeks[0] ?? "";
       month = months[months.length - 1] ?? "";
       weekB = weeks[0] ?? "";
       weekA = weeks[1] ?? weeks[0] ?? "";
+
+      const refreshWeeks = () => {
+        weeks = Array.from(new Set(clan.map((p) => weekStartOf(p.ts)))).sort().reverse();
+        if (!weeks.includes(week)) week = weeks[0] ?? "";
+        if (!weeks.includes(weekA)) weekA = weeks[0] ?? "";
+        if (!weeks.includes(weekB)) weekB = weeks[0] ?? "";
+      };
+      const removeClan = async (id: number) => {
+        await meritHide("character", id);
+        for (let i = clan.length - 1; i >= 0; i--) {
+          if (clan[i].id === id) clan.splice(i, 1);
+        }
+        refreshWeeks();
+        draw();
+      };
+      const removeUnity = async (id: number) => {
+        await meritHide("guild", id);
+        for (let i = unity.length - 1; i >= 0; i--) {
+          if (unity[i].id === id) unity.splice(i, 1);
+        }
+        months = Array.from(new Set(unity.map((p) => unityMonthKey(p.ts)))).sort();
+        if (!months.includes(month)) month = months[months.length - 1] ?? "";
+        draw();
+      };
 
       const draw = () => {
         root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((b) => {
@@ -222,9 +246,10 @@ export async function renderMerit(): Promise<PageResult> {
             (v) => { sortKey = v; draw(); },
             (v) => { sortDir = v; draw(); },
             (v) => { filterDay = v; draw(); },
+            removeClan,
           );
         } else if (tab === "unity") {
-          drawUnity(controls, grid, months, month, unity, icons, (m) => { month = m; draw(); });
+          drawUnity(controls, grid, months, month, unity, icons, (m) => { month = m; draw(); }, removeUnity);
         } else {
           drawRoster(
             controls,
@@ -235,6 +260,7 @@ export async function renderMerit(): Promise<PageResult> {
             clan,
             (v) => { weekA = v; draw(); },
             (v) => { weekB = v; draw(); },
+            removeClan,
           );
         }
       };
@@ -264,6 +290,7 @@ function drawClan(
   onSortKey: (v: string) => void,
   onSortDir: (v: string) => void,
   onFilterDay: (v: number) => void,
+  onDelete: (id: number) => Promise<void>,
 ): void {
   if (!weeks.length) {
     controls.innerHTML = "";
@@ -368,6 +395,10 @@ function drawClan(
     {
       defaultWrap: true,
       noFilter: Array.from({ length: 3 + days.length + 1 }, (_, i) => i),
+      onDeleteRow: async (i) => {
+        const r = shown[i];
+        if (r) await onDelete(r.id);
+      },
     },
   );
 }
@@ -397,6 +428,7 @@ function drawRoster(
   points: MeritPoint[],
   onA: (v: string) => void,
   onB: (v: string) => void,
+  onDelete: (id: number) => Promise<void>,
 ): void {
   if (weeks.length < 2) {
     controls.innerHTML = "";
@@ -477,7 +509,14 @@ function drawRoster(
   grid.innerHTML = `<div class="mchart"><div class="mchart-title">Состав клана: ${weekLabel(weekA)} → ${weekLabel(weekB)}</div>
       <div class="muted" style="font-size:11px">Показаны пришедшие, ушедшие и изменившие доблесть. Остальные не выводятся.</div></div>
     <div data-gridbox="merit-roster"></div>`;
-  mountGrid(grid, "merit-roster", header, rows, { defaultWrap: true, noFilter: [1] });
+  mountGrid(grid, "merit-roster", header, rows, {
+    defaultWrap: true,
+    noFilter: [1],
+    onDeleteRow: async (i) => {
+      const id = Number(rows[i]?.[1]);
+      if (id) await onDelete(id);
+    },
+  });
 }
 
 function drawUnity(
@@ -488,6 +527,7 @@ function drawUnity(
   points: UnityPoint[],
   icons: Record<string, string[]>,
   onMonth: (m: string) => void,
+  onDelete: (id: number) => Promise<void>,
 ): void {
   if (!months.length) {
     controls.innerHTML = "";
@@ -557,6 +597,10 @@ function drawUnity(
     {
       defaultWrap: true,
       noFilter: Array.from({ length: 4 + shown.length + 1 }, (_, i) => i),
+      onDeleteRow: async (i) => {
+        const r = rows[i];
+        if (r) await onDelete(r.id);
+      },
     },
   );
 }

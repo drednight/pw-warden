@@ -154,6 +154,12 @@ export async function meritUnity(): Promise<UnityPoint[]> {
   return invoke<UnityPoint[]>("merit_unity");
 }
 
+/** Удалить персонажа или гильдию из страницы «Доблесть». */
+export async function meritHide(entity: "character" | "guild", id: number): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("merit_hide", { entity, id });
+}
+
 /** Выгрузить сравнение состава клана в `Данные\отчёты\Доблесть`. */
 export async function rosterExport(
   name: string,

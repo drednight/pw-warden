@@ -3937,6 +3937,8 @@ function pointAt(
   t: number,
 ): { x: number; z: number; idx: number; time: number } | undefined {
   if (!points.length) return undefined;
+  const first = points[0];
+  if (t < first[0]) return undefined;
   const idx = points.findIndex((p) => p[0] > t);
   const i = idx < 0 ? points.length - 1 : Math.max(0, idx - 1);
   const p = points[i];
@@ -3952,7 +3954,6 @@ function pointAt(
 function stillSeconds(points: [number, number, number][], cutoff: number): number {
   const cur = pointAt(points, cutoff);
   if (!cur || !points.length) return Infinity;
-  const last = points[points.length - 1][0];
   let start = cur.time;
   for (let i = cur.idx; i > 0; i--) {
     const a = points[i];
@@ -3960,7 +3961,7 @@ function stillSeconds(points: [number, number, number][], cutoff: number): numbe
     if (Math.hypot(a[1] - b[1], a[2] - b[2]) > 8) break;
     start = b[0];
   }
-  return Math.max(0, Math.max(cutoff, last) - start);
+  return Math.max(0, cutoff - start);
 }
 
 /** Последнее известное значение серии на выбранное время. */
@@ -4301,6 +4302,7 @@ function drawMapCanvas(
     for (const t of order) {
       if (selected && t.id === selected.id) continue;
       const pos = cutoff == null ? undefined : pointAt(t.points, cutoff);
+      if (cutoff != null && !pos) continue;
       const last = t.points[t.points.length - 1];
       if (!last) continue;
       const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
