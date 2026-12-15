@@ -576,17 +576,18 @@ export async function dbCompareNew(a: string, b: string): Promise<TableData> {
 export interface Settings {
   my_nick: string;
   auto_decode: boolean;
+  map_stand_sec: number;
 }
 
 /** Настройки приложения. */
 export async function settingsGet(): Promise<Settings> {
-  if (!inTauri()) return { my_nick: "", auto_decode: true };
+  if (!inTauri()) return { my_nick: "", auto_decode: true, map_stand_sec: 60 };
   return invoke<Settings>("settings_get");
 }
 
-export async function settingsSave(myNick: string, autoDecode: boolean): Promise<void> {
+export async function settingsSave(myNick: string, autoDecode: boolean, mapStandSec: number): Promise<void> {
   if (!inTauri()) return;
-  await invoke("settings_save", { myNick, autoDecode });
+  await invoke("settings_save", { myNick, autoDecode, mapStandSec });
 }
 
 /** Происхождение значений: откуда взято поле персонажа или гильдии. */

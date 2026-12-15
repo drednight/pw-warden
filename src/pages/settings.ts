@@ -23,6 +23,16 @@ export function renderSettings(): PageResult {
           <span class="muted" id="profile-log" style="font-size:12px"></span>
         </div>
       </div></div>
+      <div class="card"><div class="hd"><span class="t">Карта ГВГ</span></div><div class="bd">
+        <div class="field"><label>Скрывать стоящих с карты через, сек</label>
+          <input id="map-stand-sec" type="number" min="5" max="3600" step="5" placeholder="60" />
+          <div class="muted" style="font-size:11px">Игрок, который стоит на месте дольше этого времени, исчезает с карты вместе с ником. По умолчанию 60 секунд.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button class="btn pri" id="save-map">Сохранить</button>
+          <span class="muted" id="map-settings-log" style="font-size:12px"></span>
+        </div>
+      </div></div>
       <div class="card"><div class="hd"><span class="t">Пути и данные</span></div><div class="bd">
         <div class="kv">
           <span class="k">Мои записи</span><span class="v">Данные\\Записи\\Мои</span>
@@ -50,17 +60,29 @@ export function renderSettings(): PageResult {
       };
       const nick = root.querySelector<HTMLInputElement>("#my-nick");
       const profileLog = root.querySelector<HTMLElement>("#profile-log");
+      const standInput = root.querySelector<HTMLInputElement>("#map-stand-sec");
+      const mapLog = root.querySelector<HTMLElement>("#map-settings-log");
+      let autoDecode = true;
+      let mapStandSec = 60;
       void settingsGet().then((s) => {
         if (nick) nick.value = s.my_nick;
+        autoDecode = s.auto_decode;
+        mapStandSec = s.map_stand_sec ?? 60;
+        if (standInput) standInput.value = String(mapStandSec);
       });
-      root.querySelector("#save-profile")?.addEventListener("click", async () => {
+      const saveAll = async (out: HTMLElement | null) => {
+        const sec = Math.max(5, Math.min(3600, Math.round(Number(standInput?.value) || mapStandSec)));
+        mapStandSec = sec;
+        if (standInput) standInput.value = String(sec);
         try {
-          await settingsSave(nick?.value.trim() ?? "", true);
-          if (profileLog) profileLog.textContent = "сохранено";
+          await settingsSave(nick?.value.trim() ?? "", autoDecode, mapStandSec);
+          if (out) out.textContent = "сохранено";
         } catch (e) {
-          if (profileLog) profileLog.textContent = String(e);
+          if (out) out.textContent = String(e);
         }
-      });
+      };
+      root.querySelector("#save-profile")?.addEventListener("click", () => void saveAll(profileLog));
+      root.querySelector("#save-map")?.addEventListener("click", () => void saveAll(mapLog));
       root.querySelector("#import-legacy")?.addEventListener("click", async () => {
         show("импорт…");
         try {

@@ -11,6 +11,13 @@ pub struct Settings {
     pub auto_decode: bool,
     /// Дополнительные папки с записями (например, старый PWtool).
     pub recording_dirs: Vec<String>,
+    /// Через сколько секунд стоянки игрок исчезает с карты ГВГ.
+    #[serde(default = "default_map_stand_sec")]
+    pub map_stand_sec: u32,
+}
+
+fn default_map_stand_sec() -> u32 {
+    60
 }
 
 impl Settings {
@@ -19,11 +26,13 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Settings {
                 auto_decode: true,
+                map_stand_sec: default_map_stand_sec(),
                 ..Default::default()
             };
         };
         serde_json::from_str(&text).unwrap_or_else(|_| Settings {
             auto_decode: true,
+            map_stand_sec: default_map_stand_sec(),
             ..Default::default()
         })
     }
@@ -48,10 +57,18 @@ mod tests {
             my_nick: "Тест".into(),
             auto_decode: true,
             recording_dirs: vec![r"C:\Записи".into()],
+            map_stand_sec: 60,
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.my_nick, "Тест");
         assert!(back.auto_decode);
+        assert_eq!(back.map_stand_sec, 60);
+    }
+
+    #[test]
+    fn old_settings_get_map_stand_default() {
+        let back: Settings = serde_json::from_str(r#"{"my_nick":"","auto_decode":true}"#).unwrap();
+        assert_eq!(back.map_stand_sec, 60);
     }
 }

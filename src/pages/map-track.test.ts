@@ -1,0 +1,115 @@
+import { describe, expect, it } from "vitest";
+import type { GvgDeath } from "../types";
+import { deathStateAt, pointAt, prepareTrack, stillSeconds } from "./map-track";
+
+describe("map-track: стоянка", () => {
+  it("фиксирует дрожание стоящего и не трогает ходьбу", () => {
+    const raw: [number, number, number][] = [
+      [0, 100, 100],
+      [1, 104, 98],
+      [2, 97, 102],
+      [3, 101, 101],
+      [4, 103, 99],
+      [5, 98, 100],
+      [6, 100, 102],
+      [10, 140, 100],
+      [14, 180, 100],
+    ];
+    const prep = prepareTrack(raw);
+    expect(prep.runs.length).toBe(1);
+    expect(prep.runs[0].x).toBeGreaterThan(97);
+    expect(prep.runs[0].x).toBeLessThan(105);
+    // Все точки стоянки получили одну координату — метка не дёргается.
+    const first = prep.points[0];
+    for (let i = 1; i <= 6; i++) {
+      expect(prep.points[i][1]).toBe(first[1]);
+      expect(prep.points[i][2]).toBe(first[2]);
+    }
+    // Движение осталось исходным.
+    expect(prep.points[7]).toEqual([10, 140, 100]);
+    expect(prep.points[8]).toEqual([14, 180, 100]);
+    // Стоит с начала стоянки, а не с последней точки.
+    expect(stillSeconds(prep, 5)).toBeCloseTo(5);
+    expect(stillSeconds(prep, 6)).toBeCloseTo(6);
+    expect(stillSeconds(prep, 12)).toBe(0);
+    expect(pointAt(prep.points, 3)).toMatchObject({ x: first[1], z: first[2] });
+  });
+
+  it("после последней точки стоянка продолжает считаться, а после ходьбы — с последней точки", () => {
+    const standing = prepareTrack([
+      [0, 10, 10],
+      [10, 12, 9],
+      [20, 11, 11],
+      [30, 10, 10],
+    ]);
+    expect(stillSeconds(standing, 70)).toBeCloseTo(70);
+
+    const moving = prepareTrack([
+      [0, 0, 0],
+      [10, 100, 0],
+      [20, 200, 0],
+    ]);
+    expect(moving.runs.length).toBe(0);
+    expect(stillSeconds(moving, 50)).toBeCloseTo(30);
+    expect(stillSeconds(moving, -1)).toBe(Infinity);
+  });
+
+  it("не считает стоянкой равномерное движение", () => {
+    const moving: [number, number, number][] = [];
+    for (let i = 0; i < 20; i++) moving.push([i * 2, i * 20, 0]);
+    const prep = prepareTrack(moving);
+    expect(prep.runs.length).toBe(0);
+    expect(stillSeconds(prep, 20)).toBe(0);
+  });
+});
+
+describe("map-track: смерти", () => {
+  const death = (time: number, x = 50, z = 50): GvgDeath => ({
+    time,
+    time_text: "20:00:00",
+    killer: 1,
+    killer_nick: "Killer",
+    killer_class: "",
+    killer_clan: "Aura",
+    victim: 2,
+    victim_nick: "Victim",
+    victim_class: "",
+    victim_clan: "Eternals",
+    x,
+    z,
+  });
+
+  it("до смерти жив, после смерти мёртв; дрожание трупа не оживляет", () => {
+    const pts: [number, number, number][] = [
+      [10, 0, 0],
+      [20, 50, 50],
+      [30, 54, 51],
+      [40, 49, 52],
+    ];
+    expect(deathStateAt(pts, [death(25)], 20)).toBeUndefined();
+    const dead = deathStateAt(pts, [death(25)], 45);
+    expect(dead?.death.time).toBe(25);
+    expect(dead?.x).toBe(50);
+  });
+
+  it("движение после смерти означает возрождение", () => {
+    const pts: [number, number, number][] = [
+      [10, 0, 0],
+      [20, 50, 50],
+      [30, 120, 50],
+      [40, 200, 50],
+    ];
+    expect(deathStateAt(pts, [death(25)], 45)).toBeUndefined();
+  });
+
+  it("берёт последнюю смерть и заменяет пустые координаты позицией трека", () => {
+    const pts: [number, number, number][] = [
+      [10, 0, 0],
+      [20, 50, 50],
+    ];
+    const d = { ...death(25), x: null, z: null };
+    const dead = deathStateAt(pts, [death(15), d], 30);
+    expect(dead?.death).toBe(d);
+    expect([dead?.x, dead?.z]).toEqual([50, 50]);
+  });
+});

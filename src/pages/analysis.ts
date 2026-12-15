@@ -1,8 +1,10 @@
 ﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
 import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import type { DecodeProgress } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeaths, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
+import { deathStateAt, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num } from "../util";
 
 const VIEWS = [
@@ -87,6 +89,7 @@ interface State {
   mapLabels?: boolean;
   mapPlayersOpen?: boolean;
   mapPanelScroll?: number;
+  mapStandSec?: number;
   mapHp?: boolean;
   mapStructures?: StructuresReport;
   mapStructuresKey?: string;
@@ -189,7 +192,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         <aside class="inspector" id="an-insp"></aside>
       </div>`,
     mount: (root) => {
-      const state: State = { view: initialView, recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick, recFilter: "all" };
+      const state: State = { view: initialView, recs, rec: 0, channel: "все", focus: false, query: "", myNick: settings.my_nick, mapStandSec: settings.map_stand_sec || 60, recFilter: "all" };
       const draw = async () => {
         root.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => {
           b.classList.toggle("on", b.dataset.view === state.view);
@@ -3255,22 +3258,20 @@ async function drawMap(
   const visible = guildTracks.filter((t) => !hidden.has(t.id));
   const selected = visible.find((t) => t.id === s.mapPlayer);
   const showDeaths = s.mapDeaths !== false;
-  const visibleDeaths = showDeaths
-    ? (m.deaths ?? []).filter((d) => {
-        if (selected && d.victim !== selected.id) return false;
-        if (hidden.has(d.victim)) return false;
-        if (!guildMatch(d.victim_clan)) return false;
-        if (classFilter.size && !classFilter.has(d.victim_class)) return false;
-        if (nickQuery && !(d.victim_nick || "").toLowerCase().includes(nickQuery)) return false;
-        return true;
-      })
-    : [];
+  const relevantDeaths = (m.deaths ?? []).filter((d) => {
+    if (hidden.has(d.victim)) return false;
+    if (!guildMatch(d.victim_clan)) return false;
+    if (classFilter.size && !classFilter.has(d.victim_class)) return false;
+    if (nickQuery && !(d.victim_nick || "").toLowerCase().includes(nickQuery)) return false;
+    return true;
+  });
+  const visibleDeaths = showDeaths ? relevantDeaths : [];
   const view: GvgMap = {
     ...m,
     tracks: visible,
     machines: s.mapMachines === false ? [] : m.machines,
     self_tracks: s.mapSelf === false ? [] : m.self_tracks ?? [],
-    deaths: visibleDeaths,
+    deaths: relevantDeaths,
     heat: mapHeat(visible, m),
   };
   const dragonsForDist = s.mapDragon
@@ -3334,8 +3335,8 @@ async function drawMap(
         <div><b>Ползунок</b> — срез карты на выбранную секунду; кнопка ▶ проигрывает бой, рядом выбирается скорость.</div>
         <div><b>Приблизить</b> — колесо мыши над картой; тяни мышью, чтобы сдвинуть; двойной клик сбрасывает масштаб.</div>
         <div><b>Галочки игроков</b> — убери лишних, чтобы на карте остались только нужные треки и подписи.</div>
-        <div><b>Стоит на месте</b> — через 15 с метка становится серой, через 40 с исчезает. Ник остаётся до конца записи.</div>
-        <div><b>☠ Черепок</b> — игрок умер в этом месте (по логу смертей). Нажми на время, чтобы увидеть, кто был мёртв к этой секунде.</div>
+        <div><b>Стоит на месте</b> — позиция фиксируется, через 15 с метка становится серой, через ${s.mapStandSec ?? 60} с игрок исчезает с карты вместе с ником (время настраивается в «Настройках»).</div>
+        <div><b>☠ Ник</b> — игрок мёртв в этой точке (по логу смертей); мёртвые не показываются стоящими.</div>
         <div><b>HP строений</b> — полосы HP башен и кристаллов обеих сторон на выбранное время.</div>
         <div><b>Наблюдатели</b> — зелёные линии с квадратом: перемещения собственных персонажей по потокам объединённой записи; список с уроном и числом игроков ниже карты.</div>
         <div><b>A / B / C</b> — дороги; <b>1–4</b> — столбы телепортации. Чёрные стрелки — старт сторон, чёрные круги — респаун драконов.</div>
@@ -3567,6 +3568,8 @@ async function drawMap(
       panY,
       trail: s.mapTrail ?? "",
       labels: true,
+      standSec: s.mapStandSec ?? 60,
+      showDeaths,
       structures: s.mapStructures,
       showHp: s.mapHp,
     });
@@ -3931,39 +3934,6 @@ function mapHeat(tracks: GvgMapTrack[], m: GvgMap): GvgMapCell[] {
   return [...cells.values()];
 }
 
-/** Позиция на отрезке между соседними точками: движение не скачет. */
-function pointAt(
-  points: [number, number, number][],
-  t: number,
-): { x: number; z: number; idx: number; time: number } | undefined {
-  if (!points.length) return undefined;
-  const first = points[0];
-  if (t < first[0]) return undefined;
-  const idx = points.findIndex((p) => p[0] > t);
-  const i = idx < 0 ? points.length - 1 : Math.max(0, idx - 1);
-  const p = points[i];
-  const n = points[i + 1];
-  if (!n || p[0] === n[0] || t <= p[0] || t >= n[0]) {
-    return { x: p[1], z: p[2], idx: i, time: p[0] };
-  }
-  const k = (t - p[0]) / (n[0] - p[0]);
-  return { x: p[1] + (n[1] - p[1]) * k, z: p[2] + (n[2] - p[2]) * k, idx: i, time: p[0] };
-}
-
-/** Сколько секунд игрок стоит на месте к моменту `cutoff`. */
-function stillSeconds(points: [number, number, number][], cutoff: number): number {
-  const cur = pointAt(points, cutoff);
-  if (!cur || !points.length) return Infinity;
-  let start = cur.time;
-  for (let i = cur.idx; i > 0; i--) {
-    const a = points[i];
-    const b = points[i - 1];
-    if (Math.hypot(a[1] - b[1], a[2] - b[2]) > 8) break;
-    start = b[0];
-  }
-  return Math.max(0, cutoff - start);
-}
-
 /** Последнее известное значение серии на выбранное время. */
 function valueAt(points: { t: number; v: number }[], cutoff: number): number {
   let v = 0;
@@ -3996,6 +3966,8 @@ interface MapDrawOpts {
   panY?: number;
   trail?: string;
   labels?: boolean;
+  standSec?: number;
+  showDeaths?: boolean;
   structures?: StructuresReport;
   showHp?: boolean;
 }
@@ -4048,11 +4020,12 @@ function drawMapCanvas(
   // Длина следа: весь бой, только текущая точка или окно последних секунд.
   const trail = opts.trail ?? "";
   const trailSec = trail === "off" ? 0 : Number(trail) || Infinity;
-  const upto = (pts: [number, number, number][]) => {
-    let out = cutoff == null ? pts : pts.filter((p) => p[0] <= cutoff);
+  const standSec = Math.max(5, opts.standSec ?? 60);
+  const upto = (pts: [number, number, number][], limit = cutoff) => {
+    let out = limit == null ? pts : pts.filter((p) => p[0] <= limit);
     if (trailSec === 0) return out.length ? [out[out.length - 1]] : [];
-    if (Number.isFinite(trailSec) && cutoff != null) {
-      out = out.filter((p) => p[0] >= cutoff - trailSec);
+    if (Number.isFinite(trailSec) && limit != null) {
+      out = out.filter((p) => p[0] >= limit - trailSec);
     }
     return out;
   };
@@ -4071,19 +4044,40 @@ function drawMapCanvas(
   };
   const dot = Math.max(2.2, Math.min(5, 2.2 * Math.sqrt(zoom)));
   const now = cutoff ?? Number.POSITIVE_INFINITY;
+  // Кто мёртв к выбранному времени: последняя смерть и её координата.
+  const deathsByVictim = new Map<number, GvgDeath[]>();
+  for (const d of m.deaths ?? []) {
+    const list = deathsByVictim.get(d.victim);
+    if (list) list.push(d);
+    else deathsByVictim.set(d.victim, [d]);
+  }
+  const trackById = new Map<number, GvgMapTrack>();
+  for (const t of m.tracks) trackById.set(t.id, t);
+  const deadStates = new Map<number, DeadState>();
+  if (cutoff != null) {
+    for (const [victim, list] of deathsByVictim) {
+      const tr = trackById.get(victim);
+      const prep = tr ? prepareTrack(tr.points) : undefined;
+      const state = deathStateAt(prep?.points ?? [], list, cutoff);
+      if (state) deadStates.set(victim, state);
+    }
+  }
   // Треки игроков: фоном. Сначала активные — им и достанутся подписи.
   for (const t of [...m.tracks].sort((a, b) => b.points.length - a.points.length)) {
     if (selected && t.id === selected.id) continue;
-    const pts = upto(t.points);
+    const prep = prepareTrack(t.points);
+    const dead = deadStates.get(t.id);
+    const still = cutoff == null || dead ? 0 : stillSeconds(prep, cutoff);
+    if (!dead && cutoff != null && still >= standSec) continue;
+    const limit = dead ? dead.death.time : cutoff;
+    const pts = upto(prep.points, limit);
     if (!pts.length) continue;
-    const cur = cutoff == null ? undefined : pointAt(t.points, cutoff);
+    const cur = cutoff == null || dead ? undefined : pointAt(prep.points, cutoff);
     if (cur) pts.push([cutoff!, cur.x, cur.z]);
     if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
-    const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
-    const hide = cutoff != null && still >= 40;
-    const grey = still >= 15;
+    const grey = !dead && still >= 15;
     const color = grey ? "#8a93a0" : guildColor(t.guild);
-    ctx.strokeStyle = color + "55";
+    ctx.strokeStyle = color + (dead ? "66" : "55");
     ctx.lineWidth = Math.min(3, 0.8 + zoom * 0.35);
     ctx.beginPath();
     pts.forEach((p, i) => {
@@ -4092,7 +4086,7 @@ function drawMapCanvas(
       else ctx.lineTo(x, z);
     });
     ctx.stroke();
-    if (hide) continue;
+    if (dead) continue;
     const last = pts[pts.length - 1];
     const x = px(last[1]);
     const z = pz(last[2]);
@@ -4136,13 +4130,14 @@ function drawMapCanvas(
   }
   // Осадные машины: пунктир и квадрат, чтобы не путать с игроками.
   for (const t of m.machines) {
-    const pts = upto(t.points);
+    const prep = prepareTrack(t.points);
+    const still = cutoff == null ? 0 : stillSeconds(prep, cutoff);
+    if (cutoff != null && still >= standSec) continue;
+    const pts = upto(prep.points);
     if (!pts.length) continue;
-    const cur = cutoff == null ? undefined : pointAt(t.points, cutoff);
+    const cur = cutoff == null ? undefined : pointAt(prep.points, cutoff);
     if (cur) pts.push([cutoff!, cur.x, cur.z]);
     if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
-    const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
-    const hide = cutoff != null && still >= 40;
     const grey = still >= 15;
     const color = grey ? "#8a93a0" : guildColor(t.guild);
     ctx.save();
@@ -4157,7 +4152,6 @@ function drawMapCanvas(
     });
     ctx.stroke();
     ctx.restore();
-    if (hide) continue;
     const last = pts[pts.length - 1];
     if (last) {
       ctx.fillStyle = color;
@@ -4170,9 +4164,12 @@ function drawMapCanvas(
   }
   // Свои персонажи наблюдателей: отдельный зелёный слой с квадратной меткой.
   for (const t of m.self_tracks ?? []) {
-    const pts = upto(t.points);
+    const prep = prepareTrack(t.points);
+    const still = cutoff == null ? 0 : stillSeconds(prep, cutoff);
+    if (cutoff != null && still >= standSec) continue;
+    const pts = upto(prep.points);
     if (!pts.length) continue;
-    const cur = cutoff == null ? undefined : pointAt(t.points, cutoff);
+    const cur = cutoff == null ? undefined : pointAt(prep.points, cutoff);
     if (cur) pts.push([cutoff!, cur.x, cur.z]);
     if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
     const color = "#5cc896";
@@ -4205,12 +4202,99 @@ function drawMapCanvas(
       }
     }
   }
-  // Смерти игроков: черепок в точке гибели; видно только после времени смерти.
+  // Выбранный игрок.
+  const cur = selected ? m.tracks.find((t) => t.id === selected.id) : undefined;
+  if (cur) {
+    const prep = prepareTrack(cur.points);
+    const dead = deadStates.get(cur.id);
+    const still = cutoff == null || dead ? 0 : stillSeconds(prep, cutoff);
+    if (dead || cutoff == null || still < standSec) {
+      const pts = upto(prep.points, dead ? dead.death.time : cutoff);
+      const pos = cutoff == null || dead ? undefined : pointAt(prep.points, cutoff);
+      if (pos) pts.push([cutoff!, pos.x, pos.z]);
+      if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
+      // Скорость на участках: красный — быстрее, оранжевый — средний, белый — обычный.
+      const speed: number[] = [0];
+      let maxV = 1;
+      for (let i = 1; i < pts.length; i++) {
+        const dt = pts[i][0] - pts[i - 1][0];
+        const step = Math.hypot(pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]);
+        const v = dt > 0 && dt <= 5 && step < 500 ? step / dt : 0;
+        speed.push(v);
+        maxV = Math.max(maxV, v);
+      }
+      for (let i = 1; i < pts.length; i++) {
+        ctx.strokeStyle =
+          speed[i] > maxV * 0.65 ? "#f05a60" : speed[i] > maxV * 0.3 ? "#f0ba62" : "#ffffff";
+        ctx.lineWidth = Math.min(6, 2.5 + zoom * 0.4);
+        ctx.beginPath();
+        ctx.moveTo(px(pts[i - 1][1]), pz(pts[i - 1][2]));
+        ctx.lineTo(px(pts[i][1]), pz(pts[i][2]));
+        ctx.stroke();
+      }
+      const grey = !dead && still >= 15;
+      const color = grey ? "#8a93a0" : guildColor(cur.guild);
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      if (first && !dead) {
+        ctx.fillStyle = "#5cc896";
+        ctx.beginPath();
+        ctx.arc(px(first[1]), pz(first[2]), dot, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (last && !dead) {
+        const x = px(last[1]);
+        const z = pz(last[2]);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, z, dot + 1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,.9)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.font = "12px Segoe UI";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(10,12,16,.85)";
+        const label = still >= 15 ? `${cur.nick} · стоит` : cur.nick;
+        ctx.strokeText(label, x + 7, z + 4);
+        ctx.fillStyle = color;
+        ctx.fillText(label, x + 7, z + 4);
+      }
+    }
+  }
+  if (labels) {
+    const order = [...m.tracks].sort((a, b) => b.points.length - a.points.length);
+    for (const t of order) {
+      if (selected && t.id === selected.id) continue;
+      const dead = deadStates.get(t.id);
+      if (dead) continue;
+      const prep = prepareTrack(t.points);
+      const pos = cutoff == null ? undefined : pointAt(prep.points, cutoff);
+      if (cutoff != null && !pos) continue;
+      const last = prep.points[prep.points.length - 1];
+      if (!last) continue;
+      const still = cutoff == null ? 0 : stillSeconds(prep, cutoff);
+      if (cutoff != null && still >= standSec) continue;
+      const color = still >= 15 ? "#8a93a0" : guildColor(t.guild);
+      const label = still >= 15 ? `${t.nick} · стоит` : t.nick;
+      drawLabel(px(pos?.x ?? last[1]), pz(pos?.z ?? last[2]), label, color);
+    }
+  }
+  // Смерти: черепок с ником поверх треков; мёртвый игрок не рисуется как живой.
   for (const d of m.deaths ?? []) {
-    if (d.x == null || d.z == null) continue;
     if (cutoff != null && d.time > cutoff) continue;
-    const x = px(d.x);
-    const z = pz(d.z);
+    if (opts.showDeaths === false) continue;
+    const dead = deadStates.get(d.victim);
+    const currentDead = dead?.death === d;
+    let dx = d.x;
+    let dz = d.z;
+    if ((dx == null || dz == null) && currentDead && dead) {
+      dx = dead.x;
+      dz = dead.z;
+    }
+    if (dx == null || dz == null) continue;
+    const x = px(dx);
+    const z = pz(dz);
     if (x < -20 || x > W + 20 || z < -20 || z > H + 20) continue;
     const ring =
       d.victim_clan === "Eternals" ? "#6aa0f0" : d.victim_clan === "Aura" ? "#f05a60" : "#c9d1dc";
@@ -4228,87 +4312,18 @@ function drawMapCanvas(
     ctx.fillStyle = "#f2f5fa";
     ctx.fillText("☠", x, z + 1);
     ctx.restore();
-    if (zoom >= 1.55 || (selected && d.victim === selected.id)) {
+    const selectedDeath = !!selected && d.victim === selected.id;
+    if (currentDead || zoom >= 1.55 || selectedDeath) {
       ctx.font = "10px Segoe UI";
       ctx.textAlign = "left";
       ctx.textBaseline = "alphabetic";
-      const label = `${d.victim_nick || "#" + d.victim} · ${d.time_text}`;
+      const base = d.victim_nick || `#${d.victim}`;
+      const label = zoom >= 1.55 || selectedDeath ? `☠ ${base} · ${d.time_text}` : `☠ ${base}`;
       const tw = ctx.measureText(label).width;
-      ctx.fillStyle = "rgba(8,10,14,.78)";
+      ctx.fillStyle = currentDead ? "rgba(8,10,14,.88)" : "rgba(8,10,14,.78)";
       ctx.fillRect(x + 9, z - 11, tw + 8, 14);
-      ctx.fillStyle = "#f0b4b4";
+      ctx.fillStyle = currentDead ? "#f2d0d0" : "#f0b4b4";
       ctx.fillText(label, x + 12, z);
-    }
-  }
-  // Выбранный игрок.
-  const cur = selected ? m.tracks.find((t) => t.id === selected.id) : undefined;
-  if (cur) {
-    const pts = upto(cur.points);
-    const pos = cutoff == null ? undefined : pointAt(cur.points, cutoff);
-    if (pos) pts.push([cutoff!, pos.x, pos.z]);
-    if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
-    // Скорость на участках: красный — быстрее, оранжевый — средний, белый — обычный.
-    const speed: number[] = [0];
-    let maxV = 1;
-    for (let i = 1; i < pts.length; i++) {
-      const dt = pts[i][0] - pts[i - 1][0];
-      const step = Math.hypot(pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]);
-      const v = dt > 0 && dt <= 5 && step < 500 ? step / dt : 0;
-      speed.push(v);
-      maxV = Math.max(maxV, v);
-    }
-    for (let i = 1; i < pts.length; i++) {
-      ctx.strokeStyle =
-        speed[i] > maxV * 0.65 ? "#f05a60" : speed[i] > maxV * 0.3 ? "#f0ba62" : "#ffffff";
-      ctx.lineWidth = Math.min(6, 2.5 + zoom * 0.4);
-      ctx.beginPath();
-      ctx.moveTo(px(pts[i - 1][1]), pz(pts[i - 1][2]));
-      ctx.lineTo(px(pts[i][1]), pz(pts[i][2]));
-      ctx.stroke();
-    }
-    const still = cutoff == null ? 0 : stillSeconds(cur.points, cutoff);
-    const hide = cutoff != null && still >= 40;
-    const grey = still >= 15;
-    const color = grey ? "#8a93a0" : guildColor(cur.guild);
-    const first = pts[0];
-    const last = pts[pts.length - 1];
-    if (first) {
-      ctx.fillStyle = "#5cc896";
-      ctx.beginPath();
-      ctx.arc(px(first[1]), pz(first[2]), dot, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    if (last && !hide) {
-      const x = px(last[1]);
-      const z = pz(last[2]);
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(x, z, dot + 1, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,.9)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-      ctx.font = "12px Segoe UI";
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = "rgba(10,12,16,.85)";
-      const label = still >= 15 ? `${cur.nick} · стоит` : cur.nick;
-      ctx.strokeText(label, x + 7, z + 4);
-      ctx.fillStyle = color;
-      ctx.fillText(label, x + 7, z + 4);
-    }
-  }
-  if (labels) {
-    const order = [...m.tracks].sort((a, b) => b.points.length - a.points.length);
-    for (const t of order) {
-      if (selected && t.id === selected.id) continue;
-      const pos = cutoff == null ? undefined : pointAt(t.points, cutoff);
-      if (cutoff != null && !pos) continue;
-      const last = t.points[t.points.length - 1];
-      if (!last) continue;
-      const still = cutoff == null ? 0 : stillSeconds(t.points, cutoff);
-      const color = still >= 15 ? "#8a93a0" : guildColor(t.guild);
-      const label = still >= 15 ? `${t.nick} · стоит` : t.nick;
-      drawLabel(px(pos?.x ?? last[1]), pz(pos?.z ?? last[2]), label, color);
     }
   }
   ctx.fillStyle = "rgba(214,219,226,.65)";

@@ -3515,10 +3515,11 @@ fn settings_get() -> settings::Settings {
 }
 
 #[tauri::command]
-fn settings_save(my_nick: String, auto_decode: bool) -> Result<(), String> {
+fn settings_save(my_nick: String, auto_decode: bool, map_stand_sec: u32) -> Result<(), String> {
     let mut s = settings::Settings::load();
     s.my_nick = my_nick;
     s.auto_decode = auto_decode;
+    s.map_stand_sec = map_stand_sec.clamp(5, 3600);
     s.save()
 }
 
