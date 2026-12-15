@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -436,6 +436,18 @@ export async function gvgReportMany(sessions: string[]): Promise<GvgReport> {
   return invoke<GvgReport>("gvg_report_many", { sessions });
 }
 
+/** Отчёт ГВГ по выбранным записям только за один период. */
+export async function gvgReportManyPeriod(sessions: string[], period: string): Promise<GvgReport> {
+  if (!inTauri()) return { session: "объединённый", events: [], summary: { dragons: [], clans: [] }, note: "только в приложении" };
+  return invoke<GvgReport>("gvg_report_many_period", { sessions, period });
+}
+
+/** Список ГВГ-событий (дата + окно) со всеми источниками. */
+export async function gvgEvents(): Promise<GvgEventRef[]> {
+  if (!inTauri()) return [];
+  return invoke<GvgEventRef[]>("gvg_events");
+}
+
 /** Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`. */
 export async function gvgExport(session: string): Promise<string[]> {
   if (!inTauri()) return [];
@@ -643,6 +655,12 @@ export async function reparseStale(): Promise<string> {
   return invoke<string>("reparse_stale");
 }
 
+/** Переразобрать все записи заново текущим парсером. */
+export async function reparseAll(): Promise<string> {
+  if (!inTauri()) return "переразбор доступен только в приложении PW Warden";
+  return invoke<string>("reparse_all");
+}
+
 /** Расшифровать все записи, у которых есть pcap, но нет разбора. */
 export async function decodePending(): Promise<string> {
   if (!inTauri()) return "расшифровка доступна только в приложении PW Warden";
@@ -725,6 +743,12 @@ export async function importIncomingFolder(dir: string): Promise<string> {
 export async function mergePcaps(paths: string[], keys?: string, name?: string): Promise<string> {
   if (!inTauri()) throw new Error("объединение pcap доступно только в приложении PW Warden");
   return invoke<string>("merge_pcaps", { paths, keys: keys ?? null, name: name ?? null });
+}
+
+/** Перенести исходные записи в архив после объединения и пересобрать базу. */
+export async function archiveMergedSources(sources: string[], merged: string): Promise<string> {
+  if (!inTauri()) throw new Error("архив объединённых записей доступен только в приложении PW Warden");
+  return invoke<string>("archive_merged_sources", { sources, merged });
 }
 
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */

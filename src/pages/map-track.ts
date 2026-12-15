@@ -22,6 +22,18 @@ export interface PreparedTrack {
 const STILL_RADIUS = 25;
 const STILL_MIN_SEC = 6;
 
+/** Разрыв трека: долгая тишина или телепорт. Через такой разрыв нельзя
+ *  рисовать линию и интерполировать позицию — иначе игрок «летит». */
+export const MAX_GAP_SEC = 120;
+export const MAX_JUMP_DIST = 300;
+
+/** Соединять ли две соседние точки трека. */
+export function isGap(a: MapPoint, b: MapPoint): boolean {
+  const dt = b[0] - a[0];
+  if (dt > MAX_GAP_SEC) return true;
+  return dt > 2 && Math.hypot(b[1] - a[1], b[2] - a[2]) > MAX_JUMP_DIST;
+}
+
 const prepared = new WeakMap<MapPoint[], PreparedTrack>();
 
 /** Подготовить трек: стоянки фиксируются в одной точке, движение остаётся как есть. */
@@ -76,6 +88,8 @@ export function pointAt(
   if (!n || p[0] === n[0] || t <= p[0] || t >= n[0]) {
     return { x: p[1], z: p[2], idx: i, time: p[0] };
   }
+  // Между точками с разрывом игрока не было: не придумываем позицию.
+  if (isGap(p, n)) return undefined;
   const k = (t - p[0]) / (n[0] - p[0]);
   return { x: p[1] + (n[1] - p[1]) * k, z: p[2] + (n[2] - p[2]) * k, idx: i, time: p[0] };
 }

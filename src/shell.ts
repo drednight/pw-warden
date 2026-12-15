@@ -2,6 +2,7 @@
 import type { PageResult } from "./types";
 import { renderAnalysis } from "./pages/analysis";
 import { renderBase } from "./pages/base";
+import { renderChat } from "./pages/chat";
 import { renderMerit } from "./pages/merit";
 import { renderCapture } from "./pages/capture";
 import { renderDecode } from "./pages/decode";
@@ -48,6 +49,7 @@ export const NAV: NavGroup[] = [
     title: "Данные",
     items: [
       { id: "base", icon: "◈", title: "База", hint: "персонажи, гильдии, события", render: renderBase },
+      { id: "chat", icon: "✉", title: "Чат", hint: "сообщения из записей", render: renderChat },
       { id: "merit", icon: "★", title: "Доблесть", hint: "доблесть клана и единство", render: renderMerit },
       { id: "assets", icon: "▦", title: "Игровые ресурсы", hint: "атласы иконок и справочники", render: renderResources },
       { id: "settings", icon: "⚙", title: "Настройки", hint: "окно, таблицы, пути", render: renderSettings },
@@ -58,7 +60,7 @@ export const NAV: NavGroup[] = [
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
   gvg: "ГВГ",
-  base: "База", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
+  base: "База", chat: "Чат", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
 };
 
 function findNav(id: string): NavItem {

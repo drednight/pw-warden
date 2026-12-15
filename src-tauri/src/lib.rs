@@ -77,6 +77,8 @@ pub struct Recording {
     size: u64,
     decoded: bool,
     tables: Vec<String>,
+    /// CSV в корне записи: damage, deaths, positions, structures, машины…
+    files: Vec<String>,
     has_chat: bool,
     /// Время изменения папки: по нему сортируем записи разных форматов имён.
     modified: u64,
@@ -292,6 +294,10 @@ pub(crate) fn recording_folders() -> Vec<PathBuf> {
 
 /// Подпись записи для списка: `ник / дата-время`, если папка вложенная.
 pub(crate) fn recording_label(path: &Path) -> String {
+    recording_label_in(path, &recording_roots())
+}
+
+fn recording_label_in(path: &Path, roots: &[PathBuf]) -> String {
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -300,7 +306,7 @@ pub(crate) fn recording_label(path: &Path) -> String {
     let Some(parent) = path.parent() else {
         return name;
     };
-    if recording_roots().iter().any(|r| r == parent) {
+    if roots.iter().any(|r| r == parent) {
         return name;
     }
     let parent_name = parent
@@ -328,18 +334,21 @@ fn recordings(state: tauri::State<DbState>) -> Result<Vec<Recording>, String> {
 fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> {
     let mut out = Vec::new();
     let own = recordings_root();
+    // Корни и настройки читаем один раз на список, а не на каждую запись.
+    let roots = recording_roots();
     let excluded = paths::excluded_recordings();
     for path in recording_folders() {
-        let root = recording_roots()
-            .into_iter()
+        let root = roots
+            .iter()
             .find(|r| path.starts_with(r))
+            .cloned()
             .unwrap_or_else(|| own.clone());
         let dir_name = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let name = recording_label(&path);
+        let name = recording_label_in(&path, &roots);
         let pcap = pcap_in(&path).map(|p| p.display().to_string()).unwrap_or_default();
         // В своих записях показываем и уже расшифрованные папки без pcap;
         // в дополнительных — только то, что можно расшифровать.
@@ -355,6 +364,15 @@ fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> 
             })
             .unwrap_or_default();
         tables.sort();
+        let mut files: Vec<String> = std::fs::read_dir(&path)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".csv"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
         let decoded = recording_decoded(&path);
         let has_chat = path.join("чат_весь.csv").exists()
             || override_session_dir(&path).join("чат_весь.csv").exists();
@@ -377,6 +395,7 @@ fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> 
             size: dir_size(&path),
             decoded,
             tables,
+            files,
             has_chat,
             modified,
             excluded: excluded.contains(&path.display().to_string()),
@@ -1096,7 +1115,7 @@ fn guild_delete(state: tauri::State<DbState>, id: u32) -> Result<(), String> {
 }
 /// Удалить запись: папка переезжает в `_Удалённые`, откуда её можно вернуть вручную.
 #[tauri::command]
-fn delete_recording(path: String) -> Result<String, String> {
+fn delete_recording(state: tauri::State<DbState>, path: String) -> Result<String, String> {
     let dir = resolve_session(&path)?;
     let name = dir
         .file_name()
@@ -1113,7 +1132,13 @@ fn delete_recording(path: String) -> Result<String, String> {
         dst = trash.join(format!("{name} {}", now_uniq()));
     }
     std::fs::rename(&dir, &dst).map_err(|e| e.to_string())?;
-    Ok(dst.display().to_string())
+    // Записи в корзине не должны учитываться в базе.
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    let removed = db.remove_sessions(&[dir.display().to_string()])?;
+    Ok(format!(
+        "{}\nиз базы убрано сессий: {removed}",
+        dst.display()
+    ))
 }
 
 /// Удалить запись из корзины навсегда.
@@ -1169,6 +1194,15 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 })
                 .unwrap_or_default();
             tables.sort();
+            let mut files: Vec<String> = std::fs::read_dir(&path)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.ends_with(".csv"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            files.sort();
             let decoded = recording_decoded(&path);
             let modified = entry
                 .metadata()
@@ -1191,6 +1225,7 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
                 size: dir_size(&path),
                 decoded,
                 tables,
+                files,
                 has_chat: path.join("чат_весь.csv").exists(),
                 modified,
                 excluded: false,
@@ -1209,8 +1244,16 @@ fn deleted_recordings() -> Result<Vec<Recording>, String> {
 
 /// Вернуть запись из `_Удалённые` в основную папку.
 #[tauri::command]
-fn restore_recording(path: String) -> Result<String, String> {
-    let dir = PathBuf::from(&path);
+fn restore_recording(state: tauri::State<DbState>, path: String) -> Result<String, String> {
+    let dst = restore_recording_files(&path)?;
+    // Возвращённую запись сразу вносим обратно в базу.
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ingest_session(&dst)?;
+    Ok(dst.display().to_string())
+}
+
+fn restore_recording_files(path: &str) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(path);
     if !dir.is_dir() {
         return Err(format!("нет папки {}", dir.display()));
     }
@@ -1227,7 +1270,7 @@ fn restore_recording(path: String) -> Result<String, String> {
         dst = root.join(format!("{} {}", name, now_uniq()));
     }
     std::fs::rename(&dir, &dst).map_err(|e| e.to_string())?;
-    Ok(dst.display().to_string())
+    Ok(dst)
 }
 
 /// Стандартная папка записей (в корне проекта).
@@ -2746,8 +2789,8 @@ fn collect_pending_jobs() -> (Vec<DecodeJob>, usize, usize, Vec<String>) {
     (jobs, skipped, waiting, errors)
 }
 
-/// Записи, разобранные старой версией парсера.
-fn collect_stale_jobs() -> (Vec<DecodeJob>, usize, usize) {
+/// Записи для повторного разбора: все с таблицами или только старые.
+fn collect_reparse_jobs(all: bool) -> (Vec<DecodeJob>, usize, usize) {
     let mut jobs = Vec::new();
     let mut waiting = 0usize;
     let mut skipped = 0usize;
@@ -2756,14 +2799,16 @@ fn collect_stale_jobs() -> (Vec<DecodeJob>, usize, usize) {
         if !dir.join("таблицы").is_dir() {
             continue; // ещё не разбиралась: это задача decode_pending
         }
-        let version = std::fs::read_to_string(dir.join("разбор.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("parser_version").and_then(|x| x.as_str()).map(str::to_string))
-            .unwrap_or_default();
-        if version == parse::PARSER_VERSION {
-            skipped += 1;
-            continue;
+        if !all {
+            let version = std::fs::read_to_string(dir.join("разбор.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("parser_version").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            if version == parse::PARSER_VERSION {
+                skipped += 1;
+                continue;
+            }
         }
         match pcap_check(&pcap) {
             PcapCheck::Ready => jobs.push(DecodeJob {
@@ -2778,6 +2823,37 @@ fn collect_stale_jobs() -> (Vec<DecodeJob>, usize, usize) {
     (jobs, waiting, skipped)
 }
 
+fn enqueue_reparse(
+    app: tauri::AppHandle,
+    state: tauri::State<DbState>,
+    job: tauri::State<DecodeState>,
+    all: bool,
+) -> Result<String, String> {
+    if job.running.load(Ordering::SeqCst) && job.cancel.load(Ordering::SeqCst) {
+        return Err("очередь останавливается: дождитесь окончания".into());
+    }
+    let (jobs, waiting, skipped) = collect_reparse_jobs(all);
+    let added = enqueue_decode_jobs(&job, jobs);
+    start_decode_worker(&app, &state.0, &job);
+    let mut msg = if added > 0 {
+        format!("в очереди на переразбор: {added}")
+    } else if all {
+        "записей для переразбора нет".to_string()
+    } else {
+        "старых разборов нет".to_string()
+    };
+    if waiting > 0 {
+        msg.push_str(&format!("; ещё копируются: {waiting}"));
+    }
+    if skipped > 0 && !all {
+        msg.push_str(&format!(
+            "; уже на {}: {skipped}",
+            parse::PARSER_VERSION
+        ));
+    }
+    Ok(msg)
+}
+
 /// Переразобрать все записи, разобранные старой версией парсера.
 #[tauri::command]
 fn reparse_stale(
@@ -2785,27 +2861,17 @@ fn reparse_stale(
     state: tauri::State<DbState>,
     job: tauri::State<DecodeState>,
 ) -> Result<String, String> {
-    if job.running.load(Ordering::SeqCst) && job.cancel.load(Ordering::SeqCst) {
-        return Err("очередь останавливается: дождитесь окончания".into());
-    }
-    let (jobs, waiting, skipped) = collect_stale_jobs();
-    let added = enqueue_decode_jobs(&job, jobs);
-    start_decode_worker(&app, &state.0, &job);
-    let mut msg = if added > 0 {
-        format!("в очереди на переразбор: {added}")
-    } else {
-        "старых разборов нет".to_string()
-    };
-    if waiting > 0 {
-        msg.push_str(&format!("; ещё копируются: {waiting}"));
-    }
-    if skipped > 0 {
-        msg.push_str(&format!(
-            "; уже на {}: {skipped}",
-            parse::PARSER_VERSION
-        ));
-    }
-    Ok(msg)
+    enqueue_reparse(app, state, job, false)
+}
+
+/// Переразобрать все записи заново текущим парсером.
+#[tauri::command]
+fn reparse_all(
+    app: tauri::AppHandle,
+    state: tauri::State<DbState>,
+    job: tauri::State<DecodeState>,
+) -> Result<String, String> {
+    enqueue_reparse(app, state, job, true)
 }
 
 /// Расшифровать все записи, у которых есть pcap, но нет потоков или таблиц.
@@ -3343,6 +3409,89 @@ fn merge_pcaps(
     Ok(dir.display().to_string())
 }
 
+/// Архив исходных записей, из которых собраны объединённые.
+///
+/// Лежит вне корней записей, поэтому в списки разборов не попадает.
+fn merged_archive_root() -> PathBuf {
+    data_root().join("Записи").join("_Объединённые")
+}
+
+/// Убрать исходные записи в архив после объединения.
+///
+/// Объединённая запись остаётся на месте, а её источники переезжают в
+/// `Записи\_Объединённые\<имя объединённой>`. Папка начинается с `_` и не
+/// входит в корни записей, поэтому разборы её не показывают. Сессии
+/// источников убираются из базы, чтобы не считать их дважды.
+#[tauri::command]
+fn archive_merged_sources(
+    state: tauri::State<DbState>,
+    sources: Vec<String>,
+    merged: String,
+) -> Result<String, String> {
+    if sources.is_empty() {
+        return Err("не выбраны записи для архива".into());
+    }
+    let roots = recording_roots();
+    let merged_dir = PathBuf::from(&merged);
+    let merged_name = merged_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "объединённая".to_string());
+    let root = merged_archive_root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let archive = unique_dir(&root, &safe_folder_name(&merged_name));
+    std::fs::create_dir_all(&archive).map_err(|e| e.to_string())?;
+    let mut moved = 0usize;
+    let mut moved_paths = Vec::new();
+    let mut skipped = Vec::new();
+    for source in &sources {
+        let dir = PathBuf::from(source);
+        if !dir.is_dir() {
+            skipped.push(format!("{source}: папки нет"));
+            continue;
+        }
+        if dir == merged_dir {
+            continue;
+        }
+        if !roots.iter().any(|r| dir.starts_with(r)) {
+            skipped.push(format!("{source}: вне папок записей"));
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "запись".to_string());
+        let dst = unique_dir(&archive, &name);
+        match std::fs::rename(&dir, &dst) {
+            Ok(()) => {
+                moved += 1;
+                moved_paths.push(source.clone());
+            }
+            Err(_) => {
+                // Другой диск: копируем и только потом удаляем исходник.
+                copy_dir_all(&dir, &dst)?;
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("скопировано, но не удалён {}: {e}", dir.display()))?;
+                moved += 1;
+                moved_paths.push(source.clone());
+            }
+        }
+    }
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    let removed = db.remove_sessions(&moved_paths)?;
+    let stats = db.ensure_synced()?;
+    let mut msg = format!(
+        "в архив перенесено: {moved} → {}\nиз базы убрано сессий: {removed}; осталось записей: {}",
+        archive.display(),
+        stats.sessions
+    );
+    if !skipped.is_empty() {
+        msg.push_str("\nпропущено:\n");
+        msg.push_str(&skipped.join("\n"));
+    }
+    Ok(msg)
+}
+
 /// Общая часть расшифровки: используется командой и тестами.
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
@@ -3656,16 +3805,14 @@ fn save_media(base64: String, name: String, ext: String) -> Result<String, Strin
 /// Сохранить готовый HTML-отчёт как PDF в `Данные\отчёты\ГВГ\<имя>`.
 #[tauri::command]
 fn save_html_pdf(html: String, name: String) -> Result<String, String> {
-    let dir = data_root()
-        .join("отчёты")
-        .join("ГВГ")
-        .join(safe_folder_name(&name));
+    let stem = safe_folder_name(&name);
+    let dir = data_root().join("отчёты").join("ГВГ").join(&stem);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
-    let html_path = dir.join("Строения_ГВГ.html");
+    let html_path = dir.join(format!("{stem}.html"));
     std::fs::write(&html_path, html.as_bytes())
         .map_err(|e| format!("не удалось записать {}: {e}", html_path.display()))?;
-    let pdf = dir.join("Строения_ГВГ.pdf");
+    let pdf = dir.join(format!("{stem}.pdf"));
     print_html_to_pdf(&html_path, &pdf)?;
     Ok(pdf.display().to_string())
 }
@@ -3808,6 +3955,26 @@ fn gvg_report_many(
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
     gvg::build_many(&db, &sessions)
+}
+
+/// Отчёт ГВГ по выбранным записям только за один период (`20:00`/`22:00`).
+#[tauri::command]
+fn gvg_report_many_period(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: String,
+) -> Result<gvg::GvgReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::build_period(&db, &sessions, &period)
+}
+
+/// Список ГВГ-событий (дата + окно) со всеми источниками.
+#[tauri::command]
+fn gvg_events(state: tauri::State<DbState>) -> Result<Vec<gvg::GvgEventRef>, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::event_list(&db)
 }
 
 /// Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`.
@@ -4783,7 +4950,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -4887,6 +5054,165 @@ mod tests {
             }
             Err(e) => println!("  экспорт не удался: {e}"),
         }
+    }
+
+    /// Полная сверка и пересборка базы по текущим записям и настройкам.
+    /// `PW_DB_REBUILD=1 cargo test --lib rebuild_real_db_if_requested -- --nocapture`.
+    #[test]
+    fn rebuild_real_db_if_requested() {
+        if std::env::var_os("PW_DB_REBUILD").is_none() {
+            return;
+        }
+        let started = Instant::now();
+        let mut db = store::Db::open().unwrap();
+        let before = db.ensure_synced().unwrap();
+        let folders = recording_folders();
+        let in_db = db.session_paths().unwrap();
+        let folder_paths: BTreeSet<String> =
+            folders.iter().map(|p| p.display().to_string()).collect();
+        let missing = folder_paths.difference(&in_db).count();
+        let extra = in_db.difference(&folder_paths).count();
+        let (pending, decoded, waiting, pending_errors) = collect_pending_jobs();
+        let (stale, stale_waiting, fresh) = collect_reparse_jobs(false);
+        println!(
+            "до: записей {}, персонажей {}, гильдий {}, чата {}",
+            before.sessions, before.characters, before.guilds, before.chat
+        );
+        println!(
+            "папок записей: {}, сессий в базе: {}, нет в базе: {}, лишних: {}",
+            folder_paths.len(),
+            in_db.len(),
+            missing,
+            extra
+        );
+        println!(
+            "не разобрано: {}, уже разобрано: {}, старых разборов: {}, свежих: {}, ждут копирования: {}", 
+            pending.len(),
+            decoded,
+            stale.len(),
+            fresh,
+            waiting + stale_waiting
+        );
+        for e in pending_errors.iter().take(5) {
+            println!("  проблема: {e}");
+        }
+        println!("пересобираю базу (с автобэкапом)…");
+        db.rebuild_without_excluded().unwrap();
+        let after = db.ensure_synced().unwrap();
+        println!(
+            "после: записей {}, персонажей {}, гильдий {}, чата {}",
+            after.sessions, after.characters, after.guilds, after.chat
+        );
+        println!("готово за {:?}", started.elapsed());
+    }
+
+    /// Доразобрать записи с pcap, у которых ещё нет таблиц.
+    /// `PW_DECODE_MISSING=1 cargo test --lib decode_missing_if_requested -- --nocapture`.
+    #[test]
+    fn decode_missing_if_requested() {
+        if std::env::var_os("PW_DECODE_MISSING").is_none() {
+            return;
+        }
+        let db = Mutex::new(store::Db::open().unwrap());
+        db.lock().unwrap().ensure_synced().unwrap();
+        for dir in recording_folders() {
+            let Some(pcap) = pcap_in(&dir) else { continue };
+            if recording_decoded(&dir) {
+                continue;
+            }
+            if pcap_check(&pcap) != PcapCheck::Ready {
+                println!("пропуск (файл ещё пишется): {}", dir.display());
+                continue;
+            }
+            println!("разбираю: {}", dir.display());
+            match decode_to(
+                Some(&db),
+                pcap.display().to_string(),
+                Some(dir.display().to_string()),
+            ) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => println!("  ОШИБКА: {e}"),
+            }
+        }
+        println!(
+            "сессий в базе: {}",
+            db.lock().unwrap().session_paths().unwrap().len()
+        );
+    }
+
+    /// Диагностика карты ГВГ: `PW_GVG_MAP=1 PW_GVG_SESSION="...\13.12 ГВГ объединенный" cargo test --lib print_gvg_map_if_requested -- --nocapture`.
+    #[test]
+    fn print_gvg_map_if_requested() {
+        if std::env::var_os("PW_GVG_MAP").is_none() {
+            return;
+        }
+        let session = std::env::var("PW_GVG_SESSION").expect("PW_GVG_SESSION");
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        let m = gvg::map(&db, &session, "").unwrap();
+        let rep = gvg::build(&db, &session).unwrap();
+        for e in &rep.events {
+            println!("событие {} {}: драконов {}", e.event, e.date, e.dragons.len());
+            for d in &e.dragons {
+                println!(
+                    "  {} #{} старт {} ({}) конец {}",
+                    d.title, d.mob, d.start_ts, d.start, d.end_ts
+                );
+            }
+        }
+        println!(
+            "все ГВГ: точек {}, треков {}, драконов {}, интервалов {}, периодов {:?}",
+            m.points,
+            m.tracks.len(),
+            m.dragons.len(),
+            m.intervals.len(),
+            m.periods
+        );
+        for period in &m.periods {
+            let pm = gvg::map(&db, &session, period).unwrap();
+            println!("период {period}: интервалов {}", pm.intervals.len());
+            for i in &pm.intervals {
+                println!(
+                    "  {} #{} {:.0}–{:.0} (спавн {:?}, победа {:?})",
+                    i.name, i.mob, i.start, i.end, i.spawn, i.win
+                );
+            }
+        }
+    }
+
+    /// Диагностика списка ГВГ-событий: `PW_GVG_EVENTS=1 cargo test --lib print_gvg_events_if_requested -- --nocapture`.
+    #[test]
+    fn print_gvg_events_if_requested() {
+        if std::env::var_os("PW_GVG_EVENTS").is_none() {
+            return;
+        }
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        for e in gvg::event_list(&db).unwrap() {
+            println!(
+                "{} {} · источников {} · смертей {} · {}",
+                e.date,
+                e.event,
+                e.sessions.len(),
+                e.deaths,
+                e.sessions_names.join("; ")
+            );
+        }
+    }
+
+    /// Замер импорта одной записи в базу:
+    /// `PW_TIME_INGEST=1 PW_INGEST_SESSION="...\13.12 ГВГ объединенный" cargo test --lib time_ingest_if_requested -- --nocapture`.
+    #[test]
+    fn time_ingest_if_requested() {
+        if std::env::var_os("PW_TIME_INGEST").is_none() {
+            return;
+        }
+        let session = std::env::var("PW_INGEST_SESSION").expect("PW_INGEST_SESSION");
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        let t = Instant::now();
+        db.ingest_session(Path::new(&session)).unwrap();
+        println!("импорт {}: {:?}", session, t.elapsed());
     }
 
     #[test]
@@ -5451,8 +5777,8 @@ mod tests {
         std::fs::write(dir.join("запись.pcap"), b"test").unwrap();
         let list = deleted_recordings().unwrap();
         assert!(list.iter().any(|r| r.name == name), "нет тестовой записи в корзине");
-        let restored = restore_recording(dir.display().to_string()).unwrap();
-        assert!(Path::new(&restored).is_dir(), "запись не вернулась: {restored}");
+        let restored = restore_recording_files(&dir.display().to_string()).unwrap();
+        assert!(restored.is_dir(), "запись не вернулась: {}", restored.display());
         let _ = std::fs::remove_dir_all(&restored);
     }
 

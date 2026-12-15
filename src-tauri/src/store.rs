@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -316,27 +317,55 @@ pub(crate) fn recording_started_at(dir: &Path, name: &str) -> i64 {
 }
 
 /// Ищет в старой базе PWtool запись с теми же датой/часом/минутой и секундами.
+///
+/// Старая база читается один раз на запуск: иначе список записей открывал
+/// бы её заново для каждой папки без секунд в имени.
 fn legacy_exact_name(name: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
     let p = parse_rec_name(name)?;
-    let root = crate::paths::legacy_root()?;
-    let db = root.join("База").join("pwtool.db");
-    if !db.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let mut stmt = conn.prepare("SELECT name FROM sessions").ok()?;
-    let names = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .ok()?
-        .flatten()
-        .filter_map(|n| parse_rec_name(&n))
-        .filter(|q| (q.0, q.1, q.2, q.3, q.4) == (p.0, p.1, p.2, p.3, p.4))
-        .collect::<Vec<_>>();
-    names.into_iter().max_by_key(|q| q.5)
+    let seconds = legacy_exact_names().get(&(p.0, p.1, p.2, p.3, p.4))?;
+    Some((p.0, p.1, p.2, p.3, p.4, *seconds))
+}
+
+fn legacy_exact_names() -> &'static BTreeMap<(i64, u32, u32, u32, u32), u32> {
+    static CACHE: OnceLock<BTreeMap<(i64, u32, u32, u32, u32), u32>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = BTreeMap::new();
+        let Some(root) = crate::paths::legacy_root() else {
+            return out;
+        };
+        let db = root.join("База").join("pwtool.db");
+        if !db.is_file() {
+            return out;
+        }
+        let Ok(conn) = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT name FROM sessions") else {
+            return out;
+        };
+        let Ok(names) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return out;
+        };
+        for name in names.flatten() {
+            let Some(q) = parse_rec_name(&name) else { continue };
+            let key = (q.0, q.1, q.2, q.3, q.4);
+            let slot = out.entry(key).or_insert(q.5);
+            if q.5 > *slot {
+                *slot = q.5;
+            }
+        }
+        out
+    })
 }
 
 fn text(row: &[String], i: Option<usize>) -> String {
     i.and_then(|i| row.get(i)).cloned().unwrap_or_default()
+}
+
+/// Значение ячейки по индексу колонки без копирования.
+fn cell<'a>(row: &'a [String], i: Option<usize>) -> &'a str {
+    i.and_then(|i| row.get(i)).map(String::as_str).unwrap_or("")
 }
 
 fn col(header: &[String], name: &str) -> Option<usize> {
@@ -580,6 +609,7 @@ impl Db {
                     stream INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS deaths_session ON deaths(session_id, time);
+                 CREATE INDEX IF NOT EXISTS damage_session ON damage_hits(session_id, time);
                  CREATE TABLE IF NOT EXISTS positions (
                     id INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -760,6 +790,43 @@ impl Db {
         }
         self.synced = true;
         self.stats()
+    }
+
+    /// Убрать из базы сессии перенесённых записей.
+    ///
+    /// Строки сессии удаляются каскадом; общие карточки персонажей и гильдий
+    /// остаются, потому что объединённая запись содержит те же пакеты.
+    pub fn remove_sessions(&mut self, paths: &[String]) -> Result<usize, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut removed = 0usize;
+        for path in paths {
+            let sid: Option<i64> = tx
+                .query_row("SELECT id FROM sessions WHERE path=?1", params![path], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(sid) = sid else { continue };
+            // У членства нет внешнего ключа на сессию: чистим вручную.
+            tx.execute(
+                "DELETE FROM guild_membership WHERE session_id=?1",
+                params![sid],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM sessions WHERE id=?1", params![sid])
+                .map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+        // После каскадных удалений переиндексируем поиск.
+        if removed > 0 {
+            tx.execute_batch(
+                "INSERT INTO chat_fts(chat_fts) VALUES('rebuild');
+                 INSERT INTO character_fts(character_fts) VALUES('rebuild');",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
     }
 
     /// Пересобрать базу без исключённых записей.
@@ -1111,6 +1178,13 @@ impl Db {
         rows: &[Vec<String>],
         prov: &BTreeMap<usize, ProvRow>,
     ) -> Result<(), String> {
+        // Один подготовленный запрос на всю таблицу, а не на каждую ячейку.
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO observations(session_id,parser,entity,entity_key,field,value,packet_offset,value_offset,value_length)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            )
+            .map_err(|e| e.to_string())?;
         for (i, row) in rows.iter().enumerate() {
             let p = prov.get(&i);
             let row_key = if key.is_empty() {
@@ -1131,22 +1205,18 @@ impl Db {
                     ),
                     None => (None, None, p.map(|p| p.packet)),
                 };
-                conn.execute(
-                        "INSERT INTO observations(session_id,parser,entity,entity_key,field,value,packet_offset,value_offset,value_length)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                        params![
-                            session_id,
-                            parser,
-                            entity,
-                            row_key,
-                            field,
-                            value,
-                            packet,
-                            offset,
-                            length
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                stmt.execute(params![
+                    session_id,
+                    parser,
+                    entity,
+                    row_key,
+                    field,
+                    value,
+                    packet,
+                    offset,
+                    length
+                ])
+                .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -1429,48 +1499,73 @@ impl Db {
         }
 
         if let Some((h, rows)) = read_table(&dir.join("чат_весь.csv")) {
-            for r in &rows {
-                tx.execute(
+            let c_ts = col(&h, "время");
+            let c_kind = col(&h, "тип");
+            let c_ch = col(&h, "канал");
+            let c_em = col(&h, "набор");
+            let c_id = col(&h, "id");
+            let c_author = col(&h, "автор");
+            let c_text = col(&h, "текст");
+            let c_off = col(&h, "смещение");
+            let mut stmt = tx
+                .prepare(
                     "INSERT OR IGNORE INTO chat_messages(session_id,ts,kind,channel,emotion,author_id,author,text,packet_offset)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![
-                        sid,
-                        text(r, col(&h, "время")),
-                        text(r, col(&h, "тип")),
-                        text(r, col(&h, "канал")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "набор")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "id")).parse::<i64>().ok(),
-                        text(r, col(&h, "автор")),
-                        text(r, col(&h, "текст")),
-                        text(r, col(&h, "смещение")).parse::<i64>().ok()
-                    ],
                 )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                stmt.execute(params![
+                    sid,
+                    cell(r, c_ts),
+                    cell(r, c_kind),
+                    cell(r, c_ch).parse::<i64>().unwrap_or(0),
+                    cell(r, c_em).parse::<i64>().unwrap_or(0),
+                    cell(r, c_id).parse::<i64>().ok(),
+                    cell(r, c_author),
+                    cell(r, c_text),
+                    cell(r, c_off).parse::<i64>().ok()
+                ])
                 .map_err(|e| e.to_string())?;
             }
         }
 
         if let Some((h, rows)) = read_table(&dir.join("damage.csv")) {
-            for r in &rows {
-                tx.execute(
+            let c_off = col(&h, "смещение");
+            let c_time = col(&h, "время");
+            let c_att = col(&h, "атакующий");
+            let c_target = col(&h, "цель");
+            let c_ptarget = col(&h, "цель_пакета");
+            let c_skill = col(&h, "навык");
+            let c_dmg = col(&h, "урон");
+            let c_flag = col(&h, "флаг");
+            let c_extra = col(&h, "доп");
+            let c_variant = col(&h, "вариант");
+            let c_dir = col(&h, "направление");
+            let c_packet = col(&h, "пакет");
+            let c_stream = col(&h, "поток");
+            let mut stmt = tx
+                .prepare(
                     "INSERT INTO damage_hits(session_id,offset,time,attacker,target,packet_target,skill,damage,flag,extra,variant,direction,packet,stream)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                    params![
-                        sid,
-                        text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "время")).parse::<f64>().ok(),
-                        text(r, col(&h, "атакующий")).parse::<i64>().ok(),
-                        text(r, col(&h, "цель")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "цель_пакета")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "навык")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "урон")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "флаг")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "доп")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "вариант")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "направление")).parse::<i64>().unwrap_or(2),
-                        text(r, col(&h, "пакет")).parse::<i64>().unwrap_or(0),
-                        text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
-                    ],
                 )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                stmt.execute(params![
+                    sid,
+                    cell(r, c_off).parse::<i64>().unwrap_or(0),
+                    cell(r, c_time).parse::<f64>().ok(),
+                    cell(r, c_att).parse::<i64>().ok(),
+                    cell(r, c_target).parse::<i64>().unwrap_or(0),
+                    cell(r, c_ptarget).parse::<i64>().unwrap_or(0),
+                    cell(r, c_skill).parse::<i64>().unwrap_or(0),
+                    cell(r, c_dmg).parse::<i64>().unwrap_or(0),
+                    cell(r, c_flag).parse::<i64>().unwrap_or(0),
+                    cell(r, c_extra).parse::<i64>().unwrap_or(0),
+                    cell(r, c_variant).parse::<i64>().unwrap_or(0),
+                    cell(r, c_dir).parse::<i64>().unwrap_or(2),
+                    cell(r, c_packet).parse::<i64>().unwrap_or(0),
+                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
+                ])
                 .map_err(|e| e.to_string())?;
             }
         }
@@ -1494,6 +1589,13 @@ impl Db {
         }
 
         if let Some((h, rows)) = read_table(&dir.join("positions.csv")) {
+            let c_id = col(&h, "id");
+            let c_x = col(&h, "X");
+            let c_y = col(&h, "Y");
+            let c_z = col(&h, "Z");
+            let c_time = col(&h, "время");
+            let c_off = col(&h, "смещение");
+            let c_stream = col(&h, "поток");
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO positions(session_id,character_id,x,y,z,time,packet_offset,stream)
@@ -1501,19 +1603,19 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             for r in &rows {
-                let Ok(character_id) = text(r, col(&h, "id")).parse::<i64>() else { continue };
+                let Ok(character_id) = cell(r, c_id).parse::<i64>() else { continue };
                 if character_id == 0 {
                     continue;
                 }
                 stmt.execute(params![
                     sid,
                     character_id,
-                    text(r, col(&h, "X")).parse::<f64>().unwrap_or(0.0),
-                    text(r, col(&h, "Y")).parse::<f64>().unwrap_or(0.0),
-                    text(r, col(&h, "Z")).parse::<f64>().unwrap_or(0.0),
-                    text(r, col(&h, "время")).parse::<f64>().ok(),
-                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
-                    text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
+                    cell(r, c_x).parse::<f64>().unwrap_or(0.0),
+                    cell(r, c_y).parse::<f64>().unwrap_or(0.0),
+                    cell(r, c_z).parse::<f64>().unwrap_or(0.0),
+                    cell(r, c_time).parse::<f64>().ok(),
+                    cell(r, c_off).parse::<i64>().unwrap_or(0),
+                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
                 ])
                 .map_err(|e| e.to_string())?;
             }
@@ -3598,6 +3700,42 @@ mod tests {
         db.rebuild_without_excluded().unwrap();
         let after = rebuild_fingerprint(&db);
         assert_eq!(before, after, "пересборка не идемпотентна");
+    }
+
+    #[test]
+    fn remove_sessions_drops_session_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-remove-{}-{}",
+            std::process::id(),
+            now_iso()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO sessions(id,path,name) VALUES (1,'/a','a'),(2,'/b','b')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO chat_messages(session_id,text) VALUES (1,'привет'),(2,'пока')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO guild_membership(character_id,guild_id,session_id) VALUES (1,1,1),(2,2,2)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.remove_sessions(&["/a".to_string()]).unwrap(), 1);
+        let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM sessions"), 1);
+        assert_eq!(count("SELECT count(*) FROM chat_messages"), 1);
+        assert_eq!(count("SELECT count(*) FROM guild_membership"), 1);
+        assert_eq!(count("SELECT count(*) FROM chat_fts WHERE chat_fts MATCH 'пока'"), 1);
+        assert_eq!(count("SELECT count(*) FROM chat_fts WHERE chat_fts MATCH 'привет'"), 0);
     }
 
     #[test]

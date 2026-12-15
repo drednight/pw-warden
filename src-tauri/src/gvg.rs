@@ -231,6 +231,8 @@ pub struct MapObserver {
 #[derive(Clone, Debug, Serialize)]
 pub struct MapInterval {
     pub name: String,
+    /// WID дракона: разные драконы с одинаковым именем не сливаются.
+    pub mob: u32,
     pub start: f64,
     pub end: f64,
     pub spawn: Option<f64>,
@@ -490,7 +492,9 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
         } else {
             (None, None, None)
         };
-        periods.insert(period_base(d.time));
+        if let Some(base) = period_base(d.time) {
+            periods.insert(base);
+        }
         if !victim_class.trim().is_empty() {
             class_set.insert(victim_class.clone());
         }
@@ -724,6 +728,16 @@ fn stream_positions_from_csv(
 }
 
 /// Карта ГВГ: тепловая сетка и треки игроков/драконов из `positions`.
+/// Появление дракона имеет смысл только незадолго до первого удара.
+fn sane_spawn(t: Option<f64>, start: f64) -> Option<f64> {
+    t.filter(|x| *x <= start + 5.0 && *x >= start - 3600.0)
+}
+
+/// Победа имеет смысл только около последнего удара.
+fn sane_win(t: Option<f64>, end: f64) -> Option<f64> {
+    t.filter(|x| *x >= end - 5.0 && *x <= end + 3600.0)
+}
+
 pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> {
     let conn = db.connection();
     let sid: i64 = conn
@@ -826,10 +840,11 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         .filter(|d| in_period(d.start_ts, period))
         .map(|d| MapInterval {
             name: d.name.clone(),
+            mob: d.mob,
             start: d.start_ts,
             end: d.end_ts,
-            spawn: d.spawn_ts,
-            win: d.win_ts,
+            spawn: sane_spawn(d.spawn_ts, d.start_ts),
+            win: sane_win(d.win_ts, d.end_ts),
             side: d.side.clone(),
         })
         .collect();
@@ -881,7 +896,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             cls
         };
         let guild = clan_map.get(&id).cloned().unwrap_or_default();
-        if stream > 0 {
+        if stream > 0 && in_period(t, period) {
             stream_first.entry(stream).or_insert((t, id));
             stream_pts
                 .entry((stream, id))
@@ -895,13 +910,14 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 recorder_streams.insert(stream);
             }
         }
-        let base = period_base(t);
-        all_hours.insert(base);
+        if let Some(base) = period_base(t) {
+            all_hours.insert(base);
+            if dragon_ids.contains(&id) || machine_ids.contains(&id) {
+                anchor_hours.insert(base);
+            }
+        }
         if !cls.is_empty() {
             classes.insert(id, cls);
-        }
-        if dragon_ids.contains(&id) || machine_ids.contains(&id) {
-            anchor_hours.insert(base);
         }
         if !in_period(t, period) {
             continue;
@@ -927,6 +943,10 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         stream_ids = c;
         stream_names = d;
         recorder_streams = e;
+    }
+    // CSV-фолбэк не знает периода: отсекаем его здесь.
+    for pts in stream_pts.values_mut() {
+        pts.retain(|p| in_period(p[0], period));
     }
     if by_id.is_empty() && machine_pts.is_empty() {
         return Ok(GvgMap {
@@ -972,6 +992,11 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         pts.retain(in_view);
     }
     machine_pts.retain(|_, pts| !pts.is_empty());
+    // Свои треки наблюдателей тоже только в зоне ГВГ.
+    for pts in stream_pts.values_mut() {
+        pts.retain(in_view);
+    }
+    stream_pts.retain(|_, pts| !pts.is_empty());
     let kept: usize = by_id.values().map(|(_, _, p)| p.len()).sum::<usize>()
         + machine_pts.values().map(Vec::len).sum::<usize>();
     let hidden = total.saturating_sub(kept);
@@ -1318,10 +1343,11 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
                 .filter(|d| in_period(d.start_ts, period))
                 .map(|d| MapInterval {
                     name: d.name.clone(),
+                    mob: d.mob,
                     start: d.start_ts,
                     end: d.end_ts,
-                    spawn: d.spawn_ts,
-                    win: d.win_ts,
+                    spawn: sane_spawn(d.spawn_ts, d.start_ts),
+                    win: sane_win(d.win_ts, d.end_ts),
                     side: d.side.clone(),
                 })
                 .collect::<Vec<_>>()
@@ -1347,7 +1373,9 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
     for row in it {
         let (key, value, time) = row.map_err(|e| e.to_string())?;
         let Some((_, _, keep_zero)) = structure_label(key) else { continue };
-        periods.insert(period_base(time));
+        if let Some(base) = period_base(time) {
+            periods.insert(base);
+        }
         if value == 0 && !keep_zero {
             continue;
         }
@@ -1407,7 +1435,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
     }
     // Время «в машине»: цель игрока — строение. Соседние записи с той же
     // целью в пределах 30 секунд считаем одним непрерывным использованием.
-    let mut usage = Vec::new();
+    let mut usage: Vec<MachineUsage>;
     {
         let kind_of = |target: u32| -> Option<(u64, &'static str)> {
             let in_hp = max_hp.get(&target).copied();
@@ -1450,7 +1478,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
             end: f64,
         }
         let mut current: HashMap<u32, Cur> = HashMap::new();
-        let mut push = |player: u32, cur: &Cur, out: &mut Vec<(u32, MachineUsage)>| {
+        let push = |player: u32, cur: &Cur, out: &mut Vec<(u32, MachineUsage)>| {
             let nick = chars
                 .get(&player)
                 .map(|(n, _, _)| n.clone())
@@ -1596,7 +1624,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
 
     // Уничтожение машин по системному чату. Время чата относительное —
     // переводим в абсолютное по started_at записи.
-    let mut losses: Vec<MachineLoss> = Vec::new();
+    let mut losses: Vec<MachineLoss>;
     {
         let started_at: f64 = conn
             .query_row(
@@ -1754,7 +1782,7 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
     let mut periods: BTreeSet<String> = BTreeSet::new();
-    let mut intervals: BTreeMap<(String, i64, i64), MapInterval> = BTreeMap::new();
+    let mut intervals: BTreeMap<(String, u32, i64, i64), MapInterval> = BTreeMap::new();
     let mut tracks: BTreeMap<u32, MapTrack> = BTreeMap::new();
     let mut dragons: BTreeMap<u32, MapTrack> = BTreeMap::new();
     let mut machines: BTreeMap<u32, MapTrack> = BTreeMap::new();
@@ -1798,6 +1826,7 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
         for i in m.intervals {
             let key = (
                 i.name.clone(),
+                i.mob,
                 (i.spawn.unwrap_or(i.start) * 2.0).round() as i64,
                 (i.win.unwrap_or(i.end) * 2.0).round() as i64,
             );
@@ -1901,7 +1930,7 @@ pub fn structures_many(
     }
     let mut series: BTreeMap<u32, BTreeMap<i64, StructurePoint>> = BTreeMap::new();
     let mut periods: BTreeSet<String> = BTreeSet::new();
-    let mut intervals: BTreeMap<(String, i64, i64), MapInterval> = BTreeMap::new();
+    let mut intervals: BTreeMap<(String, u32, i64, i64), MapInterval> = BTreeMap::new();
     let mut machines: BTreeMap<String, MachineOwner> = BTreeMap::new();
     let mut controls: BTreeMap<String, MachineControlView> = BTreeMap::new();
     let mut losses: BTreeMap<String, MachineLoss> = BTreeMap::new();
@@ -1916,6 +1945,7 @@ pub fn structures_many(
         for i in r.intervals {
             let key = (
                 i.name.clone(),
+                i.mob,
                 (i.spawn.unwrap_or(i.start) * 2.0).round() as i64,
                 (i.win.unwrap_or(i.end) * 2.0).round() as i64,
             );
@@ -2402,6 +2432,16 @@ pub struct GvgHistory {
     pub note: String,
 }
 
+/// Одно ГВГ-событие (дата + окно) со всеми источниками, где оно встречается.
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgEventRef {
+    pub date: String,
+    pub event: String,
+    pub sessions: Vec<String>,
+    pub sessions_names: Vec<String>,
+    pub deaths: usize,
+}
+
 #[derive(Clone, Debug)]
 struct Hit {
     attacker: u32,
@@ -2419,6 +2459,8 @@ struct Hit {
 struct Msg {
     text: String,
     offset: i64,
+    /// Абсолютное время сообщения (МСК из чата), если известно.
+    time: Option<f64>,
 }
 
 /// Семейство ID мобов/питомцев/призывов вида ?7f0xxxxx.
@@ -2451,9 +2493,41 @@ fn msk_time(ts: f64) -> String {
     format!("{h:02}:{mi:02}:{s:02}")
 }
 
-fn msk_event(ts: f64) -> String {
-    let (_, _, _, h, ..) = msk_parts(ts);
-    format!("{h:02}:00")
+/// Разобрать `ДД.ММ.ГГГГ ЧЧ:ММ:СС[.ммм]` (время МСК) обратно в Unix-секунды.
+fn parse_msk_stamp(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (date, time) = text.split_once(' ')?;
+    let dp: Vec<i64> = date.split('.').filter_map(|x| x.parse().ok()).collect();
+    if dp.len() != 3 {
+        return None;
+    }
+    let (d, m, y) = (dp[0], dp[1], dp[2]);
+    let tp: Vec<&str> = time.split(':').collect();
+    if tp.len() < 2 {
+        return None;
+    }
+    let h: i64 = tp[0].parse().ok()?;
+    let mi: i64 = tp[1].parse().ok()?;
+    let sec_part = tp.get(2).copied().unwrap_or("0");
+    let (sec, frac) = sec_part.split_once('.').unwrap_or((sec_part, "0"));
+    let s: i64 = sec.parse().ok()?;
+    let ms: f64 = if frac.is_empty() {
+        0.0
+    } else {
+        format!("0.{frac}").parse().ok()?
+    };
+    Some(
+        (crate::days_from_civil(y, m as u32, d as u32) * 86_400
+            + h * 3600
+            + mi * 60
+            + s
+            - 3 * 3600) as f64
+            + ms,
+    )
+}
+
+fn msk_event(ts: f64) -> Option<String> {
+    gvg_window(ts).map(|h| format!("{h:02}:00"))
 }
 
 fn dragon_name(text: &str) -> String {
@@ -2598,15 +2672,17 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
     {
         let mut stmt = conn
             .prepare(
-                "SELECT text,packet_offset FROM chat_messages
+                "SELECT text,packet_offset,ts FROM chat_messages
                  WHERE session_id=?1 AND packet_offset IS NOT NULL ORDER BY packet_offset",
             )
             .map_err(|e| e.to_string())?;
         let it = stmt
             .query_map(params![sid], |r| {
+                let stamp: String = r.get::<_, String>(2)?;
                 Ok(Msg {
                     text: r.get::<_, String>(0)?,
                     offset: r.get::<_, i64>(1)?,
+                    time: parse_msk_stamp(&stamp),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2621,6 +2697,7 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
         if let Ok((h, rows)) = crate::read_csv(&Path::new(session_path).join("чат_весь.csv")) {
             let text_col = h.iter().position(|c| c == "текст");
             let off_col = h.iter().position(|c| c == "смещение");
+            let time_col = h.iter().position(|c| c == "время");
             if let (Some(tc), Some(oc)) = (text_col, off_col) {
                 for r in rows {
                     if let (Some(text), Some(off)) = (r.get(tc), r.get(oc)) {
@@ -2628,6 +2705,9 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
                             msgs.push(Msg {
                                 text: text.clone(),
                                 offset,
+                                time: time_col
+                                    .and_then(|i| r.get(i))
+                                    .and_then(|t| parse_msk_stamp(t)),
                             });
                         }
                     }
@@ -3081,6 +3161,12 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
         .filter_map(|h| h.time.map(|t| (h.offset, t)))
         .collect();
     time_pairs.sort_by_key(|(o, _)| *o);
+    // Точное время сообщения чата важнее интерполяции по смещению: в
+    // объединённой записи смещения разных потоков пересекаются.
+    let msg_times: BTreeMap<i64, f64> = msgs
+        .iter()
+        .filter_map(|m| m.time.map(|t| (m.offset, t)))
+        .collect();
 
     let mut caps: HashMap<u32, usize> = HashMap::new();
     for h in &hits {
@@ -3378,7 +3464,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             .map(|(n, _, _)| n.clone())
             .unwrap_or_else(|| format!("id {killer}"));
 
-        let event = msk_event(first);
+        let Some(event) = msk_event(first) else { continue };
         let date = msk_date(first);
         let n = {
             let e = event_counters
@@ -3387,20 +3473,22 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             *e += 1;
             *e
         };
-        let spawn_time = spawn
-            .as_ref()
-            .and_then(|(off, _)| time_at_offset(&time_pairs, *off))
-            .map(msk_time);
-        let win_time = win
-            .as_ref()
-            .and_then(|(off, _)| time_at_offset(&time_pairs, *off))
-            .map(msk_time);
+        let stamp_at = |off: i64| {
+            msg_times
+                .get(&off)
+                .copied()
+                .or_else(|| time_at_offset(&time_pairs, off))
+        };
         let spawn_ts = spawn
             .as_ref()
-            .and_then(|(off, _)| time_at_offset(&time_pairs, *off));
+            .and_then(|(off, _)| stamp_at(*off))
+            .filter(|t| *t <= first + 5.0 && *t >= first - 3600.0);
         let win_ts = win
             .as_ref()
-            .and_then(|(off, _)| time_at_offset(&time_pairs, *off));
+            .and_then(|(off, _)| stamp_at(*off))
+            .filter(|t| *t >= last_hit - 5.0 && *t <= last_hit + 3600.0);
+        let spawn_time = spawn_ts.map(msk_time);
+        let win_time = win_ts.map(msk_time);
         let dragon = GvgDragon {
             n,
             title: format!("Дракон {n} ({name})"),
@@ -3755,6 +3843,73 @@ pub fn history(db: &Db) -> Result<GvgHistory, String> {
     })
 }
 
+/// Список ГВГ-событий по всем источникам: `дата · 20:00/22:00`.
+///
+/// Собирается из смертей и HP строений (обе таблицы с индексом по сессии),
+/// поэтому не требует тяжёлого разбора каждой записи.
+pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
+    let conn = db.connection();
+    let mut groups: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>, usize)> =
+        BTreeMap::new();
+    let mut add = |path: String, name: String, time: Option<f64>, deaths: usize| {
+        let Some(t) = time else { return };
+        let Some(window) = gvg_window(t) else { return };
+        let key = (msk_date(t), format!("{window:02}:00"));
+        let e = groups.entry(key).or_default();
+        e.0.insert(path);
+        e.1.insert(name);
+        e.2 += deaths;
+    };
+    {
+        let mut stmt = conn
+            .prepare("SELECT s.path,s.name,d.time FROM deaths d JOIN sessions s ON s.id=d.session_id")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in it.flatten() {
+            add(row.0, row.1, row.2, 1);
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.path,s.name,h.time FROM structure_hp h JOIN sessions s ON s.id=h.session_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in it.flatten() {
+            add(row.0, row.1, row.2, 0);
+        }
+    }
+    let mut out: Vec<GvgEventRef> = groups
+        .into_iter()
+        .map(|((date, event), (sessions, names, deaths))| GvgEventRef {
+            date,
+            event,
+            sessions: sessions.into_iter().collect(),
+            sessions_names: names.into_iter().collect(),
+            deaths,
+        })
+        .collect();
+    out.sort_by(|a, b| (&b.date, &b.event).cmp(&(&a.date, &a.event)));
+    Ok(out)
+}
+
 /// Выгрузка истории ГВГ: по дракону и клану.
 pub fn history_export(db: &Db, path: &Path) -> Result<(), String> {
     let hist = history(db)?;
@@ -3951,12 +4106,12 @@ fn num(n: u64) -> String {
     out
 }
 
-/// K/D: убийства / смерти; без смертей показываем прочерк.
+/// K/D: убийства / смерти; без смертей показываем число убийств.
 fn kd_text(kills: usize, deaths: usize) -> String {
     if deaths > 0 {
         format!("{:.2}", kills as f64 / deaths as f64)
     } else {
-        "—".to_string()
+        kills.to_string()
     }
 }
 
@@ -5335,6 +5490,9 @@ pub struct FocusPeer {
     pub top_skill: String,
     /// Сколько секунд игрок управлял осадной машиной за период.
     pub machine_seconds: f64,
+    /// Убийства и смерти этого игрока за период (по журналу смертей).
+    pub kills: u32,
+    pub deaths: u32,
 }
 
 /// Навык в фокусе: чем били героя или чем бил он.
@@ -5483,7 +5641,9 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
         ) {
             continue;
         }
-        periods.insert(period_base(time));
+        if let Some(base) = period_base(time) {
+            periods.insert(base);
+        }
         if !in_period(time, period) {
             continue;
         }
@@ -5575,6 +5735,39 @@ pub struct GvgFocus {
     pub note: String,
 }
 
+/// Часы начала ГВГ по МСК. Бои идут только 20:00–22:00 и 22:00–24:00.
+pub(crate) const GVG_HOURS: [u32; 2] = [20, 22];
+
+/// День недели по МСК: 0 — воскресенье, 4 — четверг.
+fn msk_weekday(y: i64, m: u32, d: u32) -> u32 {
+    (crate::days_from_civil(y, m, d) + 4).rem_euclid(7) as u32
+}
+
+/// Окно ГВГ для момента времени; `None` — это не время ГВГ.
+///
+/// ГВГ бывает только в четверг (с 22:00) и в воскресенье (20:00 и 22:00).
+/// Время старта может съехать на минуту-две из-за разных территорий,
+/// поэтому границы окон чуть мягче.
+fn gvg_window(ts: f64) -> Option<u32> {
+    let (y, m, d, h, mi, _) = msk_parts(ts);
+    match msk_weekday(y, m, d) {
+        // Воскресенье: два окна.
+        0 => match h {
+            19 if mi >= 50 => Some(20),
+            20 | 21 => Some(20),
+            22 | 23 => Some(22),
+            _ => None,
+        },
+        // Четверг: только позднее окно.
+        4 => match h {
+            21 if mi >= 50 => Some(22),
+            22 | 23 => Some(22),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Час попадает в выбранный период ГВГ: `20:00` → [20:00, 22:00) МСК.
 fn in_period(time: f64, period: &str) -> bool {
     if period.trim().is_empty() {
@@ -5583,14 +5776,27 @@ fn in_period(time: f64, period: &str) -> bool {
     let Some(base) = period.split(':').next().and_then(|x| x.parse::<i64>().ok()) else {
         return true;
     };
+    // Периодов вне окон ГВГ не существует.
+    if !GVG_HOURS.contains(&(base as u32)) {
+        return false;
+    }
+    let (y, m, d, ..) = msk_parts(time);
+    let dow = msk_weekday(y, m, d);
+    let valid_day = match base {
+        20 => dow == 0,
+        22 => dow == 0 || dow == 4,
+        _ => false,
+    };
+    if !valid_day {
+        return false;
+    }
     let hour = ((time + 3.0 * 3600.0) as i64).rem_euclid(86_400) / 3600;
     hour >= base && hour < base + 2
 }
 
 /// Начало двухчасового окна ГВГ по времени МСК: `20:xx` и `21:xx` → `20:00`.
-fn period_base(time: f64) -> u32 {
-    let hour = ((time + 3.0 * 3600.0) as i64).rem_euclid(86_400) / 3600;
-    (hour & !1) as u32
+fn period_base(time: f64) -> Option<u32> {
+    gvg_window(time)
 }
 
 /// Разбор ГВГ по одному персонажу: входящие и исходящие удары, навыки, время.
@@ -5629,7 +5835,9 @@ pub fn focus(
             .map_err(|e| e.to_string())?;
         let mut periods: BTreeSet<u32> = BTreeSet::new();
         for t in rows.flatten() {
-            periods.insert(period_base(t));
+            if let Some(base) = period_base(t) {
+                periods.insert(base);
+            }
         }
         out.periods = periods
             .into_iter()
@@ -5885,6 +6093,8 @@ pub fn focus(
                     },
                     top_skill: top,
                     machine_seconds: machine_secs.get(pid).copied().unwrap_or(0.0),
+                    kills: 0,
+                    deaths: 0,
                 }
             })
             .collect();
@@ -5956,6 +6166,22 @@ pub fn focus(
     });
     out.players = players;
     if let Ok(dr) = deaths(db, &[session_path.to_string()], period) {
+        // Парные счёты: сколько раз этот игрок убил героя и сколько раз
+        // погиб от героя. Это и есть «кто по кому», а не общие K/D.
+        let mut killed_hero: HashMap<u32, u32> = HashMap::new();
+        let mut died_to_hero: HashMap<u32, u32> = HashMap::new();
+        for d in &dr.deaths {
+            if d.victim == id && d.killer != 0 {
+                *killed_hero.entry(d.killer).or_default() += 1;
+            }
+            if d.killer == id && d.victim != 0 {
+                *died_to_hero.entry(d.victim).or_default() += 1;
+            }
+        }
+        for peer in out.incoming.iter_mut().chain(out.outgoing.iter_mut()) {
+            peer.kills = killed_hero.get(&peer.id).copied().unwrap_or(0);
+            peer.deaths = died_to_hero.get(&peer.id).copied().unwrap_or(0);
+        }
         if let Some(p) = dr.players.iter().find(|p| p.id == id) {
             out.kills = p.kills as u32;
             out.deaths = p.deaths as u32;
@@ -6579,6 +6805,52 @@ mod tests {
         assert_eq!(ids.get(&3).map(|v| v.len()), Some(2));
         assert!(recorders.contains(&3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gvg_windows_are_sunday_and_thursday_only() {
+        let at = |day: i64, h: u32, mi: u32| {
+            (crate::days_from_civil(2026, 12, day as u32) * 86_400 + h as i64 * 3600 + mi as i64 * 60
+                - 3 * 3600) as f64
+        };
+        // 13.12.2026 — воскресенье, 17.12.2026 — четверг, 14.12.2026 — понедельник.
+        // В 18:00 ГВГ не бывает.
+        assert_eq!(gvg_window(at(13, 18, 0)), None);
+        assert_eq!(period_base(at(13, 18, 0)), None);
+        assert_eq!(msk_event(at(13, 18, 0)), None);
+        assert!(!in_period(at(13, 18, 0), "18:00"));
+        // Воскресенье: два окна.
+        assert_eq!(gvg_window(at(13, 19, 55)), Some(20));
+        assert_eq!(gvg_window(at(13, 20, 0)), Some(20));
+        assert_eq!(gvg_window(at(13, 21, 59)), Some(20));
+        assert_eq!(gvg_window(at(13, 22, 0)), Some(22));
+        assert_eq!(gvg_window(at(13, 23, 59)), Some(22));
+        assert_eq!(msk_event(at(13, 22, 15)).as_deref(), Some("22:00"));
+        assert!(in_period(at(13, 22, 15), "22:00"));
+        // Четверг: только 22:00.
+        assert_eq!(gvg_window(at(17, 20, 30)), None);
+        assert_eq!(gvg_window(at(17, 21, 55)), Some(22));
+        assert_eq!(gvg_window(at(17, 22, 30)), Some(22));
+        assert!(!in_period(at(17, 20, 30), "20:00"));
+        // Другие дни недели не ГВГ.
+        assert_eq!(gvg_window(at(14, 20, 30)), None);
+    }
+
+    #[test]
+    fn chat_stamp_parses_to_epoch() {
+        let t = parse_msk_stamp("13.12.2026 20:18:50").unwrap();
+        assert_eq!(msk_time(t), "20:18:50");
+        assert_eq!(msk_date(t), "13.12.2026");
+        assert!(parse_msk_stamp("").is_none());
+        assert!(parse_msk_stamp("не время").is_none());
+    }
+
+    #[test]
+    fn dragon_spawn_win_are_sanity_checked() {
+        assert_eq!(sane_spawn(Some(90.0), 100.0), Some(90.0));
+        assert_eq!(sane_spawn(Some(1000.0), 100.0), None);
+        assert_eq!(sane_win(Some(50.0), 100.0), None);
+        assert_eq!(sane_win(Some(110.0), 100.0), Some(110.0));
     }
 
     #[test]

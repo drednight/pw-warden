@@ -2,7 +2,7 @@
 import { meritClan, meritHide, meritUnity, rosterExport } from "../api";
 import { mountGrid } from "../components/grid";
 import type { MeritPoint, PageResult, UnityPoint } from "../types";
-import { esc, num } from "../util";
+import { esc, num, weekLabel, weekStartOf } from "../util";
 
 const DAY_MS = 86_400_000;
 const WEEKDAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
@@ -17,13 +17,6 @@ const dayKey = (d: Date) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-$
 const monthKey = (d: Date) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
 /** Единство обновляется в понедельник после 03:00 МСК: месяц считаем по UTC. */
 const unityMonthKey = (ts: number) => monthKey(new Date(ts * 1000));
-
-function weekStartOf(ts: number): string {
-  const d = msk(ts);
-  const shift = (d.getUTCDay() + 6) % 7;
-  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - shift * DAY_MS;
-  return dayKey(new Date(monday));
-}
 
 interface WeekDay {
   key: string;
@@ -40,13 +33,6 @@ function weekDays(start: string): WeekDay[] {
       label: `${name} ${pad(date.getUTCDate())}.${pad(date.getUTCMonth() + 1)}`,
     };
   });
-}
-
-function weekLabel(start: string): string {
-  const days = weekDays(start);
-  const first = start.slice(8, 10) + "." + start.slice(5, 7);
-  const last = days[6].key.slice(8, 10) + "." + days[6].key.slice(5, 7);
-  return `${first}-${last}`;
 }
 
 /** Неделя единства: граница — понедельник 03:00 МСК, это 00:00 UTC. */

@@ -61,6 +61,21 @@ describe("map-track: стоянка", () => {
     expect(prep.runs.length).toBe(0);
     expect(stillSeconds(prep, 20)).toBe(0);
   });
+
+  it("не интерполирует через разрыв и телепорт", () => {
+    const pts: [number, number, number][] = [
+      [0, 0, 0],
+      [10, 100, 0],
+      [700, 500, 0],
+    ];
+    // Внутри обычного отрезка позиция считается.
+    expect(pointAt(pts, 5)).toMatchObject({ x: 50, z: 0 });
+    // В долгой тишине игрока не было: позицию не придумываем.
+    expect(pointAt(pts, 300)).toBeUndefined();
+    expect(stillSeconds(prepareTrack(pts), 300)).toBe(Infinity);
+    // Мгновенный скачок на километр - тоже разрыв.
+    expect(pointAt([[0, 0, 0], [10, 1000, 0]], 5)).toBeUndefined();
+  });
 });
 
 describe("map-track: смерти", () => {

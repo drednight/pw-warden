@@ -44,6 +44,8 @@ export interface GridOptions {
   sortColumns?: Record<number, (row: string[]) => number>;
   /** Показывать кнопку открытия в модальном окне. */
   expand?: boolean;
+  /** Заголовок модального окна (по умолчанию — id таблицы). */
+  title?: string;
 }
 
 type Action = "view" | "copy" | "edit" | "delete";
@@ -145,7 +147,7 @@ function openGridModal(
   const overlay = document.createElement("div");
   overlay.className = "grid-modal";
   overlay.innerHTML = `<div class="grid-modal-panel">
-    <div class="grid-modal-head"><b>${esc(id)}</b><button class="btn sm" data-gclose>Закрыть</button></div>
+    <div class="grid-modal-head"><b>${esc(opts.title ?? id)}</b><button class="btn sm" data-gclose>Закрыть</button></div>
     <div data-gridbox="${id}:modal"></div>
   </div>`;
   document.body.append(overlay);

@@ -8,6 +8,8 @@ export interface Recording {
   size: number;
   decoded: boolean;
   tables: string[];
+  /** CSV в корне записи: damage, deaths, positions, structures, машины… */
+  files?: string[];
   has_chat: boolean;
   /** Время изменения папки (для сортировки записей разных форматов имён). */
   modified?: number;
@@ -124,6 +126,9 @@ export interface FocusPeer {
   top_skill: string;
   /** Секунд в осадной машине за период. */
   machine_seconds?: number;
+  /** Убийства и смерти игрока за период. */
+  kills?: number;
+  deaths?: number;
 }
 
 /** Навык в фокусе ГВГ. */
@@ -430,6 +435,8 @@ export interface GvgMapCell {
 
 export interface GvgMapInterval {
   name: string;
+  /** WID дракона. */
+  mob?: number;
   start: number;
   end: number;
   spawn?: number | null;
@@ -644,4 +651,13 @@ export interface GvgHistory {
   sessions: number;
   dragons: number;
   note: string;
+}
+
+/** ГВГ-событие: дата + окно и все источники, где оно встречается. */
+export interface GvgEventRef {
+  date: string;
+  event: string;
+  sessions: string[];
+  sessions_names: string[];
+  deaths: number;
 }
