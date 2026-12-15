@@ -2335,8 +2335,9 @@ fn merge_parses(
             av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
         });
         // Объединённый pcap от нескольких обзерверов содержит одни и те же
-        // события в разных соединениях. Одинаковый удар в пределах секунды
-        // считаем дублем и оставляем только из одного потока.
+        // события в разных соединениях. Часы наблюдателей расходятся почти на
+        // две секунды, поэтому сравниваем не полусекундные корзины, а ключ
+        // удара с допуском 2 с. Повторы внутри одного потока остаются.
         let col = |name: &str| dmg_header.iter().position(|x| x == name);
         if let (Some(ti), Some(ai), Some(gi), Some(si), Some(di), Some(pi)) = (
             col("время"),
@@ -2346,30 +2347,88 @@ fn merge_parses(
             col("урон"),
             col("поток"),
         ) {
-            let mut seen: HashMap<(i64, String, String, String, String), String> = HashMap::new();
+            const TOL: f64 = 2.0;
+            let mut recent: HashMap<(String, String, String, String), Vec<(f64, String)>> =
+                HashMap::new();
             dmg_rows.retain(|r| {
                 let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
                 let stream = r.get(pi).cloned().unwrap_or_default();
                 let k = (
-                    (t * 2.0).round() as i64,
                     r.get(ai).cloned().unwrap_or_default(),
                     r.get(gi).cloned().unwrap_or_default(),
                     r.get(si).cloned().unwrap_or_default(),
                     r.get(di).cloned().unwrap_or_default(),
                 );
-                match seen.get(&k) {
-                    Some(prev) if prev != &stream => false,
-                    Some(_) => true,
-                    None => {
-                        seen.insert(k, stream);
-                        true
-                    }
+                let entries = recent.entry(k).or_default();
+                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+                let duplicate = entries
+                    .iter()
+                    .any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
+                if duplicate {
+                    return false;
                 }
+                entries.push((t, stream));
+                true
             });
         }
         write_csv(&dst.join("damage.csv"), &dmg_header, &dmg_rows)?;
     }
     report.damage = dmg_rows.len();
+
+    // Смерти игроков: строки всех соединений, по времени. Повтор из другого
+    // потока в пределах 2 с — тот же самый наблюдаемый бой, не складываем.
+    let mut death_header: Vec<String> = Vec::new();
+    let mut death_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("deaths.csv")) {
+            if death_header.is_empty() {
+                death_header = h;
+                death_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            death_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !death_rows.is_empty() {
+        let key = death_header.iter().position(|x| x == "время").unwrap_or(0);
+        death_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let col = |name: &str| death_header.iter().position(|x| x == name);
+        if let (Some(ti), Some(ki), Some(vi), Some(pi)) =
+            (col("время"), col("убийца"), col("жертва"), col("поток"))
+        {
+            const TOL: f64 = 5.0;
+            let mut recent: HashMap<(String, String), Vec<(f64, String)>> = HashMap::new();
+            death_rows.retain(|r| {
+                let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                let stream = r.get(pi).cloned().unwrap_or_default();
+                let k = (
+                    r.get(ki).cloned().unwrap_or_default(),
+                    r.get(vi).cloned().unwrap_or_default(),
+                );
+                let entries = recent.entry(k).or_default();
+                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+                let duplicate = entries
+                    .iter()
+                    .any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
+                if duplicate {
+                    return false;
+                }
+                entries.push((t, stream));
+                true
+            });
+        }
+        write_csv(&dst.join("deaths.csv"), &death_header, &death_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("deaths.csv"));
+    }
+    report.deaths = death_rows.len();
 
     // Позиции: строки всех соединений, по времени.
     let mut pos_header: Vec<String> = Vec::new();
@@ -3487,6 +3546,30 @@ fn gvg_report(state: tauri::State<DbState>, session: String) -> Result<gvg::GvgR
     gvg::build(&db, &session)
 }
 
+/// Кто держал персонажа в ассисте (выделял целью) в записи.
+#[tauri::command]
+fn gvg_assist(
+    state: tauri::State<DbState>,
+    session: String,
+    query: String,
+) -> Result<gvg::GvgAssist, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::assist(&db, &session, &query)
+}
+
+/// Лог смертей игроков по одной или нескольким записям (с периодом ГВГ).
+#[tauri::command]
+fn gvg_deaths(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+) -> Result<gvg::GvgDeaths, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::deaths(&db, &sessions, period.as_deref().unwrap_or(""))
+}
+
 /// Декодер base64 для PNG из canvas (без внешних крейтов).
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -4074,6 +4157,48 @@ fn python_modules_ok(python: &Path) -> Result<(), String> {
     }
 }
 
+/// Полный PDF-отчёт по ГВГ за один период (`20:00`/`22:00`): драконы, игроки,
+/// навыки, смерти, строения и машины.
+#[tauri::command]
+fn gvg_period_pdf(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: String,
+) -> Result<PdfResult, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    let report = gvg::build_period(&db, &sessions, &period)?;
+    if report.events.is_empty() {
+        return Err(format!("нет ГВГ за период {period}"));
+    }
+    let death_info = gvg::deaths(&db, &sessions, &period)?;
+    let death_all = gvg::deaths(&db, &sessions, "")?;
+    let structs = gvg::structures_many(&db, &sessions, &period)?;
+    drop(db);
+    let dir = if sessions.len() == 1 {
+        let name = Path::new(&sessions[0])
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ГВГ".to_string());
+        data_root().join("отчёты").join("ГВГ").join(safe_folder_name(&name))
+    } else {
+        data_root().join("отчёты").join("ГВГ").join("объединённый")
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
+    let tag = period.replace(':', "-");
+    let html_path = dir.join(format!("ГВГ_{tag}_полный.html"));
+    std::fs::write(&html_path, gvg::html_full(&report, &period, Some(&death_info), Some(&structs), Some(&death_all)))
+        .map_err(|e| format!("не удалось записать {}: {e}", html_path.display()))?;
+    let pdf = dir.join(format!("ГВГ_{tag}_полный.pdf"));
+    print_html_to_pdf(&html_path, &pdf)?;
+    Ok(PdfResult {
+        path: pdf.display().to_string(),
+        engine: "html".to_string(),
+        warning: String::new(),
+    })
+}
+
 /// Проверка, готов ли точный PDF: скрипт, Python и пакеты.
 #[tauri::command]
 fn gvg_pdf_check(app: tauri::AppHandle) -> PdfCheck {
@@ -4645,7 +4770,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -4659,6 +4784,97 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Локальная служебная команда: переразобрать все записи в `Данные\Записи`.
+    /// Запускается только явно: `PW_REPARSE_ALL=1 cargo test --lib reparse_all_recordings_if_requested`.
+    #[test]
+    fn reparse_all_recordings_if_requested() {
+        if std::env::var_os("PW_REPARSE_ALL").is_none() {
+            return;
+        }
+        let db = Mutex::new(store::Db::open().unwrap());
+        let filter = std::env::var("PW_REPARSE_FILTER").unwrap_or_default();
+        for dir in recording_folders() {
+            let Some(pcap) = pcap_in(&dir) else { continue };
+            let name = recording_label(&dir);
+            if !filter.is_empty() && !name.contains(&filter) {
+                continue;
+            }
+            println!("== переразбор {name}");
+            match decode_to(
+                Some(&db),
+                pcap.display().to_string(),
+                Some(dir.display().to_string()),
+            ) {
+                Ok(msg) => println!("   {msg}"),
+                Err(e) => println!("   ОШИБКА: {e}"),
+            }
+        }
+    }
+
+    /// Локальная генерация полных PDF по периодам ГВГ для выбранной записи.
+    /// `PW_GVG_PDF=1 PW_GVG_SESSION="...\13.12 ГВГ объединенный" cargo test --lib generate_full_gvg_pdfs_if_requested`.
+    #[test]
+    fn generate_full_gvg_pdfs_if_requested() {
+        if std::env::var_os("PW_GVG_PDF").is_none() {
+            return;
+        }
+        let session = std::env::var("PW_GVG_SESSION").expect("PW_GVG_SESSION");
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        let name = Path::new(&session)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ГВГ".to_string());
+        let dir = data_root().join("отчёты").join("ГВГ").join(safe_folder_name(&name));
+        std::fs::create_dir_all(&dir).unwrap();
+        for period in ["20:00", "22:00"] {
+            let report = gvg::build_period(&db, std::slice::from_ref(&session), period).unwrap();
+            println!(
+                "ГВГ {period}: событий {}, драконов {}",
+                report.events.len(),
+                report.events.iter().map(|e| e.dragons.len()).sum::<usize>()
+            );
+            let death_info = gvg::deaths(&db, std::slice::from_ref(&session), period).unwrap();
+            let death_all = gvg::deaths(&db, std::slice::from_ref(&session), "").unwrap();
+            println!("  смертей: {}", death_info.deaths.len());
+            let st = gvg::structures_many(&db, std::slice::from_ref(&session), period).unwrap();
+            println!(
+                "  машин: {}, окон: {}, потерь: {}",
+                st.machine_totals.len(),
+                st.machines.len(),
+                st.losses.iter().map(|x| x.count).sum::<u32>()
+            );
+            let tag = period.replace(':', "-");
+            let html_path = dir.join(format!("ГВГ_{tag}_полный.html"));
+            std::fs::write(
+                &html_path,
+                gvg::html_full(&report, period, Some(&death_info), Some(&st), Some(&death_all)),
+            )
+            .unwrap();
+            let pdf = dir.join(format!("ГВГ_{tag}_полный.pdf"));
+            print_html_to_pdf(&html_path, &pdf).unwrap();
+            println!("  PDF: {}", pdf.display());
+            println!(
+                "  кланы: {}",
+                death_info
+                    .clan_stats
+                    .iter()
+                    .map(|c| format!("{} {}/{}", c.name, c.kills, c.deaths))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        match gvg::export(&db, &session, &dir) {
+            Ok(files) => {
+                println!("  экспорт: {} файлов", files.len());
+                for f in files {
+                    println!("   {}", f.display());
+                }
+            }
+            Err(e) => println!("  экспорт не удался: {e}"),
+        }
+    }
 
     #[test]
     fn civil_epoch() {

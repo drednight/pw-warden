@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -129,6 +129,18 @@ fn dir_modified(path: &Path) -> i64 {
 
 /// Добавить колонку, если её ещё нет (SQLite не умеет ADD COLUMN IF NOT EXISTS).
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<(), String> {
+    // В очень старых/урезанных базах таблицы может ещё не быть: тогда
+    // колонку добавит CREATE TABLE при следующем открытии.
+    let table_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![table],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if table_exists == 0 {
+        return Ok(());
+    }
     let exists: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
@@ -205,6 +217,30 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
     if version < 12 {
         // Таблица machine_controls создаётся идемпотентно в основной схеме.
         version = 12;
+    }
+    if version < 13 {
+        ensure_column(
+            conn,
+            "damage_hits",
+            "stream",
+            "ALTER TABLE damage_hits ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        version = 13;
+    }
+    if version < 14 {
+        // Таблица deaths создаётся идемпотентно в основной схеме.
+        version = 14;
+    }
+    if version < 15 {
+        // Поток соединения для позиций: в объединённых записях один WID
+        // может приходить от нескольких наблюдателей.
+        ensure_column(
+            conn,
+            "positions",
+            "stream",
+            "ALTER TABLE positions ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        version = 15;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -529,8 +565,21 @@ impl Db {
                     extra INTEGER NOT NULL DEFAULT 0,
                     variant INTEGER NOT NULL DEFAULT 0,
                     direction INTEGER NOT NULL DEFAULT 2,
-                    packet INTEGER NOT NULL DEFAULT 0
+                    packet INTEGER NOT NULL DEFAULT 0,
+                    -- Номер соединения в объединённой записи. Нужен, чтобы
+                    -- не складывать один и тот же удар двух наблюдателей.
+                    stream INTEGER NOT NULL DEFAULT 0
                  );
+                 CREATE TABLE IF NOT EXISTS deaths (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL DEFAULT 0,
+                    time REAL,
+                    killer INTEGER NOT NULL DEFAULT 0,
+                    victim INTEGER NOT NULL DEFAULT 0,
+                    stream INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS deaths_session ON deaths(session_id, time);
                  CREATE TABLE IF NOT EXISTS positions (
                     id INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -539,7 +588,8 @@ impl Db {
                     y REAL NOT NULL DEFAULT 0,
                     z REAL NOT NULL DEFAULT 0,
                     time REAL,
-                    packet_offset INTEGER NOT NULL DEFAULT 0
+                    packet_offset INTEGER NOT NULL DEFAULT 0,
+                    stream INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS positions_session ON positions(session_id, time);
                  CREATE INDEX IF NOT EXISTS positions_character ON positions(character_id, time);
@@ -754,6 +804,7 @@ impl Db {
                  DELETE FROM guild_events;
                  DELETE FROM diplomacy;
                  DELETE FROM damage_hits;
+                 DELETE FROM deaths;
                  DELETE FROM positions;
                  DELETE FROM structures;
                  DELETE FROM structure_attacks;
@@ -1146,6 +1197,7 @@ impl Db {
             "guild_events",
             "diplomacy",
             "damage_hits",
+            "deaths",
             "positions",
             "structures",
             "structure_attacks",
@@ -1332,18 +1384,8 @@ impl Db {
                 if id == 0 || guild_id == 0 {
                     continue;
                 }
-                // Гильдия из появления — вспомогательная: не перезаписываем
-                // уже известную гильдию из карточки/клан-листа.
-                let current: i64 = tx
-                    .query_row(
-                        "SELECT COALESCE(guild_id,0) FROM characters WHERE id=?1",
-                        params![id as i64],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if current != 0 {
-                    continue;
-                }
+                // Точная гильдия из записи появления этой сессии: сохраняем
+                // и в общей карточке, и в членстве этой сессии.
                 Self::upsert_character(&tx, id, "", "", guild_id, "", "", "", &seen_at)?;
                 Self::insert_membership(&tx, id, guild_id, "", sid, &seen_at)?;
             }
@@ -1410,8 +1452,8 @@ impl Db {
         if let Some((h, rows)) = read_table(&dir.join("damage.csv")) {
             for r in &rows {
                 tx.execute(
-                    "INSERT INTO damage_hits(session_id,offset,time,attacker,target,packet_target,skill,damage,flag,extra,variant,direction,packet)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    "INSERT INTO damage_hits(session_id,offset,time,attacker,target,packet_target,skill,damage,flag,extra,variant,direction,packet,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         sid,
                         text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
@@ -1425,7 +1467,26 @@ impl Db {
                         text(r, col(&h, "доп")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "вариант")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "направление")).parse::<i64>().unwrap_or(2),
-                        text(r, col(&h, "пакет")).parse::<i64>().unwrap_or(0)
+                        text(r, col(&h, "пакет")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("deaths.csv")) {
+            for r in &rows {
+                tx.execute(
+                    "INSERT INTO deaths(session_id,offset,time,killer,victim,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        sid,
+                        text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "время")).parse::<f64>().ok(),
+                        text(r, col(&h, "убийца")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "жертва")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1435,8 +1496,8 @@ impl Db {
         if let Some((h, rows)) = read_table(&dir.join("positions.csv")) {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO positions(session_id,character_id,x,y,z,time,packet_offset)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO positions(session_id,character_id,x,y,z,time,packet_offset,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 )
                 .map_err(|e| e.to_string())?;
             for r in &rows {
@@ -1451,7 +1512,8 @@ impl Db {
                     text(r, col(&h, "Y")).parse::<f64>().unwrap_or(0.0),
                     text(r, col(&h, "Z")).parse::<f64>().unwrap_or(0.0),
                     text(r, col(&h, "время")).parse::<f64>().ok(),
-                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0)
+                    text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
+                    text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
                 ])
                 .map_err(|e| e.to_string())?;
             }
