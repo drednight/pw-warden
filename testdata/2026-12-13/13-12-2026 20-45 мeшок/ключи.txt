@@ -1,3 +1,0 @@
-# PW Warden Recorder | conn=server:port-client:port | kc,ks=ключ по 16 байт (hex)
-conn=92.38.244.100:29000-192.168.88.11:55011|kc=ae327fa74c2fee5b77cd2a3dc8c487ac|ks=993eaf13ec0ad4e9cd87bd78e3a7e5ff
-conn=92.38.244.102:29000-192.168.88.11:59983|kc=ae327fa74c2fee5b77cd2a3dc8c487ac|ks=993eaf13ec0ad4e9cd87bd78e3a7e5ff
