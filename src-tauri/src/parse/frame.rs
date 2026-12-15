@@ -192,7 +192,7 @@ pub fn expand(buf: &[u8], times: &mut TimeCursor) -> (Scan, Vec<Pkt>) {
         if p.opcode == 0 && p.len > 0 {
             walk(
                 &buf[p.body..p.body + p.len],
-                0,
+                p.body,
                 p.offset,
                 p.opcode,
                 ts,

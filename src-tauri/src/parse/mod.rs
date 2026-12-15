@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod damage;
+pub mod deaths;
 pub mod frame;
 pub mod positions;
 pub mod structures;
@@ -17,7 +18,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.7";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.9";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -45,6 +46,7 @@ pub struct ParseReport {
     pub tables: BTreeMap<String, usize>,
     pub chat: usize,
     pub damage: usize,
+    pub deaths: usize,
     pub positions: usize,
     pub structures: usize,
     pub structure_attacks: usize,
@@ -225,6 +227,32 @@ fn write_damage(path: &Path, hits: &[damage::Hit]) -> Result<(), String> {
             h.variant.to_string(),
             h.direction.to_string(),
             h.packet.to_string(),
+        ];
+        text.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_deaths(path: &Path, deaths: &[deaths::Death]) -> Result<(), String> {
+    if deaths.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let mut text = String::from("\u{feff}");
+    text.push_str("смещение;время;убийца;жертва\n");
+    for d in deaths {
+        let cells = vec![
+            d.offset.to_string(),
+            d.time.map(|t| format!("{t:.3}")).unwrap_or_default(),
+            d.killer.to_string(),
+            d.victim.to_string(),
         ];
         text.push_str(
             &cells
@@ -494,6 +522,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let mut tables = tables::extract(&s2c_packets, &s2c);
     let chat_lines = chat::extract(&s2c, &s2c_packets);
     let damage_hits = damage::extract(&s2c, &s2c_packets);
+    let death_events = deaths::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
     let structure_points = structures::extract(&s2c, &s2c_packets);
     let structure_attacks = structures::extract_attacks(&s2c, &s2c_packets);
@@ -513,6 +542,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         gaps: s2c_scan.gaps.len() + c2s_scan.gaps.len(),
         chat: chat_lines.len(),
         damage: damage_hits.len(),
+        deaths: death_events.len(),
         positions: position_points.len(),
         structures: structure_points.len(),
         structure_attacks: structure_attacks.len(),
@@ -542,6 +572,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let base_ts = if base_ts.is_finite() { base_ts } else { 0.0 };
     write_chat(&session_dir.join("чат_весь.csv"), &chat_lines, base_ts)?;
     write_damage(&session_dir.join("damage.csv"), &damage_hits)?;
+    write_deaths(&session_dir.join("deaths.csv"), &death_events)?;
     write_positions(&session_dir.join("positions.csv"), &position_points)?;
     write_structures(&session_dir.join("structures.csv"), &structure_points)?;
     write_structure_attacks(&session_dir.join("structure_attacks.csv"), &structure_attacks)?;

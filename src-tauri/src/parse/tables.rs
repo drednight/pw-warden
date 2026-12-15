@@ -253,11 +253,20 @@ fn parse_clan_record(b: &[u8], p: usize) -> Option<(Vec<Cell>, usize)> {
     let level = *b.get(p + 4)?;
     let class = *b.get(p + 5)?;
     let post = *b.get(p + 6)?;
-    if class > 16 {
+    if class > 16 || !(1..=200).contains(&level) || !(2..=6).contains(&post) {
         return None;
     }
     let (nick, nick_end) = utf16_len8(b, p + 10)?;
+    let ok_text = |s: &str, max: usize| {
+        !s.chars().any(|c| c.is_control()) && s.chars().count() <= max
+    };
+    if nick.trim().is_empty() || !ok_text(&nick, 40) {
+        return None;
+    }
     let (title, t) = utf16_len8_allow_empty(b, nick_end)?;
+    if !ok_text(&title, 40) {
+        return None;
+    }
     let end = t.checked_add(23)?;
     if end > b.len() {
         return None;
@@ -640,17 +649,204 @@ fn parse_cards(b: &[u8], p: &Pkt, out: &mut Table, items: &mut Table) {
     });
 }
 
+/// Смещения блока гильдии внутри записи игрока (от начала базового
+/// `player_info_1`). Проверено на всех записях 34: блок гильдии стоит после
+/// обязательных/необязательных частей записи на одном из этих смещений.
+const APPEARANCE_GUILD_OFFSETS: &[usize] = &[34, 39, 42, 47, 78, 83, 86, 91];
+
+/// cuint как в GNET: длина полезной части пакета 34.
+fn read_cu(buf: &[u8], i: usize) -> Option<(usize, usize)> {
+    let x = *buf.get(i)?;
+    if x < 0x80 {
+        return Some((x as usize, i + 1));
+    }
+    if x < 0xC0 {
+        let b = *buf.get(i + 1)?;
+        return Some((((x & 0x3F) as usize) << 8 | b as usize, i + 2));
+    }
+    if x < 0xE0 {
+        let b = buf.get(i + 1..i + 4)?;
+        return Some((
+            ((x & 0x1F) as usize) << 24 | (b[0] as usize) << 16 | (b[1] as usize) << 8 | b[2] as usize,
+            i + 4,
+        ));
+    }
+    let b = buf.get(i + 1..i + 5)?;
+    Some((u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize, i + 5))
+}
+
+/// Начало записи игрока: ненулевой ID и три разумные ненулевые координаты.
+fn appearance_record_at(payload: &[u8], o: usize) -> bool {
+    if o + 34 > payload.len() {
+        return false;
+    }
+    if le32(payload, o).unwrap_or(0) == 0 {
+        return false;
+    }
+    let (Some(x), Some(y), Some(z)) = (
+        f32_at(payload, o + 4),
+        f32_at(payload, o + 8),
+        f32_at(payload, o + 12),
+    ) else {
+        return false;
+    };
+    let sane = |v: f32| v.is_finite() && v.abs() > 0.01 && v.abs() < 10_000.0;
+    sane(x) && sane(y) && sane(z)
+}
+
+/// Гильдия внутри записи игрока: ID гильдии и байт должности (2..6) на одном
+/// из структурных смещений. Случайные числа в других полях не подходят: ID
+/// гильдии должен быть в списке гильдий этой записи, а должность — в 2..6.
+fn appearance_guild_id(rec: &[u8], guilds: &BTreeMap<u32, String>) -> Option<(u32, usize)> {
+    for &o in APPEARANCE_GUILD_OFFSETS {
+        if o + 5 > rec.len() {
+            continue;
+        }
+        let gid = le32(rec, o)?;
+        let post = rec[o + 4];
+        if (2..=6).contains(&post) && guilds.contains_key(&gid) {
+            return Some((gid, o));
+        }
+    }
+    None
+}
+
+/// Разбить `PLAYER_INFO_1_LIST` на записи по известным ID персонажей.
+fn appearance_starts_known(
+    payload: &[u8],
+    start0: usize,
+    count: usize,
+    known: &BTreeSet<u32>,
+) -> Option<Vec<usize>> {
+    if count == 0 || !appearance_record_at(payload, start0) {
+        return None;
+    }
+    let id0 = le32(payload, start0)?;
+    if !known.contains(&id0) {
+        return None;
+    }
+    let mut starts = vec![start0];
+    let mut pos = start0;
+    for _ in 1..count {
+        let lo = pos + 39;
+        let hi = (pos + 400).min(payload.len().saturating_sub(34));
+        if lo > hi {
+            return None;
+        }
+        let mut next = None;
+        for o in lo..=hi {
+            if !appearance_record_at(payload, o) {
+                continue;
+            }
+            let id = le32(payload, o).unwrap_or(0);
+            if known.contains(&id) {
+                next = Some(o);
+                break;
+            }
+        }
+        let n = next?;
+        starts.push(n);
+        pos = n;
+    }
+    let last = *starts.last()?;
+    let last_len = payload.len().saturating_sub(last);
+    if !(39..=400).contains(&last_len) {
+        return None;
+    }
+    Some(starts)
+}
+
+/// Разбить `PLAYER_INFO_1_LIST` без опоры на таблицу персонажей: каждая
+/// запись обязана содержать блок гильдии, а длина записи — 39..400 байт.
+fn appearance_starts_guild(
+    payload: &[u8],
+    start0: usize,
+    count: usize,
+    guilds: &BTreeMap<u32, String>,
+) -> Option<Vec<usize>> {
+    if count == 0 || !appearance_record_at(payload, start0) {
+        return None;
+    }
+    let mut cands = vec![start0];
+    let limit = payload.len().saturating_sub(34);
+    for o in (start0 + 1)..=limit {
+        if appearance_record_at(payload, o) {
+            cands.push(o);
+        }
+    }
+    let seg_ok = |a: usize, b: usize| -> bool {
+        let len = b.saturating_sub(a);
+        if !(39..=400).contains(&len) {
+            return false;
+        }
+        appearance_guild_id(&payload[a..b], guilds).is_some()
+    };
+    fn solve(
+        ci: usize,
+        rem: usize,
+        cands: &[usize],
+        payload: &[u8],
+        guilds: &BTreeMap<u32, String>,
+        memo: &mut BTreeMap<(usize, usize), Option<usize>>,
+        seg_ok: &dyn Fn(usize, usize) -> bool,
+    ) -> bool {
+        let key = (ci, rem);
+        if let Some(v) = memo.get(&key) {
+            return v.is_some();
+        }
+        let cur = cands[ci];
+        if rem == 1 {
+            let ok = seg_ok(cur, payload.len());
+            memo.insert(key, if ok { Some(usize::MAX) } else { None });
+            return ok;
+        }
+        let lo = cands.partition_point(|&x| x < cur + 39);
+        let hi = cands.partition_point(|&x| x <= cur + 400);
+        for ni in lo..hi {
+            let nxt = cands[ni];
+            if !seg_ok(cur, nxt) {
+                continue;
+            }
+            if solve(ni, rem - 1, cands, payload, guilds, memo, seg_ok) {
+                memo.insert(key, Some(ni));
+                return true;
+            }
+        }
+        memo.insert(key, None);
+        false
+    }
+    let mut memo: BTreeMap<(usize, usize), Option<usize>> = BTreeMap::new();
+    if !solve(0, count, &cands, payload, guilds, &mut memo, &seg_ok) {
+        return None;
+    }
+    let mut starts = Vec::with_capacity(count);
+    let mut ci = 0usize;
+    let mut rem = count;
+    loop {
+        starts.push(cands[ci]);
+        if rem == 1 {
+            break;
+        }
+        let Some(Some(ni)) = memo.get(&(ci, rem)) else {
+            return None;
+        };
+        ci = *ni;
+        rem -= 1;
+    }
+    Some(starts)
+}
+
 /// Гильдии из записей появления персонажа внутри пакетов 34.
 ///
-/// Запись начинается с `22`, затем 4 байта маски и u16 длины:
-/// - длина `12`: ID персонажа little-endian сразу после заголовка (+7);
-/// - длина `4`: перед ID идёт u16-счётчик (+9).
-///
-/// ID гильдии лежит в той же записи little-endian (например, Aura —
-/// `57 6b 01 00`, Eternals — `4d 06 00 00`). Ищем его в следующих 160 байтах
-/// и оставляем самый частый вариант: так отсеиваются случайные совпадения.
+/// Пакет 34 (`ProcessGameData`) содержит команды `PLAYER_INFO_1_LIST` (4),
+/// `PLAYER_ENTER_SLICE` (12) и `PLAYER_ENTER_WORLD` (17). В каждой записи
+/// игрока после `player_info_1` идёт блок гильдии: ID гильдии
+/// little-endian и байт должности 2..6. Разбираем ВСЕ записи списка, а не
+/// только первую. Устаревший эвристический поиск «гильдия перед ID» удалён:
+/// он давал ложные Aura/Eternals у игроков из соседних записей.
 fn parse_appearance_guilds(
-    buf: &[u8],
+    s2c: &[u8],
+    packets: &[Pkt],
     known: &BTreeSet<u32>,
     guilds: &BTreeMap<u32, String>,
 ) -> Table {
@@ -658,116 +854,76 @@ fn parse_appearance_guilds(
         "appearance_guilds",
         &["id", "Гильдия", "Название", "Смещение", "Повторов"],
     );
-    // id -> guild -> (сколько раз, первое смещение гильдии, начало записи)
-    let mut found: BTreeMap<u32, BTreeMap<u32, (usize, usize, usize)>> = BTreeMap::new();
-    let mut i = 0usize;
-    while i + 16 <= buf.len() {
-        if buf[i] != 0x22 || buf[i + 1] < 0x80 {
-            i += 1;
+    // (id персонажа, id гильдии) -> (сколько записей, начало записи, смещение ID гильдии)
+    let mut found: BTreeMap<(u32, u32), (usize, usize, usize)> = BTreeMap::new();
+    for p in packets {
+        if p.opcode != 34 {
             continue;
         }
-        let len = u16::from_le_bytes([buf[i + 5], buf[i + 6]]) as usize;
-        let id = match len {
-            12 => le32(buf, i + 7),
-            4 => le32(buf, i + 9),
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let Some(id) = id else {
-            i += 1;
+        let Some(body) = s2c.get(p.body..p.body + p.len) else {
             continue;
         };
-        if !known.contains(&id) {
-            i += 1;
-            continue;
-        }
-        let end = (i + 160).min(buf.len().saturating_sub(3));
-        for j in (i + 20)..end {
-            let Some(gid) = le32(buf, j) else { break };
-            if gid == 0 || gid == id || !guilds.contains_key(&gid) {
-                continue;
-            }
-            let e = found
-                .entry(id)
-                .or_default()
-                .entry(gid)
-                .or_insert((0, j, i));
-            e.0 += 1;
-            break;
-        }
-        i += 1;
-    }
-    let mut mapped: BTreeSet<u32> = BTreeSet::new();
-    for (id, variants) in found {
-        let Some((gid, (count, off, packet_off))) = variants
-            .into_iter()
-            .max_by_key(|(_, (count, off, _))| (*count, *off))
-        else {
+        let Some((plen, q)) = read_cu(body, 0) else {
             continue;
         };
-        mapped.insert(id);
-        let name = guilds.get(&gid).cloned().unwrap_or_default();
-        let cells = vec![
-            cell_num(id as u64, id.to_string(), packet_off, 0),
-            cell_num(gid as u64, gid.to_string(), off, 4),
-            cell_text(&name, off, 0),
-            cell_num(off as u64, off.to_string(), off, 0),
-            cell_num(count as u64, count.to_string(), off, 0),
-            ];
-        out.rows.push(Row {
-            cells,
-            packet_offset: packet_off,
-        });
-    }
-
-    // Второй формат: гильдия стоит в начале записи (как в списке игроков),
-    // а ID персонажа — через ~41–45 байт. Нужен для тех, кто не попал в
-    // первый формат (например, дебильчик).
-    let mut fallback: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
-    let mut i = 0usize;
-    while i + 64 <= buf.len() {
-        let Some(gid) = le32(buf, i) else { break };
-        if !guilds.contains_key(&gid) || buf[i + 4] != 6 {
-            i += 1;
+        if q + plen > body.len() || plen < 2 {
             continue;
         }
-        // В обычной записи +11 = 7 или 16; от этого зависит сдвиг ID.
-        let width = le32(buf, i + 11).unwrap_or(0);
-        let offsets: &[usize] = if width > 10 { &[45, 41] } else { &[41, 45] };
-        for &off in offsets {
-            let Some(id) = le32(buf, i + off) else { continue };
-            if !known.contains(&id) || id == gid || mapped.contains(&id) || fallback.contains_key(&id) {
+        let payload = &body[q..q + plen];
+        let payload_abs = p.body + q;
+        let cmd = u16::from_le_bytes([payload[0], payload[1]]);
+        let (count, start0) = match cmd {
+            4 if payload.len() >= 4 => {
+                (u16::from_le_bytes([payload[2], payload[3]]) as usize, 4)
+            }
+            12 | 17 if payload.len() >= 2 + 34 => (1usize, 2usize),
+            _ => continue,
+        };
+        let starts = if cmd == 4 {
+            if let Some(s) = appearance_starts_known(payload, start0, count, known) {
+                s
+            } else if let Some(s) = appearance_starts_guild(payload, start0, count, guilds) {
+                s
+            } else {
                 continue;
             }
-            let (Some(x), Some(y), Some(z)) = (
-                f32_at(buf, i + off + 4),
-                f32_at(buf, i + off + 8),
-                f32_at(buf, i + off + 12),
-            ) else {
+        } else {
+            if !appearance_record_at(payload, start0) {
+                continue;
+            }
+            if appearance_guild_id(&payload[start0..], guilds).is_none() {
+                continue;
+            }
+            vec![start0]
+        };
+        for (i, st) in starts.iter().copied().enumerate() {
+            let en = starts.get(i + 1).copied().unwrap_or(payload.len());
+            let rec = &payload[st..en];
+            let Some(id) = le32(rec, 0) else { continue };
+            if id == 0 {
+                continue;
+            }
+            let Some((gid, goff)) = appearance_guild_id(rec, guilds) else {
                 continue;
             };
-            let sane = |v: f32| v.is_finite() && v.abs() < 1_000_000.0;
-            if sane(x) && sane(y) && sane(z) && (100.0..400.0).contains(&y) {
-                fallback.insert(id, (gid, i));
-                break;
-            }
+            let e = found
+                .entry((id, gid))
+                .or_insert((0, payload_abs + st, payload_abs + st + goff));
+            e.0 += 1;
         }
-        i += 1;
     }
-    for (id, (gid, off)) in fallback {
+    for ((id, gid), (count, rec_off, guild_off)) in found {
         let name = guilds.get(&gid).cloned().unwrap_or_default();
         let cells = vec![
-            cell_num(id as u64, id.to_string(), off, 0),
-            cell_num(gid as u64, gid.to_string(), off, 4),
-            cell_text(&name, off, 0),
-            cell_num(off as u64, off.to_string(), off, 0),
-            cell_num(1, "1".into(), off, 0),
+            cell_num(id as u64, id.to_string(), rec_off, 4),
+            cell_num(gid as u64, gid.to_string(), guild_off, 4),
+            cell_text(&name, guild_off, 0),
+            cell_num(guild_off as u64, guild_off.to_string(), guild_off, 4),
+            cell_num(count as u64, count.to_string(), guild_off, 0),
         ];
         out.rows.push(Row {
             cells,
-            packet_offset: off,
+            packet_offset: rec_off,
         });
     }
     out
@@ -863,7 +1019,7 @@ pub fn extract(packets: &[Pkt], s2c: &[u8]) -> Vec<Table> {
             }
         }
     }
-    let appearance = parse_appearance_guilds(s2c, &known, &guild_names);
+    let appearance = parse_appearance_guilds(s2c, packets, &known, &guild_names);
 
     vec![
         entities, classes, clan, guilds, rf, role_clan, events, dip, cards, card_items,
@@ -1038,24 +1194,76 @@ mod tests {
     }
 
     #[test]
-    fn appearance_record_finds_little_endian_guild() {
-        let id = 2070239120u32;
-        let guild = 93015u32;
-        let mut b = Vec::new();
-        // Заголовок: 22, маска, длина 12 — ID сразу после заголовка.
-        b.extend_from_slice(&[0x22, 0x80, 0x84, 0x80, 0x82, 0x0c, 0x00]);
-        b.extend_from_slice(&id.to_le_bytes());
-        b.resize(93, 0);
-        b.extend_from_slice(&guild.to_le_bytes());
-        b.resize(140, 0);
+    fn appearance_list_reads_all_records_with_guild() {
+        let id1 = 2070239120u32;
+        let id2 = 2074232407u32;
+        let guild1 = 93015u32;
+        let guild2 = 1613u32;
+        let make_rec = |id: u32, guild: u32, goff: usize| -> Vec<u8> {
+            let mut r = vec![0u8; 44];
+            r[0..4].copy_from_slice(&id.to_le_bytes());
+            // Три разумные ненулевые координаты.
+            for (i, v) in [100.0f32, 200.0, -300.0].into_iter().enumerate() {
+                r[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            r[goff..goff + 4].copy_from_slice(&guild.to_le_bytes());
+            r[goff + 4] = 6; // Рядовой
+            r
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&4u16.to_le_bytes());
+        payload.extend_from_slice(&2u16.to_le_bytes());
+        payload.extend_from_slice(&make_rec(id1, guild1, 34));
+        payload.extend_from_slice(&make_rec(id2, guild2, 39));
+        assert!(payload.len() < 0x80);
+        let mut s2c = vec![payload.len() as u8];
+        s2c.extend_from_slice(&payload);
+        let pkt = Pkt {
+            offset: 0,
+            opcode: 34,
+            body: 0,
+            len: s2c.len(),
+            ts: Some(100.0),
+            depth: 0,
+        };
+        let guilds = BTreeMap::from([
+            (guild1, "Aura".to_string()),
+            (guild2, "Eternals".to_string()),
+        ]);
+        let table = parse_appearance_guilds(&s2c, &[pkt], &BTreeSet::new(), &guilds);
+        assert_eq!(table.rows.len(), 2, "{:?}", table.rows);
+        let by_id = |id: u32| {
+            table
+                .rows
+                .iter()
+                .find(|r| r.cells[0].text == id.to_string())
+                .unwrap()
+        };
+        let r1 = by_id(id1);
+        assert_eq!(r1.cells[1].text, guild1.to_string());
+        assert_eq!(r1.cells[2].text, "Aura");
+        assert_eq!(r1.cells[4].text, "1");
+        let r2 = by_id(id2);
+        assert_eq!(r2.cells[1].text, guild2.to_string());
+        assert_eq!(r2.cells[2].text, "Eternals");
+    }
 
-        let known = BTreeSet::from([id]);
-        let guilds = BTreeMap::from([(guild, "Aura".to_string())]);
-        let table = parse_appearance_guilds(&b, &known, &guilds);
-        assert_eq!(table.rows.len(), 1, "{:?}", table.rows);
-        let cells = &table.rows[0].cells;
-        assert_eq!(cells[0].text, id.to_string());
-        assert_eq!(cells[1].text, guild.to_string());
-        assert_eq!(cells[2].text, "Aura");
+    #[test]
+    fn clan_record_rejects_broken_tail() {
+        // Мусорный хвост после состава клана не должен превращаться в игрока.
+        let mut b = Vec::new();
+        b.extend_from_slice(&30409037u32.to_be_bytes());
+        b.extend_from_slice(&[1, 6, 0]); // уровень 1, класс, пустая должность
+        b.extend_from_slice(&[0x51, 0x39, 0x00]);
+        b.push(6);
+        for u in "Коля".encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b.push(0);
+        b.extend_from_slice(&[0u8; 10]);
+        b.extend_from_slice(&[0u8; 8]);
+        b.extend_from_slice(&123u32.to_le_bytes());
+        b.push(1);
+        assert!(parse_clan_record(&b, 0).is_none());
     }
 }
