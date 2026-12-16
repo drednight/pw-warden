@@ -1,6 +1,6 @@
-﻿/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
-import type { DecodeProgress } from "../api";
+/** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import type { DecodeProgress, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { deathStateAt, isGap, pointAt, prepareTrack, stillSeconds } from "./map-track";
@@ -150,6 +150,23 @@ interface State {
 
 let decodeUnlisten: (() => void)[] = [];
 
+/** Настройки интерфейса переживают перезапуск; в file:// localStorage может быть запрещён. */
+function prefGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function prefSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* автономная ссылка может быть открыта без localStorage */
+  }
+}
+
 /** Человеческая подпись этапа очереди разбора. */
 function decodeProgressText(p: DecodeProgress): string {
   const stages: Record<string, string> = {
@@ -204,8 +221,9 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
   decodeUnlisten = [];
   const recs = await recordings();
   const settings = await settingsGet();
+  const share = shareData();
   // Страница «ГВГ» показывает события (дата + окно), а не папки записей.
-  const gvgEventRows = opts?.gvgOnly ? await gvgEvents().catch(() => []) : undefined;
+  const gvgEventRows = opts?.gvgOnly || share ? await gvgEvents().catch(() => []) : undefined;
   const gvgIds = new Set<ViewId>([
     "gvg",
     "gvg_structures",
@@ -216,8 +234,10 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     "players",
     "gvg_all",
   ]);
-  const views = opts?.gvgOnly ? VIEWS.filter(([id]) => gvgIds.has(id as ViewId)) : VIEWS;
-  const initialView: ViewId = opts?.gvgOnly ? "gvg" : "summary";
+  let views = opts?.gvgOnly ? VIEWS.filter(([id]) => gvgIds.has(id as ViewId)) : VIEWS;
+  // В автономной ссылке оставляем только карту: остальные вкладки без базы бесполезны.
+  if (share) views = views.filter(([id]) => id === (share.view ?? "gvg_map"));
+  const initialView: ViewId = share?.view ?? (opts?.gvgOnly ? "gvg" : "summary");
   return {
     html: `
       <div class="title-row"><h1>${opts?.gvgOnly ? "ГВГ" : "Разборы"}</h1><span class="sub">${
@@ -235,7 +255,34 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     mount: (root) => {
       // Ничего не выбрано заранее: тяжёлые отчёты считаются только после
       // явного выбора записи, а вход в раздел остаётся мгновенным.
-      const state: State = { view: initialView, recs, rec: -1, eventMode: !!opts?.gvgOnly, gvgEvents: gvgEventRows, gvgPick: opts?.gvgOnly ? [] : undefined, channel: "все", focus: false, query: "", myNick: settings.my_nick, mapStandSec: settings.map_stand_sec || 60, recFilter: "all", mapNickSize: Number(localStorage.getItem("pwmap:nick") ?? 11) || 11, mapTrail: localStorage.getItem("pwmap:trail") ?? "", mapSpeed: Number(localStorage.getItem("pwmap:speed") ?? 8) || 8, mapDeathsHide: localStorage.getItem("pwmap:deathhide") !== "0", mapDeaths: localStorage.getItem("pwmap:deaths") !== "0" };
+      const shareIdx = share ? recs.findIndex((r) => r.path === share.sessions[0]) : -1;
+      const state: State = {
+        view: initialView,
+        recs,
+        rec: share ? (shareIdx >= 0 ? shareIdx : -1) : -1,
+        eventMode: share ? true : !!opts?.gvgOnly,
+        gvgEvents: share ? share.gvgEvents : gvgEventRows,
+        gvgPick: share ? share.sessions : opts?.gvgOnly ? [] : undefined,
+        ...(share
+          ? {
+              gvgEventKey: share.date && share.event ? `${share.date}|${share.event}` : undefined,
+              gvgEventDate: share.date,
+              gvgEventPeriod: share.event,
+              mapPeriod: share.event,
+            }
+          : {}),
+        channel: "все",
+        focus: false,
+        query: "",
+        myNick: settings.my_nick,
+        mapStandSec: settings.map_stand_sec || 60,
+        recFilter: "all",
+        mapNickSize: Number(prefGet("pwmap:nick") ?? 11) || 11,
+        mapTrail: prefGet("pwmap:trail") ?? "",
+        mapSpeed: Number(prefGet("pwmap:speed") ?? 8) || 8,
+        mapDeathsHide: prefGet("pwmap:deathhide") !== "0",
+        mapDeaths: prefGet("pwmap:deaths") !== "0",
+      };
       const draw = async () => {
         const cur = state.recs[state.rec];
         // Вкладки без данных у выбранной записи не показываем.
@@ -1288,6 +1335,7 @@ function panePrintHtml(pane: HTMLElement, title: string): string {
 
 /** Кнопки «Markdown / PDF» под содержимым любой вкладки разбора. */
 function attachPaneExport(root: HTMLElement, s: State): void {
+  if (shareMode()) return;
   const pane = root.querySelector<HTMLElement>("#an-pane");
   if (!pane) return;
   pane.querySelector("[data-pane-export]")?.remove();
@@ -3855,6 +3903,7 @@ async function drawMap(
       <button class="btn sm" id="map-png" title="Сохранить карту в PNG">Сохранить PNG</button>
       <button class="btn sm" id="map-csv" title="Экспорт дистанций и времени у дракона">Сохранить CSV</button>
       <button class="btn sm" id="map-video" title="Записать текущую карту в короткое видео WebM">Видео</button>
+      ${shareMode() ? "" : `<button class="btn sm" id="map-share" title="Собрать автономный HTML со встроенными данными карты">Поделиться…</button>`}
       <span id="map-png-status" class="muted" style="font-size:11px"></span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
@@ -4181,17 +4230,17 @@ async function drawMap(
   };
   pane.querySelector<HTMLElement>("#map-deaths")!.onclick = () => {
     s.mapDeaths = s.mapDeaths === false;
-    localStorage.setItem("pwmap:deaths", s.mapDeaths === false ? "0" : "1");
+    prefSet("pwmap:deaths", s.mapDeaths === false ? "0" : "1");
     void s.redraw?.();
   };
   pane.querySelector<HTMLElement>("#map-deaths-live")!.onclick = () => {
     s.mapDeathsHide = s.mapDeathsHide === false;
-    localStorage.setItem("pwmap:deathhide", s.mapDeathsHide === false ? "0" : "1");
+    prefSet("pwmap:deathhide", s.mapDeathsHide === false ? "0" : "1");
     void s.redraw?.();
   };
   pane.querySelector<HTMLSelectElement>("#map-nick-size")!.onchange = (e) => {
     s.mapNickSize = Number((e.target as HTMLSelectElement).value) || 11;
-    localStorage.setItem("pwmap:nick", String(s.mapNickSize));
+    prefSet("pwmap:nick", String(s.mapNickSize));
     apply();
   };
   pane.querySelector<HTMLElement>("#map-reset")!.onclick = () => {
@@ -4207,13 +4256,13 @@ async function drawMap(
   };
   pane.querySelector<HTMLSelectElement>("#map-trail")!.onchange = (e) => {
     s.mapTrail = (e.target as HTMLSelectElement).value;
-    localStorage.setItem("pwmap:trail", s.mapTrail);
+    prefSet("pwmap:trail", s.mapTrail);
     apply();
   };
   pane.querySelector<HTMLSelectElement>("#map-speed")!.onchange = (e) => {
     speed = Number((e.target as HTMLSelectElement).value) || 8;
     s.mapSpeed = speed;
-    localStorage.setItem("pwmap:speed", String(speed));
+    prefSet("pwmap:speed", String(speed));
   };
   const playerList = pane.querySelector<HTMLElement>("#map-player-list");
   if (playerList) playerList.scrollTop = s.mapPanelScroll ?? 0;
@@ -4367,6 +4416,17 @@ async function drawMap(
       if (status) status.textContent = String(e);
     }
   };
+  pane.querySelector<HTMLElement>("#map-share")?.addEventListener("click", async () => {
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    try {
+      if (status) status.textContent = "собираю ссылку…";
+      const html = await buildShareHtml(s, rec, m, picked, period);
+      const path = await saveTextFile(html, `${rec.name} — карта ГВГ`, "html");
+      if (status) status.textContent = path ? "HTML: " + path : "отменено";
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  });
   insp.querySelectorAll<HTMLElement>("[data-map-pick]").forEach((b) => {
     b.onclick = () => {
       s.mapPlayer = Number(b.dataset.mapPick);
@@ -4380,6 +4440,73 @@ function mapClock(t: number): string {
   const d = new Date((t + 3 * 3600) * 1000);
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+
+/**
+ * Автономный HTML со встроенными данными карты.
+ *
+ * Собирает текущий интерфейс (JS/CSS уже загружены) в один файл: получатель
+ * открывает его и видит ту же карту со всеми фильтрами. Файл можно положить
+ * на любой статический хостинг и раздать ссылкой.
+ */
+async function buildShareHtml(
+  s: State,
+  rec: Recording,
+  m: GvgMap,
+  picked: string[],
+  period: string,
+): Promise<string> {
+  if (!import.meta.env.PROD) {
+    throw new Error("ссылку можно собрать только в собранном приложении (npm run build)");
+  }
+  const scripts = Array.from(document.querySelectorAll<HTMLScriptElement>("script[src]"));
+  if (!scripts.length) throw new Error("не найден скрипт приложения");
+  const js = (
+    await Promise.all(
+      scripts.map(async (sc) => {
+        const r = await fetch(sc.src);
+        if (!r.ok) throw new Error(`не удалось прочитать ${sc.src}: ${r.status}`);
+        return r.text();
+      }),
+    )
+  ).join("\n");
+  const css: string[] = Array.from(document.querySelectorAll("style")).map(
+    (x) => x.textContent ?? "",
+  );
+  for (const link of Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))) {
+    const r = await fetch(link.href);
+    if (r.ok) css.push(await r.text());
+  }
+  const structures =
+    s.mapStructures ??
+    (await gvgStructures(rec.path, period, gvgDate(s)).catch(() => null));
+  const date = s.gvgEventDate ?? "";
+  const event = period || s.gvgEventPeriod || "";
+  const events = (s.gvgEvents ?? []).filter((e) => !date || e.date === date).slice(0, 1);
+  const ref =
+    events[0] ??
+    ({ date, event, sessions: picked, sessions_names: [rec.name], deaths: 0 } as GvgEventRef);
+  const payload: SharePayload = {
+    view: "gvg_map",
+    date: date || undefined,
+    event: event || undefined,
+    sessions: picked,
+    recordings: [rec],
+    settings: { my_nick: s.myNick, auto_decode: false, map_stand_sec: s.mapStandSec ?? 60 },
+    gvgEvents: [ref],
+    map: m,
+    structures,
+  };
+  const json = JSON.stringify(payload).replace(/</g, "\\u003c");
+  // Внутри <script> последовательность </script> недопустима.
+  const code = js.replace(/<\/script/gi, "<\\/script");
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PW Warden · карта ГВГ · ${esc(rec.name)}</title><style>${css.join("\n")}
+.nav{display:none!important}.statusbar{display:none!important}.body{display:block!important}.main{width:100%!important}
+</style></head><body><div id="app"></div>
+<script>window.__PW_SHARE__=${json};location.hash="#/gvg";</script>
+<script type="module">${code}</script></body></html>`;
 }
 
 function guildColor(name: string): string {

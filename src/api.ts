@@ -11,6 +11,26 @@ import type { Character, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeath
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
+/** Снимок данных для автономной HTML-ссылки на карту ГВГ. */
+export interface SharePayload {
+  view?: "gvg_map";
+  date?: string;
+  event?: string;
+  sessions: string[];
+  recordings: Recording[];
+  settings: Settings;
+  gvgEvents: GvgEventRef[];
+  map: GvgMap;
+  structures?: StructuresReport | null;
+}
+
+/** Данные встроенной ссылки, если страница открыта из общего HTML. */
+export const shareData = (): SharePayload | undefined =>
+  (window as Window & { __PW_SHARE__?: SharePayload }).__PW_SHARE__;
+
+/** Открыта ли автономная ссылка вместо приложения. */
+export const shareMode = (): boolean => !!shareData();
+
 const DEMO_RECORDINGS: Recording[] = [
   { name: "2026-12-06_20-17-10", path: "…\\Записи\\2026-12-06_20-17-10", size: 17_118_132, decoded: true,
     tables: ["clan.csv", "entities.csv", "guilds.csv", "role_faction.csv", "classes.csv"], has_chat: true },
@@ -92,6 +112,8 @@ const DEMO_GUILD_LIST: Guild[] = [
 ];
 
 export async function recordings(): Promise<Recording[]> {
+  const share = shareData();
+  if (share) return share.recordings;
   return inTauri() ? invoke<Recording[]>("recordings") : DEMO_RECORDINGS;
 }
 
@@ -277,6 +299,8 @@ export async function gvgReport(session: string): Promise<GvgReport> {
 
 /** История HP башен и кристаллов. */
 export async function gvgStructures(session: string, period?: string, date?: string): Promise<StructuresReport> {
+  const share = shareData();
+  if (share?.structures) return share.structures;
   if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null, date: date ?? null });
 }
@@ -287,6 +311,8 @@ export async function gvgStructuresMany(
   period?: string,
   date?: string,
 ): Promise<StructuresReport> {
+  const share = shareData();
+  if (share?.structures) return share.structures;
   if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null, date: date ?? null });
 }
@@ -301,6 +327,8 @@ export async function gvgDeaths(sessions: string[], period?: string, date?: stri
 
 /** Карта ГВГ по позициям X/Z. */
 export async function gvgMap(session: string, period?: string, date?: string): Promise<GvgMap> {
+  const share = shareData();
+  if (share) return share.map;
   if (!inTauri()) {
     return {
       min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
@@ -313,6 +341,8 @@ export async function gvgMap(session: string, period?: string, date?: string): P
 
 /** Карта ГВГ по нескольким записям без задвоения точек. */
 export async function gvgMapMany(sessions: string[], period?: string, date?: string): Promise<GvgMap> {
+  const share = shareData();
+  if (share) return share.map;
   if (!inTauri()) {
     return {
       min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
@@ -447,6 +477,8 @@ export async function gvgReportManyPeriod(sessions: string[], period: string, da
 
 /** Список ГВГ-событий (дата + окно) со всеми источниками. */
 export async function gvgEvents(): Promise<GvgEventRef[]> {
+  const share = shareData();
+  if (share) return share.gvgEvents;
   if (!inTauri()) return [];
   return invoke<GvgEventRef[]>("gvg_events");
 }
@@ -596,6 +628,8 @@ export interface Settings {
 
 /** Настройки приложения. */
 export async function settingsGet(): Promise<Settings> {
+  const share = shareData();
+  if (share) return share.settings;
   if (!inTauri()) return { my_nick: "", auto_decode: true, map_stand_sec: 60 };
   return invoke<Settings>("settings_get");
 }
