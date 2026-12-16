@@ -1437,6 +1437,27 @@ function gvgDate(s: State): string | undefined {
   return s.eventMode ? s.gvgEventDate : undefined;
 }
 
+/**
+ * Событие, к которому относится запись, если пользователь не выбирал его
+ * явно (например, карта открыта из «Разборов»). Берём самое свежее событие,
+ * где встречается выбранная запись: без даты и окна карта смешивает 20:00 и
+ * 22:00 и растягивается на две копии локации.
+ */
+async function defaultMapEvent(
+  s: State,
+  picked: string[],
+): Promise<{ date?: string; event?: string }> {
+  if (s.eventMode && s.gvgEventDate) {
+    return { date: s.gvgEventDate, event: s.gvgEventPeriod };
+  }
+  if (!s.gvgEvents) s.gvgEvents = await gvgEvents().catch(() => []);
+  const events = s.gvgEvents ?? [];
+  const match = events.find((e) => e.sessions.some((p) => picked.includes(p)));
+  const chosen = match ?? events[0];
+  if (!chosen) return {};
+  return { date: chosen.date, event: chosen.event };
+}
+
 function visibleRecs(s: State): { r: Recording; i: number }[] {
   const q = (s.recQuery ?? "").trim().toLowerCase();
   return s.recs
@@ -3610,14 +3631,16 @@ async function drawMap(
   if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
   const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
   list.innerHTML = recListPick(s, new Set(picked));
-  const period = s.eventMode ? s.gvgEventPeriod ?? "" : "";
+  const ev = await defaultMapEvent(s, picked);
+  const period = ev.event ?? "";
+  const date = ev.date;
   const showTowers = s.mapTowers !== false;
-  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
+  const key = `${picked.join("|")}|${period}|${date ?? ""}`;
   if (!s.mapData || s.mapKey !== key) {
     s.mapData =
       picked.length > 1
-        ? await gvgMapMany(picked, period, gvgDate(s))
-        : await gvgMap(rec.path, period, gvgDate(s));
+        ? await gvgMapMany(picked, period || undefined, date)
+        : await gvgMap(rec.path, period || undefined, date);
     s.mapKey = key;
     s.mapPlayer = undefined;
     s.mapHidden = new Set();
@@ -3634,13 +3657,13 @@ async function drawMap(
   }
   const m = s.mapData;
   if (s.mapHp || showTowers) {
-    const skey = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
+    const skey = `${picked.join("|")}|${period}|${date ?? ""}`;
     if (!s.mapStructures || s.mapStructuresKey !== skey) {
       try {
         s.mapStructures =
           picked.length > 1
-            ? await gvgStructuresMany(picked, period, gvgDate(s))
-            : await gvgStructures(rec.path, period, gvgDate(s));
+            ? await gvgStructuresMany(picked, period || undefined, date)
+            : await gvgStructures(rec.path, period || undefined, date);
         s.mapStructuresKey = skey;
       } catch {
         s.mapStructures = undefined;
@@ -4094,6 +4117,12 @@ async function drawMap(
     publishView();
   };
   drawAt(cutoff);
+  if (!mapBgReady) {
+    const onBg = () => {
+      if (pane.isConnected) drawAt(cutoff);
+    };
+    window.addEventListener("pwmap:bgready", onBg, { once: true });
+  }
   publishView();
   if (selected) {
     const dc = pane.querySelector<HTMLCanvasElement>("#map-dist");
@@ -4778,8 +4807,15 @@ async function buildShareHtml(
     if (r.ok) css.push(await r.text());
   }
   const picked = s.gvgPick?.length ? s.gvgPick : [rec.path];
-  const period = s.eventMode ? s.gvgEventPeriod ?? "" : "";
-  const date = gvgDate(s) ?? "";
+  // Если событие не выбрано явно (например, ссылка из «Разборов»), берём
+  // событие выбранной записи, чтобы карта не смешивала 20:00 и 22:00.
+  let period = s.eventMode ? s.gvgEventPeriod ?? "" : "";
+  let date = gvgDate(s) ?? "";
+  if (!date || !period) {
+    const ev = await defaultMapEvent(s, picked);
+    period = period || ev.event || "";
+    date = date || ev.date || "";
+  }
   const sessions = picked;
   const recordings = s.recs.filter((r) => sessions.includes(r.path));
   if (!recordings.some((r) => r.path === rec.path)) recordings.unshift(rec);
@@ -4888,6 +4924,8 @@ const mapBg = new Image();
 let mapBgReady = false;
 mapBg.onload = () => {
   mapBgReady = true;
+  // Подложка могла загрузиться уже после первого кадра — перерисовываем.
+  window.dispatchEvent(new Event("pwmap:bgready"));
 };
 mapBg.src = shareData()?.map_bg_image || "gvg-map.jpg";
 
