@@ -185,6 +185,46 @@ function prefSet(key: string, value: string): void {
 
 const MAP_BG_DEFAULT: MapBgCal = { dx: 0, dy: 0, sx: 100, sy: 100 };
 
+/**
+ * Постоянная привязка мира к подложке 600×450 (мир → пиксели картинки).
+ * Одни и те же коэффициенты для 20:00 и 22:00; окно 22:00 сдвинуто по Z
+ * на 2048 (карта ГВГ повторяется с этим шагом).
+ */
+const MAP_BG_AX = 0.4122958299;
+const MAP_BG_BX = 300.1453891;
+const MAP_BG_AY = -0.3958833598;
+const MAP_BG_BY = -179.4740546;
+const MAP_BG_X0 = (0 - MAP_BG_BX) / MAP_BG_AX;
+const MAP_BG_X1 = (600 - MAP_BG_BX) / MAP_BG_AX;
+const MAP_BG_ZTOP0 = (0 - MAP_BG_BY) / MAP_BG_AY;
+const MAP_BG_ZBOT0 = (450 - MAP_BG_BY) / MAP_BG_AY;
+const MAP_BG_CX = (MAP_BG_X0 + MAP_BG_X1) / 2;
+const MAP_BG_CZ = (MAP_BG_ZTOP0 + MAP_BG_ZBOT0) / 2;
+const MAP_BG_ZSTEP = 2048;
+
+/**
+ * Постоянная рамка карты: один и тот же масштаб для первого (20:00) и
+ * второго (22:00) ГВГ и для любых записей. Центр — центр подложки, размер
+ * 1250×1250 мировых единиц (с запасом вокруг всех точек и драконов).
+ */
+const MAP_VIEW_HALF = 625;
+
+function fixedMapView(m: GvgMap): GvgMap {
+  if (!m.points) return m;
+  const cz = (m.min_z + m.max_z) / 2;
+  const shift = Number.isFinite(cz)
+    ? Math.round((cz - MAP_BG_CZ) / MAP_BG_ZSTEP) * MAP_BG_ZSTEP
+    : 0;
+  const zc = MAP_BG_CZ + shift;
+  return {
+    ...m,
+    min_x: MAP_BG_CX - MAP_VIEW_HALF,
+    max_x: MAP_BG_CX + MAP_VIEW_HALF,
+    min_z: zc - MAP_VIEW_HALF,
+    max_z: zc + MAP_VIEW_HALF,
+  };
+}
+
 function loadMapBgCal(): MapBgCal | undefined {
   try {
     const raw = prefGet("pwmap:bg2");
@@ -3655,7 +3695,7 @@ async function drawMap(
     s.mapClasses = new Set();
     s.mapLabels = true;
   }
-  const m = s.mapData;
+  const m = fixedMapView(s.mapData);
   if (s.mapHp || showTowers) {
     const skey = `${picked.join("|")}|${period}|${date ?? ""}`;
     if (!s.mapStructures || s.mapStructuresKey !== skey) {
@@ -5008,20 +5048,16 @@ const MAP_STRUCTURE_POS: {
 
 /** Автоподгонка подложки: мир → пиксели картинки 600×450 по машинам/башням 13.12.2026. */
 function defaultMapBgCal(m: GvgMap): MapBgCal {
-  const AX = 0.4122958299;
-  const BX = 300.1453891;
-  const AY = -0.3958833598;
-  const BY = -179.4740546;
-  const x0 = (0 - BX) / AX;
-  const x1 = (600 - BX) / AX;
-  const zt0 = (0 - BY) / AY;
-  const zb0 = (450 - BY) / AY;
+  const x0 = MAP_BG_X0;
+  const x1 = MAP_BG_X1;
+  const zt0 = MAP_BG_ZTOP0;
+  const zb0 = MAP_BG_ZBOT0;
   const spanX = m.max_x - m.min_x || 1;
   const spanZ = m.max_z - m.min_z || 1;
   const cx = (m.min_x + m.max_x) / 2;
   const cz = (m.min_z + m.max_z) / 2;
   // Карта ГВГ повторяется с шагом 2048 по Z (окна 20:00 и 22:00).
-  const shift = Math.round((cz - (zt0 + zb0) / 2) / 2048) * 2048;
+  const shift = Math.round((cz - MAP_BG_CZ) / MAP_BG_ZSTEP) * MAP_BG_ZSTEP;
   const zt = zt0 + shift;
   const zb = zb0 + shift;
   const imgCx = (x0 + x1) / 2;
