@@ -1,5 +1,5 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
-import { characters, deleteCharacter, deleteGuild, guilds, hiddenEntities, myClan, playerLines, recordings, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
+import { characters, deleteCharacter, deleteGuild, deleteHiddenEntity, guilds, hiddenEntities, myClan, playerLines, recordings, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
 import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc, mskTime } from "../util";
@@ -173,7 +173,8 @@ export async function renderBase(): Promise<PageResult> {
                      (r, i) => `<div class="file"><span>${r[0].endsWith("guild") ? "♜" : "◈"}</span>
                        <span class="nm">${esc(r[0].endsWith("guild") ? r[3] : r[2]) || "без имени"}</span>
                        <span class="sz">${esc(r[0])} · ${esc(r[1])}</span>
-                       <button class="btn sm" data-restore-hidden="${i}">вернуть</button></div>`,
+                       <button class="btn sm" data-restore-hidden="${i}">вернуть</button>
+                       <button class="btn sm danger" data-delete-hidden="${i}" title="Удалить навсегда из базы (не вернётся при пересборке)">удалить</button></div>`,
                    )
                    .join("")}</div></div></div>`
             : `<div class="empty"><b>Скрытых строк нет</b>Удалённые персонажи и гильдии появятся здесь.</div>`;
@@ -182,6 +183,21 @@ export async function renderBase(): Promise<PageResult> {
               const r = data.rows[Number(b.dataset.restoreHidden)];
               if (!r) return;
               await restoreEntity(r[0], Number(r[1]));
+              const [c2, g2] = await Promise.all([characters(), guilds()]);
+              chars.splice(0, chars.length, ...c2);
+              guildList.splice(0, guildList.length, ...g2);
+              byId.clear();
+              for (const c of chars) byId.set(c.id, c);
+              await draw();
+            };
+          });
+          pane.querySelectorAll<HTMLElement>("[data-delete-hidden]").forEach((b) => {
+            b.onclick = async () => {
+              const r = data.rows[Number(b.dataset.deleteHidden)];
+              if (!r) return;
+              const label = (r[0].endsWith("guild") ? r[3] : r[2]) || `#${r[1]}`;
+              if (!confirm(`Удалить «${label}» навсегда из базы?\nВернуть будет нельзя.`)) return;
+              await deleteHiddenEntity(r[0], Number(r[1]));
               const [c2, g2] = await Promise.all([characters(), guilds()]);
               chars.splice(0, chars.length, ...c2);
               guildList.splice(0, guildList.length, ...g2);

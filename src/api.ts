@@ -739,6 +739,12 @@ export async function restoreEntity(entity: string, id: number): Promise<void> {
   await invoke("db_restore", { entity, id });
 }
 
+/** Удалить скрытую строку навсегда. */
+export async function deleteHiddenEntity(entity: string, id: number): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("db_delete_hidden", { entity, id });
+}
+
 /** Восстановить ключ для записи без рукопожатия. */
 export async function recoverKey(dir: string): Promise<string> {
   if (!inTauri()) return "восстановление ключа доступно только в приложении PW Warden";

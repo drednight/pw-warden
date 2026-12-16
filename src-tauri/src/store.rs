@@ -716,6 +716,12 @@ impl Db {
                     excluded_at TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (entity, entity_id)
                  );
+                 CREATE TABLE IF NOT EXISTS deleted_entities (
+                    entity TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    deleted_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (entity, entity_id)
+                 );
                  CREATE INDEX IF NOT EXISTS obs_session ON observations(session_id);
                  CREATE INDEX IF NOT EXISTS obs_entity ON observations(entity, entity_key);
                  CREATE INDEX IF NOT EXISTS chat_session ON chat_messages(session_id, packet_offset);
@@ -1868,7 +1874,10 @@ impl Db {
     pub fn characters(&self) -> Result<Vec<Character>, String> {        let hidden: BTreeSet<u32> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT entity_id FROM hidden_entities WHERE entity='character'")
+                .prepare(
+                    "SELECT entity_id FROM hidden_entities WHERE entity='character'
+                     UNION SELECT entity_id FROM deleted_entities WHERE entity='character'",
+                )
                 .map_err(|e| e.to_string())?;
             let it = stmt
                 .query_map([], |r| r.get::<_, i64>(0))
@@ -2154,6 +2163,8 @@ impl Db {
                  WHERE s.started_at>0 AND m.merit<>''
                    AND NOT EXISTS (SELECT 1 FROM hidden_entities h
                                    WHERE h.entity='merit_character' AND h.entity_id=m.character_id)
+                   AND NOT EXISTS (SELECT 1 FROM deleted_entities d
+                                   WHERE d.entity='character' AND d.entity_id=m.character_id)
                  ORDER BY s.started_at, m.character_id",
             )
             .map_err(|e| e.to_string())?;
@@ -2189,6 +2200,8 @@ impl Db {
                    AND s.started_at>0
                    AND NOT EXISTS (SELECT 1 FROM hidden_entities h
                                    WHERE h.entity='merit_guild' AND h.entity_id=CAST(o.entity_key AS INTEGER))
+                   AND NOT EXISTS (SELECT 1 FROM deleted_entities d
+                                   WHERE d.entity='guild' AND d.entity_id=CAST(o.entity_key AS INTEGER))
                  ORDER BY s.started_at",
             )
             .map_err(|e| e.to_string())?;
@@ -2443,7 +2456,10 @@ impl Db {
         let hidden: BTreeSet<u32> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT entity_id FROM hidden_entities WHERE entity='guild'")
+                .prepare(
+                    "SELECT entity_id FROM hidden_entities WHERE entity='guild'
+                     UNION SELECT entity_id FROM deleted_entities WHERE entity='guild'",
+                )
                 .map_err(|e| e.to_string())?;
             let it = stmt
                 .query_map([], |r| r.get::<_, i64>(0))
@@ -2884,6 +2900,59 @@ impl Db {
                 params![entity, id as i64],
             )
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Удалить скрытую строку навсегда: из таблицы сущностей, скрытых и из
+    /// будущих пересборок (метка в `deleted_entities`).
+    pub fn delete_hidden_entity(&self, entity: &str, id: u32) -> Result<(), String> {
+        let is_guild = matches!(entity, "guild" | "merit_guild");
+        let is_char = matches!(entity, "character" | "merit_character");
+        if !is_guild && !is_char {
+            return Err(format!("неизвестный вид строки: {entity}"));
+        }
+        let canonical = if is_guild { "guild" } else { "character" };
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_entities(entity,entity_id,deleted_at) VALUES(?1,?2,?3)",
+            params![canonical, id as i64, now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        if is_guild {
+            tx.execute(
+                "DELETE FROM hidden_entities WHERE entity_id=?1 AND entity IN ('guild','merit_guild')",
+                params![id as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM manual_overrides WHERE entity_id=?1 AND entity IN ('guild','merit_guild')",
+                params![id as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE characters SET guild_id=NULL WHERE guild_id=?1",
+                params![id as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM guilds WHERE id=?1", params![id as i64])
+                .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "DELETE FROM hidden_entities WHERE entity_id=?1 AND entity IN ('character','merit_character')",
+                params![id as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM manual_overrides WHERE entity_id=?1 AND entity IN ('character','merit_character')",
+                params![id as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM guild_membership WHERE character_id=?1", params![id as i64])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM characters WHERE id=?1", params![id as i64])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -3893,6 +3962,47 @@ mod tests {
         assert_eq!(count("SELECT COUNT(*) FROM manual_overrides"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM hidden_entities"), 1);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_hidden_entity_removes_forever() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-delhidden-{}-{}",
+            std::process::id(),
+            now_iso()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO characters(id,nickname) VALUES(1,'Тест'),(2,'Другой')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO guilds(id,name) VALUES(10,'Гильдия')",
+                [],
+            )
+            .unwrap();
+        db.hide_entity("character", 1).unwrap();
+        db.hide_entity("guild", 10).unwrap();
+        db.delete_hidden_entity("merit_character", 1).unwrap();
+        db.delete_hidden_entity("guild", 10).unwrap();
+        assert!(db.characters().unwrap().iter().all(|c| c.id != 1));
+        assert!(db.guilds().unwrap().is_empty());
+        assert!(db.hidden().unwrap().rows.is_empty());
+        // После пересборки/повторного импорта удалённые не возвращаются.
+        db.conn
+            .execute("INSERT INTO characters(id,nickname) VALUES(1,'Тест')", [])
+            .unwrap();
+        db.conn
+            .execute("INSERT INTO guilds(id,name) VALUES(10,'Гильдия')", [])
+            .unwrap();
+        assert!(db.characters().unwrap().iter().all(|c| c.id != 1));
+        assert!(db.guilds().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
