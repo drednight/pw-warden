@@ -28,6 +28,10 @@ export function renderSettings(): PageResult {
           <input id="map-stand-sec" type="number" min="5" max="3600" step="5" placeholder="60" />
           <div class="muted" style="font-size:11px">Игрок, который стоит на месте дольше этого времени, исчезает с карты вместе с ником. По умолчанию 60 секунд.</div>
         </div>
+        <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;cursor:pointer">
+          <input id="map-towers" type="checkbox" checked />
+          Показывать башни и кристаллы на карте
+        </label>
         <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
           <button class="btn pri" id="save-map">Сохранить</button>
           <span class="muted" id="map-settings-log" style="font-size:12px"></span>
@@ -61,6 +65,7 @@ export function renderSettings(): PageResult {
       const nick = root.querySelector<HTMLInputElement>("#my-nick");
       const profileLog = root.querySelector<HTMLElement>("#profile-log");
       const standInput = root.querySelector<HTMLInputElement>("#map-stand-sec");
+      const towersInput = root.querySelector<HTMLInputElement>("#map-towers");
       const mapLog = root.querySelector<HTMLElement>("#map-settings-log");
       let autoDecode = true;
       let mapStandSec = 60;
@@ -69,13 +74,14 @@ export function renderSettings(): PageResult {
         autoDecode = s.auto_decode;
         mapStandSec = s.map_stand_sec ?? 60;
         if (standInput) standInput.value = String(mapStandSec);
+        if (towersInput) towersInput.checked = s.map_towers !== false;
       });
       const saveAll = async (out: HTMLElement | null) => {
         const sec = Math.max(5, Math.min(3600, Math.round(Number(standInput?.value) || mapStandSec)));
         mapStandSec = sec;
         if (standInput) standInput.value = String(sec);
         try {
-          await settingsSave(nick?.value.trim() ?? "", autoDecode, mapStandSec);
+          await settingsSave(nick?.value.trim() ?? "", autoDecode, mapStandSec, towersInput?.checked !== false);
           if (out) out.textContent = "сохранено";
         } catch (e) {
           if (out) out.textContent = String(e);

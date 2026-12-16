@@ -26,7 +26,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "resources": ["resources/gvg_report.py", "resources/gvg_report_app.py", "resources/gvg_report.exe"],
+    "resources": ["resources/gvg_report.py", "resources/gvg_report_app.py", "resources/gvg_report.exe", "resources/cloudflared.exe"],
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "windows": {
       "nsis": {

@@ -14,10 +14,17 @@ pub struct Settings {
     /// Через сколько секунд стоянки игрок исчезает с карты ГВГ.
     #[serde(default = "default_map_stand_sec")]
     pub map_stand_sec: u32,
+    /// Показывать башни и кристаллы на карте ГВГ.
+    #[serde(default = "default_true")]
+    pub map_towers: bool,
 }
 
 fn default_map_stand_sec() -> u32 {
     60
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Settings {
@@ -27,12 +34,14 @@ impl Settings {
             return Settings {
                 auto_decode: true,
                 map_stand_sec: default_map_stand_sec(),
+                map_towers: true,
                 ..Default::default()
             };
         };
         serde_json::from_str(&text).unwrap_or_else(|_| Settings {
             auto_decode: true,
             map_stand_sec: default_map_stand_sec(),
+            map_towers: true,
             ..Default::default()
         })
     }
@@ -58,17 +67,20 @@ mod tests {
             auto_decode: true,
             recording_dirs: vec![r"C:\Записи".into()],
             map_stand_sec: 60,
+            map_towers: true,
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.my_nick, "Тест");
         assert!(back.auto_decode);
         assert_eq!(back.map_stand_sec, 60);
+        assert!(back.map_towers);
     }
 
     #[test]
     fn old_settings_get_map_stand_default() {
         let back: Settings = serde_json::from_str(r#"{"my_nick":"","auto_decode":true}"#).unwrap();
         assert_eq!(back.map_stand_sec, 60);
+        assert!(back.map_towers);
     }
 }

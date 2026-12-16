@@ -20,3 +20,7 @@ src-tauri/resources/gvg_report.exe
 
 Запись/
 Отправка/
+
+/pck_work/
+
+src-tauri/resources/cloudflared.exe

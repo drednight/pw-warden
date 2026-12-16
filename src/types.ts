@@ -452,6 +452,8 @@ export interface GvgMapTrack {
   kind: string;
   /** Номер соединения в объединённой записи; 0 — обычный трек. */
   stream: number;
+  /** ID игрока-владельца для трека осадной машины; 0 — обычный трек. */
+  owner?: number;
   /** [время Unix, X, Z] */
   points: [number, number, number][];
 }
@@ -526,12 +528,13 @@ export interface MachineTotal {
   guild: string;
   seconds: number;
   windows: number;
-  machines: number;
   kind: string;
 }
 
 export interface StructuresReport {
   series: StructureSeries[];
+  /** HP отдельных башен и кристаллов для карты ГВГ. */
+  map_series?: StructureSeries[];
   usage: MachineUsage[];
   machines: MachineOwner[];
   controls: MachineControlView[];
@@ -540,6 +543,15 @@ export interface StructuresReport {
   intervals: GvgMapInterval[];
   machine_totals: MachineTotal[];
   note: string;
+}
+
+export interface DeathDamage {
+  attacker: number;
+  nick: string;
+  class: string;
+  skill: string;
+  damage: number;
+  hits: number;
 }
 
 export interface GvgDeath {
@@ -556,6 +568,9 @@ export interface GvgDeath {
   x?: number | null;
   y?: number | null;
   z?: number | null;
+  /** Входящий урон за 30 секунд до смерти, по убыванию урона. */
+  damage?: DeathDamage[];
+  damage_total?: number;
 }
 
 export interface GvgDeathPlayer {

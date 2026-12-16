@@ -17,15 +17,18 @@ use std::{
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Json, Query, State,
     },
     http::StatusCode,
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
+
+pub type RpcFn = Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
 
 /// Зарисовка поверх карты: координаты 0..1 от размера холста.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -100,6 +103,14 @@ struct Ctx {
     tx: broadcast::Sender<String>,
     viewers: AtomicUsize,
     persist: Option<PathBuf>,
+    rpc: Option<RpcFn>,
+}
+
+#[derive(Deserialize)]
+struct RpcReq {
+    cmd: String,
+    #[serde(default)]
+    args: Value,
 }
 
 #[derive(Deserialize)]
@@ -171,7 +182,11 @@ fn save_annotations(path: Option<&Path>, annotations: &[Annotation]) {
 
 /// Запустить сервер с готовым HTML. Возвращает ссылку вида
 /// `http://192.168.0.10:51234/?t=<токен>`.
-pub async fn start(html: String, persist: Option<PathBuf>) -> Result<LiveHandle, String> {
+pub async fn start(
+    html: String,
+    persist: Option<PathBuf>,
+    rpc: Option<RpcFn>,
+) -> Result<LiveHandle, String> {
     let token = token();
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 0))
         .await
@@ -186,10 +201,12 @@ pub async fn start(html: String, persist: Option<PathBuf>) -> Result<LiveHandle,
         tx,
         viewers: AtomicUsize::new(0),
         persist,
+        rpc,
     });
     let app = Router::new()
         .route("/", get(index))
         .route("/ws", get(ws))
+        .route("/rpc", post(rpc_endpoint))
         .with_state(ctx);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     tauri::async_runtime::spawn(async move {
@@ -211,6 +228,25 @@ async fn index(State(ctx): State<Arc<Ctx>>, Query(q): Query<Auth>) -> impl IntoR
         return (StatusCode::FORBIDDEN, "нет доступа: ссылка неполная").into_response();
     }
     Html(ctx.html.clone()).into_response()
+}
+
+async fn rpc_endpoint(
+    State(ctx): State<Arc<Ctx>>,
+    Query(q): Query<Auth>,
+    Json(req): Json<RpcReq>,
+) -> impl IntoResponse {
+    if !valid(&ctx, &q.t) {
+        return (StatusCode::FORBIDDEN, "нет доступа: ссылка неполная").into_response();
+    }
+    let Some(dispatch) = ctx.rpc.clone() else {
+        return Json(serde_json::json!({"ok": false, "error": "RPC недоступен"})).into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || dispatch(&req.cmd, req.args)).await;
+    match result {
+        Ok(Ok(value)) => Json(serde_json::json!({"ok": true, "result": value})).into_response(),
+        Ok(Err(error)) => Json(serde_json::json!({"ok": false, "error": error})).into_response(),
+        Err(error) => Json(serde_json::json!({"ok": false, "error": error.to_string()})).into_response(),
+    }
 }
 
 async fn ws(
@@ -339,6 +375,7 @@ mod tests {
             tx,
             viewers: AtomicUsize::new(0),
             persist: None,
+            rpc: None,
         })
     }
 

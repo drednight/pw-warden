@@ -208,6 +208,9 @@ pub struct MapTrack {
     pub kind: String,
     /// Номер соединения в объединённой записи; 0 — обычный трек.
     pub stream: i64,
+    /// Владелец осадной машины (ID игрока) для треков машин; 0 — нет.
+    #[serde(default)]
+    pub owner: u32,
     /// [время Unix, X, Z]
     pub points: Vec<[f64; 3]>,
 }
@@ -240,6 +243,17 @@ pub struct MapInterval {
     pub side: Option<String>,
 }
 
+/// Урон по жертве перед смертью: один атакующий и один навык.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeathDamage {
+    pub attacker: u32,
+    pub nick: String,
+    pub class: String,
+    pub skill: String,
+    pub damage: u64,
+    pub hits: usize,
+}
+
 /// Смерть игрока в ГВГ (из пакета `PLAYER_DEAD`, `S2C::CMD 27`).
 #[derive(Clone, Debug, Serialize)]
 pub struct GvgDeath {
@@ -257,6 +271,10 @@ pub struct GvgDeath {
     pub x: Option<f32>,
     pub y: Option<f32>,
     pub z: Option<f32>,
+    /// Входящий урон за 30 секунд до смерти, по убыванию урона.
+    pub damage: Vec<DeathDamage>,
+    /// Суммарный входящий урон за 30 секунд до смерти.
+    pub damage_total: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -444,6 +462,51 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
         }
     }
 
+    // Входящий урон по жертвам перед смертью: грузим одним запросом на запись.
+    let skill_names = load_skill_names(db);
+    let mut windows_by_sid: HashMap<i64, (Vec<u32>, f64)> = HashMap::new();
+    for d in &kept {
+        let e = windows_by_sid
+            .entry(d.sid)
+            .or_insert_with(|| (Vec::new(), f64::INFINITY));
+        if !e.0.contains(&d.victim) {
+            e.0.push(d.victim);
+        }
+        e.1 = e.1.min(d.time - 30.0);
+    }
+    let mut hits_by_sv: HashMap<(i64, u32), Vec<Hit>> = HashMap::new();
+    for (sid, (victims, min_time)) in windows_by_sid {
+        if victims.is_empty() {
+            continue;
+        }
+        let marks = vec!["?"; victims.len()].join(",");
+        let sql = format!(
+            "SELECT attacker,target,skill,damage,time,\"offset\",stream FROM damage_hits
+             WHERE session_id=? AND time IS NOT NULL AND time>=? AND target IN ({marks})"
+        );
+        let mut vals: Vec<i64> = Vec::with_capacity(victims.len() + 2);
+        vals.push(sid);
+        vals.push(min_time.floor() as i64);
+        vals.extend(victims.iter().map(|v| *v as i64));
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(Hit {
+                    attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
+                    target: r.get::<_, i64>(1)? as u32,
+                    skill: r.get::<_, i64>(2)? as u32,
+                    damage: r.get::<_, i64>(3)? as u64,
+                    time: r.get::<_, Option<f64>>(4)?,
+                    offset: r.get::<_, i64>(5)?,
+                    stream: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for h in it.flatten() {
+            hits_by_sv.entry((sid, h.target)).or_default().push(h);
+        }
+    }
+
     let mut periods: BTreeSet<u32> = BTreeSet::new();
     let mut class_set: BTreeSet<String> = BTreeSet::new();
     let mut clan_set: BTreeSet<String> = BTreeSet::new();
@@ -525,6 +588,64 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             });
             kp.kills += 1;
         }
+        let mut window: Vec<Hit> = hits_by_sv
+            .get(&(d.sid, d.victim))
+            .map(|v| {
+                v.iter()
+                    .filter(|h| {
+                        h.time
+                            .map(|t| t >= d.time - 30.0 && t <= d.time && h.damage > 0)
+                            .unwrap_or(false)
+                            && h.attacker != d.victim
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        window = dedup_stream_hits(window);
+        let mut agg: BTreeMap<(u32, u32), (u64, usize)> = BTreeMap::new();
+        let mut damage_total = 0u64;
+        for h in &window {
+            damage_total += h.damage;
+            let e = agg.entry((h.attacker, h.skill)).or_default();
+            e.0 += h.damage;
+            e.1 += 1;
+        }
+        let mut damage: Vec<DeathDamage> = agg
+            .into_iter()
+            .map(|((attacker, skill), (dmg, hits))| {
+                let (nick, class) = if attacker == 0 || is_nonplayer(attacker) {
+                    ("моб/не игрок".to_string(), String::new())
+                } else {
+                    chars
+                        .get(&attacker)
+                        .map(|(n, c, _)| (n.clone(), c.clone()))
+                        .unwrap_or_else(|| (format!("id {attacker}"), String::new()))
+                };
+                let skill = if skill == 0 {
+                    "авто".to_string()
+                } else {
+                    skill_names
+                        .get(&skill)
+                        .cloned()
+                        .unwrap_or_else(|| format!("навык {skill}"))
+                };
+                DeathDamage {
+                    attacker,
+                    nick,
+                    class,
+                    skill,
+                    damage: dmg,
+                    hits,
+                }
+            })
+            .collect();
+        damage.sort_by(|a, b| {
+            b.damage
+                .cmp(&a.damage)
+                .then_with(|| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()))
+                .then_with(|| a.skill.cmp(&b.skill))
+        });
         out.deaths.push(GvgDeath {
             time: d.time,
             time_text: msk_time(d.time),
@@ -539,6 +660,8 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             x,
             y,
             z,
+            damage,
+            damage_total,
         });
     }
     out.deaths.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
@@ -730,12 +853,13 @@ fn stream_positions_from_csv(
 /// Карта ГВГ: тепловая сетка и треки игроков/драконов из `positions`.
 /// Появление дракона имеет смысл только незадолго до первого удара.
 fn sane_spawn(t: Option<f64>, start: f64) -> Option<f64> {
-    t.filter(|x| *x <= start + 5.0 && *x >= start - 3600.0)
+    // Сообщение о появлении относится к этому дракону только рядом с первым ударом.
+    t.filter(|x| *x <= start + 5.0 && *x >= start - 300.0)
 }
 
 /// Победа имеет смысл только около последнего удара.
 fn sane_win(t: Option<f64>, end: f64) -> Option<f64> {
-    t.filter(|x| *x >= end - 5.0 && *x <= end + 3600.0)
+    t.filter(|x| *x >= end - 5.0 && *x <= end + 60.0)
 }
 
 pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> {
@@ -808,19 +932,19 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             e.2 += 1;
         }
     }
-    let machine_label = |machine: u32| -> (String, String) {
+    let machine_label = |machine: u32| -> (String, String, u32) {
         machine_votes
             .get(&machine)
-            .and_then(|v| v.values().max_by_key(|x| x.2))
-            .map(|x| {
+            .and_then(|v| v.iter().max_by_key(|(_, x)| x.2))
+            .map(|(player, x)| {
                 let nick = if x.0.is_empty() {
                     format!("машина {machine:#x}")
                 } else {
                     x.0.clone()
                 };
-                (nick, x.1.clone())
+                (nick, x.1.clone(), *player)
             })
-            .unwrap_or_else(|| (format!("машина {machine:#x}"), String::new()))
+            .unwrap_or_else(|| (format!("машина {machine:#x}"), String::new(), 0))
     };
     let mut machine_pts: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
     let (aliases, class_fallback, _guild_fallback) = load_identity_fallbacks(db);
@@ -1028,6 +1152,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 guild: String::new(),
                 kind: "dragon".into(),
                 stream: 0,
+                owner: 0,
                 points: downsample(pts),
             });
         }
@@ -1045,6 +1170,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             guild,
             kind: "player".into(),
             stream: 0,
+            owner: 0,
             points: downsample(&pts),
         });
     }
@@ -1112,6 +1238,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             guild: String::new(),
             kind: "self".into(),
             stream: *stream,
+            owner: 0,
             points: downsample(&pts),
         });
     }
@@ -1121,7 +1248,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
     let machines = machine_pts
         .into_iter()
         .map(|(id, pts)| {
-            let (nick, guild) = machine_label(id);
+            let (nick, guild, owner) = machine_label(id);
             MapTrack {
                 id,
                 nick,
@@ -1129,12 +1256,12 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 guild,
                 kind: "machine".into(),
                 stream: 0,
+                owner,
                 points: downsample(&pts),
             }
         })
         .collect::<Vec<_>>();
     let machine_count = machines.len();
-    let observer_count = observers.len();
     Ok(GvgMap {
         min_x,
         max_x,
@@ -1156,7 +1283,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         observers,
         periods,
         note: format!(
-            "В локации: {kept} точек; вне поля скрыто: {hidden}. Игроков: {players}; драконов: {dragon_count}; машин: {machine_count}; наблюдателей: {}.", observer_count
+            "В локации: {kept} точек; вне поля скрыто: {hidden}. Игроков: {players}; драконов: {dragon_count}; машин: {machine_count}.",
         ),
     })
 }
@@ -1293,13 +1420,14 @@ pub struct MachineTotal {
     pub guild: String,
     pub seconds: f64,
     pub windows: usize,
-    pub machines: usize,
     pub kind: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
+    /// HP отдельных башен и кристаллов для карты (0x1954d..0x1955c).
+    pub map_series: Vec<StructureSeries>,
     pub usage: Vec<MachineUsage>,
     pub machines: Vec<MachineOwner>,
     pub controls: Vec<MachineControlView>,
@@ -1318,6 +1446,16 @@ fn structure_label(key: u32) -> Option<(&'static str, &'static str, bool)> {
     match key {
         0x1955f => Some(("Красные: HP строений", "#f05a60", false)),
         0x19560 => Some(("Синие: HP строений", "#6aa0f0", false)),
+        _ => None,
+    }
+}
+
+fn map_structure_label(key: u32) -> Option<(&'static str, &'static str)> {
+    match key {
+        0x1954d..=0x19552 => Some(("Красные: башня", "#f05a60")),
+        0x19553..=0x19558 => Some(("Синие: башня", "#6aa0f0")),
+        0x1955b => Some(("Красные: кристалл", "#f05a60")),
+        0x1955c => Some(("Синие: кристалл", "#6aa0f0")),
         _ => None,
     }
 }
@@ -1369,10 +1507,17 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         })
         .map_err(|e| e.to_string())?;
     let mut map: BTreeMap<u32, Vec<StructurePoint>> = BTreeMap::new();
+    let mut map_raw: BTreeMap<u32, Vec<StructurePoint>> = BTreeMap::new();
     let mut periods: BTreeSet<u32> = BTreeSet::new();
     for row in it {
         let (key, value, time) = row.map_err(|e| e.to_string())?;
-        let Some((_, _, keep_zero)) = structure_label(key) else { continue };
+        let total = structure_label(key);
+        let on_map = map_structure_label(key);
+        let keep_zero = match total {
+            Some((_, _, keep)) => keep,
+            None if on_map.is_some() => true,
+            None => continue,
+        };
         if let Some(base) = period_base(time) {
             periods.insert(base);
         }
@@ -1382,7 +1527,11 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         if !in_period(time, period) {
             continue;
         }
-        let list = map.entry(key).or_default();
+        let list = if total.is_some() {
+            map.entry(key).or_default()
+        } else {
+            map_raw.entry(key).or_default()
+        };
         if list.last().map(|p| p.v == value).unwrap_or(false) {
             continue;
         }
@@ -1392,6 +1541,18 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         .into_iter()
         .filter_map(|(key, points)| {
             let (label, color, _) = structure_label(key)?;
+            Some(StructureSeries {
+                key,
+                label: label.to_string(),
+                color: color.to_string(),
+                points,
+            })
+        })
+        .collect::<Vec<_>>();
+    let map_series = map_raw
+        .into_iter()
+        .filter_map(|(key, points)| {
+            let (label, color) = map_structure_label(key)?;
             Some(StructureSeries {
                 key,
                 label: label.to_string(),
@@ -1573,7 +1734,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
                 continue;
             }
             if let Some(cur) = current.get_mut(&player) {
-                if cur.machine == machine && time - cur.end <= 60.0 {
+                if cur.machine == machine && time - cur.end <= 30.0 {
                     cur.end = time;
                     continue;
                 }
@@ -1619,6 +1780,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
             });
         }
         machines.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        machines = merge_machine_owners(machines);
         machines.truncate(500);
     }
 
@@ -1736,6 +1898,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
                 .to_string()
         },
         series,
+        map_series,
         usage,
         machines,
         controls,
@@ -1782,7 +1945,7 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
     let mut periods: BTreeSet<String> = BTreeSet::new();
-    let mut intervals: BTreeMap<(String, u32, i64, i64), MapInterval> = BTreeMap::new();
+    let mut intervals: Vec<MapInterval> = Vec::new();
     let mut tracks: BTreeMap<u32, MapTrack> = BTreeMap::new();
     let mut dragons: BTreeMap<u32, MapTrack> = BTreeMap::new();
     let mut machines: BTreeMap<u32, MapTrack> = BTreeMap::new();
@@ -1810,6 +1973,9 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
         if dst.guild.is_empty() {
             dst.guild = src.guild;
         }
+        if dst.owner == 0 {
+            dst.owner = src.owner;
+        }
     };
     for m in maps {
         if recorder_id.is_none() {
@@ -1824,13 +1990,37 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
         max_z = max_z.max(m.max_z);
         periods.extend(m.periods);
         for i in m.intervals {
-            let key = (
-                i.name.clone(),
-                i.mob,
-                (i.spawn.unwrap_or(i.start) * 2.0).round() as i64,
-                (i.win.unwrap_or(i.end) * 2.0).round() as i64,
-            );
-            intervals.entry(key).or_insert(i);
+            let a = i.spawn.unwrap_or(i.start);
+            let b = i.win.unwrap_or(i.end);
+            let merge = intervals.iter_mut().find(|e| {
+                let same =
+                    (i.mob != 0 && e.mob == i.mob) || (!i.name.is_empty() && e.name.eq_ignore_ascii_case(&i.name));
+                if !same {
+                    return false;
+                }
+                let ea = e.spawn.unwrap_or(e.start);
+                let eb = e.win.unwrap_or(e.end);
+                (a - ea).abs() <= 120.0
+                    || (b - eb).abs() <= 120.0
+                    || (a <= eb + 60.0 && ea <= b + 60.0)
+            });
+            if let Some(e) = merge {
+                e.start = e.start.min(i.start);
+                e.end = e.end.max(i.end);
+                e.spawn = match (e.spawn, i.spawn) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                };
+                e.win = match (e.win, i.win) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (x, y) => x.or(y),
+                };
+                if e.side.is_none() {
+                    e.side = i.side;
+                }
+            } else {
+                intervals.push(i);
+            }
         }
         for t in m.tracks {
             match tracks.get_mut(&t.id) {
@@ -1892,7 +2082,10 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
         deaths: deaths(db, sessions, period)
             .map(|r| r.deaths)
             .unwrap_or_default(),
-        intervals: intervals.into_values().collect(),
+        intervals: {
+            intervals.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+            intervals
+        },
         points,
         recorder_id,
         recorder_nick,
@@ -1910,7 +2103,17 @@ pub fn structures_many(
     period: &str,
 ) -> Result<StructuresReport, String> {
     let mut reports = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_prints: HashSet<u64> = HashSet::new();
     for s in sessions {
+        if !seen_paths.insert(s.clone()) {
+            continue;
+        }
+        if let Some(fp) = session_fingerprint(s) {
+            if !seen_prints.insert(fp) {
+                continue;
+            }
+        }
         if let Ok(r) = structures(db, s, period) {
             reports.push(r);
         }
@@ -1918,6 +2121,7 @@ pub fn structures_many(
     if reports.is_empty() {
         return Ok(StructuresReport {
             series: Vec::new(),
+            map_series: Vec::new(),
             usage: Vec::new(),
             machines: Vec::new(),
             controls: Vec::new(),
@@ -1929,15 +2133,22 @@ pub fn structures_many(
         });
     }
     let mut series: BTreeMap<u32, BTreeMap<i64, StructurePoint>> = BTreeMap::new();
+    let mut map_series: BTreeMap<u32, BTreeMap<i64, StructurePoint>> = BTreeMap::new();
     let mut periods: BTreeSet<String> = BTreeSet::new();
     let mut intervals: BTreeMap<(String, u32, i64, i64), MapInterval> = BTreeMap::new();
-    let mut machines: BTreeMap<String, MachineOwner> = BTreeMap::new();
+    let mut machine_spans: Vec<MachineOwner> = Vec::new();
     let mut controls: BTreeMap<String, MachineControlView> = BTreeMap::new();
     let mut losses: BTreeMap<String, MachineLoss> = BTreeMap::new();
     for r in reports {
         periods.extend(r.periods);
         for s in r.series {
             let e = series.entry(s.key).or_default();
+            for p in s.points {
+                e.insert((p.t * 2.0).round() as i64, p);
+            }
+        }
+        for s in r.map_series {
+            let e = map_series.entry(s.key).or_default();
             for p in s.points {
                 e.insert((p.t * 2.0).round() as i64, p);
             }
@@ -1952,12 +2163,23 @@ pub fn structures_many(
             intervals.entry(key).or_insert(i);
         }
         for m in r.machines {
-            let key = format!("{}|{}|{}|{}", m.machine, m.player, m.start.round() as i64, m.end.round() as i64);
-            machines.entry(key).or_insert(m);
+            machine_spans.push(m);
         }
         for c in r.controls {
             let key = format!("{}|{}|{}", c.machine, c.player, c.t.round() as i64);
-            controls.entry(key).or_insert(c);
+            match controls.get_mut(&key) {
+                Some(e) => {
+                    if e.nick.is_empty() {
+                        e.nick = c.nick;
+                    }
+                    if e.guild.is_empty() {
+                        e.guild = c.guild;
+                    }
+                }
+                None => {
+                    controls.insert(key, c);
+                }
+            }
         }
         for l in r.losses {
             let key = format!("{}|{}", l.side, l.t.round() as i64);
@@ -1977,11 +2199,24 @@ pub fn structures_many(
             })
         })
         .collect::<Vec<_>>();
-    let machines = machines.into_values().collect::<Vec<_>>();
+    let map_series = map_series
+        .into_iter()
+        .filter_map(|(key, pts)| {
+            let (label, color) = map_structure_label(key)?;
+            Some(StructureSeries {
+                key,
+                label: label.to_string(),
+                color: color.to_string(),
+                points: pts.into_values().collect(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let machines = merge_machine_owners(machine_spans);
     let mut machine_totals = machine_totals(&machines);
     machine_totals.sort_by(|a, b| b.seconds.partial_cmp(&a.seconds).unwrap_or(std::cmp::Ordering::Equal));
     Ok(StructuresReport {
         series,
+        map_series,
         usage: Vec::new(),
         machines,
         controls: controls.into_values().collect(),
@@ -1993,57 +2228,158 @@ pub fn structures_many(
     })
 }
 
-/// Объединённая сводка по игрокам: урон берётся максимум из записей,
-/// чтобы один и тот же бой, снятый двумя клиентами, не складывался дважды.
+/// Объединённая сводка по игрокам без задвоений ударов из разных записей.
 pub fn players_many(
     db: &Db,
     sessions: &[String],
     period: &str,
 ) -> Result<PlayersReport, String> {
-    let mut by_id: BTreeMap<u32, PlayerSummary> = BTreeMap::new();
-    let mut periods: BTreeSet<String> = BTreeSet::new();
-    for s in sessions {
-        if let Ok(r) = players(db, s, period) {
-            periods.extend(r.periods);
-            for p in r.players {
-                match by_id.get_mut(&p.id) {
-                    Some(e) => {
-                        e.damage_out = e.damage_out.max(p.damage_out);
-                        e.damage_in = e.damage_in.max(p.damage_in);
-                        e.machine_seconds = e.machine_seconds.max(p.machine_seconds);
-                        e.machine_windows = e.machine_windows.max(p.machine_windows);
-                        e.kills = e.kills.max(p.kills);
-                        e.deaths = e.deaths.max(p.deaths);
-                        if e.nick.starts_with("id ") && !p.nick.starts_with("id ") {
-                            e.nick = p.nick;
-                        }
-                        if e.class.is_empty() {
-                            e.class = p.class;
-                        }
-                        if e.guild.is_empty() {
-                            e.guild = p.guild;
-                        }
-                    }
-                    None => {
-                        by_id.insert(p.id, p);
-                    }
-                }
-            }
+    let rows = resolve_gvg_sessions(db, sessions)?;
+    if rows.is_empty() {
+        return Ok(PlayersReport {
+            periods: Vec::new(),
+            players: Vec::new(),
+            note: format!("объединено записей: {}", sessions.len()),
+        });
+    }
+    let (chars, guilds) = load_chars_guilds(db)?;
+    let (aliases, class_fallback, _) = load_identity_fallbacks(db);
+    let (session_maps, clan_map) = merged_clan_maps(db, &rows, &chars, &guilds);
+    let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
+    let info = |id: u32| -> (String, String, String) {
+        let (mut nick, mut class, _) = chars.get(&id).cloned().unwrap_or_default();
+        if nick.is_empty() {
+            nick = aliases.get(&id).cloned().unwrap_or_default();
+        }
+        if class.is_empty() {
+            class = class_fallback.get(&id).cloned().unwrap_or_default();
+        }
+        let guild = clan_map.get(&id).cloned().unwrap_or_default();
+        (nick, class, guild)
+    };
+    let machines: HashMap<u32, (f64, usize)> = merged_machine_totals(db, &rows, period, &chars)
+        .into_iter()
+        .map(|(id, (sec, n))| (id, (sec, n as usize)))
+        .collect();
+    let mut periods: BTreeSet<u32> = BTreeSet::new();
+    let mut acc: HashMap<u32, (u64, u64)> = HashMap::new();
+    for h in merged_hits {
+        let Some(time) = h.time else { continue };
+        let att = h.attacker;
+        let tgt = h.target;
+        let damage = h.damage;
+        if is_nonplayer(att) || is_nonplayer(tgt) {
+            continue;
+        }
+        if !matches!(
+            clan_map.get(&att).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) || !matches!(
+            clan_map.get(&tgt).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) {
+            continue;
+        }
+        if let Some(base) = period_base(time) {
+            periods.insert(base);
+        }
+        if !in_period(time, period) {
+            continue;
+        }
+        if att != 0 {
+            acc.entry(att).or_default().0 += damage;
+        }
+        if tgt != 0 {
+            acc.entry(tgt).or_default().1 += damage;
         }
     }
-    let mut players = by_id.into_values().collect::<Vec<_>>();
+    let mut ids: BTreeSet<u32> = acc.keys().copied().collect();
+    ids.extend(machines.keys().copied());
+    let death_report = deaths(db, sessions, period).unwrap_or_default();
+    let kills_by: HashMap<u32, u32> = death_report
+        .players
+        .iter()
+        .map(|p| (p.id, p.kills as u32))
+        .collect();
+    let deaths_by: HashMap<u32, u32> = death_report
+        .players
+        .iter()
+        .map(|p| (p.id, p.deaths as u32))
+        .collect();
+    let mut players = Vec::new();
+    for id in ids {
+        if !matches!(
+            clan_map.get(&id).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) {
+            continue;
+        }
+        let (nick, class, guild) = info(id);
+        let (out, inc) = acc.get(&id).copied().unwrap_or_default();
+        let (seconds, windows) = machines.get(&id).copied().unwrap_or_default();
+        players.push(PlayerSummary {
+            id,
+            nick: if nick.is_empty() { format!("id {id}") } else { nick },
+            class,
+            guild,
+            damage_out: out,
+            damage_in: inc,
+            kills: kills_by.get(&id).copied().unwrap_or(0),
+            deaths: deaths_by.get(&id).copied().unwrap_or(0),
+            machine_seconds: seconds,
+            machine_windows: windows,
+        });
+    }
     players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out));
     Ok(PlayersReport {
-        periods: periods.into_iter().collect(),
+        periods: periods
+            .into_iter()
+            .map(|h| format!("{h:02}:00"))
+            .collect(),
         players,
-        note: format!("объединено записей: {}", sessions.len()),
+        note: format!(
+            "Объединено записей: {}. Дубли ударов из разных записей и потоков сведены; питомцы и призывы исключены.",
+            sessions.len()
+        ),
     })
+}
+
+/// Склеивает окна владения одной машиной у одного игрока из разных записей:
+/// одинаковый бой, снятый несколькими клиентами, не должен считаться дважды.
+fn merge_machine_owners(mut list: Vec<MachineOwner>) -> Vec<MachineOwner> {
+    list.sort_by(|a, b| {
+        a.player
+            .cmp(&b.player)
+            .then(a.machine.cmp(&b.machine))
+            .then(a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut out: Vec<MachineOwner> = Vec::new();
+    for m in list {
+        if let Some(last) = out.last_mut() {
+            if last.player == m.player && last.machine == m.machine && m.start <= last.end + 30.0 {
+                last.start = last.start.min(m.start);
+                last.end = last.end.max(m.end);
+                if last.nick.is_empty() {
+                    last.nick = m.nick;
+                }
+                if last.guild.is_empty() {
+                    last.guild = m.guild;
+                }
+                if last.kind.is_empty() {
+                    last.kind = m.kind;
+                }
+                continue;
+            }
+        }
+        out.push(m);
+    }
+    out.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    out
 }
 
 /// Суммарное время владения машиной по каждому игроку.
 fn machine_totals(machines: &[MachineOwner]) -> Vec<MachineTotal> {
     let mut totals: BTreeMap<u32, MachineTotal> = BTreeMap::new();
-    let mut seen_machines: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for m in machines {
         if m.player == 0 {
             continue;
@@ -2054,18 +2390,11 @@ fn machine_totals(machines: &[MachineOwner]) -> Vec<MachineTotal> {
             guild: m.guild.clone(),
             seconds: 0.0,
             windows: 0,
-            machines: 0,
             kind: m.kind.clone(),
         });
         e.seconds += (m.end - m.start).max(0.0);
         e.windows += 1;
         e.kind = m.kind.clone();
-        seen_machines.entry(m.player).or_default().insert(m.machine);
-    }
-    for (player, set) in seen_machines {
-        if let Some(e) = totals.get_mut(&player) {
-            e.machines = set.len();
-        }
     }
     let mut out = totals.into_values().collect::<Vec<_>>();
     out.sort_by(|a, b| {
@@ -3856,6 +4185,10 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     let mut groups: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>, usize)> =
         BTreeMap::new();
     let mut add = |path: String, name: String, time: Option<f64>, deaths: usize| {
+        // Удалённые/перемещённые папки не должны попадать в список событий.
+        if !Path::new(&path).is_dir() {
+            return;
+        }
         let Some(t) = time else { return };
         let Some(window) = gvg_window(t) else { return };
         let key = (msk_date(t), format!("{window:02}:00"));
@@ -4720,17 +5053,16 @@ pub fn html_full(
                 h.push_str("</tbody></table>");
             }
             if !s.machine_totals.is_empty() {
-                h.push_str("<h3>Владение машинами по игрокам</h3><table><thead><tr><th>Игрок</th><th>Клан</th><th>Тип</th><th>Окон</th><th>Машин</th><th>Секунд</th><th>Время</th></tr></thead><tbody>");
+                h.push_str("<h3>Владение машинами по игрокам</h3><table><thead><tr><th>Игрок</th><th>Клан</th><th>Тип</th><th>Окон</th><th>Секунд</th><th>Время</th></tr></thead><tbody>");
                 for m in &s.machine_totals {
                     let _ = write!(
                         h,
-                        "<tr><td class=\"player\">{}</td><td style=\"color:{}\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td></tr>",
+                        "<tr><td class=\"player\">{}</td><td style=\"color:{}\">{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td></tr>",
                         html_esc(&who(&m.nick, m.player)),
                         clan_color(&m.guild),
                         html_esc(&m.guild),
                         html_esc(&m.kind),
                         m.windows,
-                        m.machines,
                         m.seconds,
                         fmt_secs(m.seconds)
                     );
@@ -4948,7 +5280,7 @@ fn export_machines(
                 continue;
             }
             if let Some(cur) = current.get_mut(&player) {
-                if cur.0 == machine && time - cur.2 <= 60.0 {
+                if cur.0 == machine && time - cur.2 <= 30.0 {
                     cur.2 = time;
                     continue;
                 }
@@ -5598,9 +5930,9 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
     let machine_totals = structures(db, session_path, period)
         .map(|r| r.machine_totals)
         .unwrap_or_default();
-    let machines: HashMap<u32, (f64, usize, usize)> = machine_totals
+    let machines: HashMap<u32, (f64, usize)> = machine_totals
         .iter()
-        .map(|m| (m.player, (m.seconds, m.windows, m.machines)))
+        .map(|m| (m.player, (m.seconds, m.windows)))
         .collect();
     let mut periods: BTreeSet<u32> = BTreeSet::new();
     let mut acc: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -5681,7 +6013,7 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
         }
         let (nick, class, guild) = info(id);
         let (out, inc) = acc.get(&id).copied().unwrap_or_default();
-        let (seconds, windows, _) = machines.get(&id).copied().unwrap_or_default();
+        let (seconds, windows) = machines.get(&id).copied().unwrap_or_default();
         players.push(PlayerSummary {
             id,
             nick: if nick.is_empty() { format!("id {id}") } else { nick },
@@ -5827,52 +6159,51 @@ fn period_base(time: f64) -> Option<u32> {
     gvg_window(time)
 }
 
-/// Разбор ГВГ по одному персонажу: входящие и исходящие удары, навыки, время.
-pub fn focus(
-    db: &Db,
-    session_path: &str,
-    id: u32,
-    period: &str,
-) -> Result<GvgFocus, String> {
+#[derive(Clone, Debug)]
+struct GvgSessionRow {
+    sid: i64,
+    started: i64,
+}
+
+fn resolve_gvg_sessions(db: &Db, sessions: &[String]) -> Result<Vec<GvgSessionRow>, String> {
     let conn = db.connection();
-    let mut out = GvgFocus {
-        id,
-        period: period.to_string(),
-        note: "Питомцы и призывы исключены из урона. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
-               остальные показаны номером. Время — от начала записи."
-            .to_string(),
-        ..Default::default()
-    };
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT id,started_at FROM sessions WHERE path=?1",
-            params![session_path],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((sid, started)) = row else {
-        return Ok(out);
-    };
-    {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT time FROM damage_hits WHERE session_id=?1 AND time IS NOT NULL")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![sid], |r| r.get::<_, f64>(0))
-            .map_err(|e| e.to_string())?;
-        let mut periods: BTreeSet<u32> = BTreeSet::new();
-        for t in rows.flatten() {
-            if let Some(base) = period_base(t) {
-                periods.insert(base);
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_prints: HashSet<u64> = HashSet::new();
+    let mut out = Vec::new();
+    for session in sessions {
+        if !seen_paths.insert(session.clone()) {
+            continue;
+        }
+        if let Some(fp) = session_fingerprint(session) {
+            if !seen_prints.insert(fp) {
+                continue;
             }
         }
-        out.periods = periods
-            .into_iter()
-            .map(|h| format!("{h:02}:00"))
-            .collect();
+        let row: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id,started_at FROM sessions WHERE path=?1",
+                params![session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((sid, started)) = row {
+            out.push(GvgSessionRow { sid, started });
+        }
     }
+    Ok(out)
+}
 
+fn load_chars_guilds(
+    db: &Db,
+) -> Result<
+    (
+        HashMap<u32, (String, String, u32)>,
+        HashMap<u32, String>,
+    ),
+    String,
+> {
+    let conn = db.connection();
     let mut chars: HashMap<u32, (String, String, u32)> = HashMap::new();
     {
         let mut stmt = conn
@@ -5904,6 +6235,242 @@ pub fn focus(
             guilds.insert(gid, name);
         }
     }
+    Ok((chars, guilds))
+}
+
+/// Карты кланов по каждой записи и объединённая (голосование по записям).
+fn merged_clan_maps(
+    db: &Db,
+    rows: &[GvgSessionRow],
+    chars: &HashMap<u32, (String, String, u32)>,
+    guilds: &HashMap<u32, String>,
+) -> (Vec<HashMap<u32, String>>, HashMap<u32, String>) {
+    let session_maps: Vec<HashMap<u32, String>> = rows
+        .iter()
+        .map(|r| session_clan_map(db, r.sid, chars, guilds))
+        .collect();
+    let mut votes: HashMap<u32, HashMap<String, usize>> = HashMap::new();
+    for map in &session_maps {
+        for (cid, name) in map {
+            if name.is_empty() {
+                continue;
+            }
+            *votes.entry(*cid).or_default().entry(name.clone()).or_default() += 1;
+        }
+    }
+    let mut out = HashMap::new();
+    for (cid, counts) in votes {
+        let best = counts
+            .into_iter()
+            .max_by(|a, b| {
+                let rank = |s: &str| usize::from(s == OUR_CLAN || s == ENEMY_CLAN);
+                a.1.cmp(&b.1)
+                    .then_with(|| rank(&a.0).cmp(&rank(&b.0)))
+                    .then_with(|| b.0.cmp(&a.0))
+            })
+            .map(|(name, _)| name);
+        if let Some(name) = best {
+            out.insert(cid, name);
+        }
+    }
+    (session_maps, out)
+}
+
+fn side_count(map: &HashMap<u32, String>) -> usize {
+    map.values()
+        .filter(|name| name.as_str() == OUR_CLAN || name.as_str() == ENEMY_CLAN)
+        .count()
+}
+
+/// Удары из нескольких записей без задвоений: сначала лучшая запись (больше
+/// известных участников сторон и потоков), остальные добавляют только новое.
+fn load_merged_hits(
+    db: &Db,
+    rows: &[GvgSessionRow],
+    session_maps: &[HashMap<u32, String>],
+) -> Result<Vec<Hit>, String> {
+    let conn = db.connection();
+    let mut per_session: Vec<(usize, usize, usize, Vec<Hit>)> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let mut raw: Vec<Hit> = Vec::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT attacker,target,skill,damage,time,\"offset\",stream FROM damage_hits
+                 WHERE session_id=?1 ORDER BY \"offset\"",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![row.sid], |r| {
+                Ok(Hit {
+                    attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
+                    target: r.get::<_, i64>(1)? as u32,
+                    skill: r.get::<_, i64>(2)? as u32,
+                    damage: r.get::<_, i64>(3)?.max(0) as u64,
+                    time: r.get::<_, Option<f64>>(4)?,
+                    offset: r.get::<_, i64>(5)?,
+                    stream: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for h in it.flatten() {
+            raw.push(h);
+        }
+        let streams: HashSet<i64> = raw.iter().map(|h| h.stream).collect();
+        let hits = dedup_stream_hits(raw);
+        let sides = session_maps.get(idx).map(side_count).unwrap_or(0);
+        per_session.push((sides, streams.len(), hits.len(), hits));
+    }
+    per_session.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let mut seen: HashMap<(u32, u32, u32, u64), Vec<f64>> = HashMap::new();
+    let mut kept: Vec<Hit> = Vec::new();
+    for (_, _, _, hits) in per_session {
+        let mut keep_this: Vec<Hit> = Vec::new();
+        for h in hits {
+            if let Some(t) = h.time {
+                let key = (h.attacker, h.target, h.skill, h.damage);
+                if let Some(times) = seen.get(&key) {
+                    if times.iter().any(|et| (et - t).abs() <= 2.5) {
+                        continue;
+                    }
+                }
+            }
+            keep_this.push(h);
+        }
+        for h in &keep_this {
+            if let Some(t) = h.time {
+                seen.entry((h.attacker, h.target, h.skill, h.damage))
+                    .or_default()
+                    .push(t);
+            }
+        }
+        kept.extend(keep_this);
+    }
+    kept.sort_by(|a, b| {
+        a.time
+            .unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.time.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+    Ok(kept)
+}
+
+/// Время в осадных машинах по игрокам без задвоений между записями.
+fn merged_machine_totals(
+    db: &Db,
+    rows: &[GvgSessionRow],
+    period: &str,
+    chars: &HashMap<u32, (String, String, u32)>,
+) -> HashMap<u32, (f64, u32)> {
+    let conn = db.connection();
+    let mut seen: HashSet<(u32, u32, i64)> = HashSet::new();
+    let mut binds: Vec<(u32, u32, f64)> = Vec::new();
+    for row in rows {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT machine,player,time FROM machine_binds
+             WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+        ) {
+            if let Ok(it) = stmt.query_map(params![row.sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            }) {
+                for (machine, player, time) in it.flatten() {
+                    if !chars.contains_key(&player) {
+                        continue;
+                    }
+                    if seen.insert((machine, player, (time * 10.0).round() as i64)) {
+                        binds.push((player, machine, time));
+                    }
+                }
+            }
+        }
+    }
+    binds.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut cur: HashMap<u32, (u32, f64, f64)> = HashMap::new();
+    let mut spans: Vec<(u32, f64, f64)> = Vec::new();
+    for (player, machine, time) in binds {
+        if let Some(c) = cur.get_mut(&player) {
+            if c.0 == machine && time - c.2 <= 30.0 {
+                c.2 = time;
+                continue;
+            }
+        }
+        if let Some(c) = cur.insert(player, (machine, time, time)) {
+            spans.push((player, c.1, c.2));
+        }
+    }
+    for (player, c) in cur {
+        spans.push((player, c.1, c.2));
+    }
+    let mut out: HashMap<u32, (f64, u32)> = HashMap::new();
+    for (player, start, end) in spans {
+        if !in_period(start, period) {
+            continue;
+        }
+        let e = out.entry(player).or_default();
+        e.0 += (end - start).max(0.0);
+        e.1 += 1;
+    }
+    out
+}
+
+fn gvg_base_time(rows: &[GvgSessionRow], hits: &[Hit]) -> f64 {
+    let mut base = rows
+        .iter()
+        .filter(|r| r.started > 1_000_000_000)
+        .map(|r| r.started as f64)
+        .fold(f64::INFINITY, f64::min);
+    if !base.is_finite() {
+        base = hits
+            .iter()
+            .filter_map(|h| h.time)
+            .fold(f64::INFINITY, f64::min);
+    }
+    if base.is_finite() {
+        base
+    } else {
+        0.0
+    }
+}
+
+/// Разбор ГВГ по одному персонажу: входящие и исходящие удары, навыки, время.
+#[allow(dead_code)]
+pub fn focus(
+    db: &Db,
+    session_path: &str,
+    id: u32,
+    period: &str,
+) -> Result<GvgFocus, String> {
+    focus_many(db, &[session_path.to_string()], id, period)
+}
+
+/// Разбор ГВГ по персонажу по одной или нескольким записям без задвоений.
+pub fn focus_many(
+    db: &Db,
+    sessions: &[String],
+    id: u32,
+    period: &str,
+) -> Result<GvgFocus, String> {
+    let mut out = GvgFocus {
+        id,
+        period: period.to_string(),
+        note: "Питомцы и призывы исключены из урона. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
+               остальные показаны номером. Время — от начала записи."
+            .to_string(),
+        ..Default::default()
+    };
+    let rows = resolve_gvg_sessions(db, sessions)?;
+    if rows.is_empty() {
+        return Ok(out);
+    }
+    let (chars, guilds) = load_chars_guilds(db)?;
     let skills = load_skill_names(db);
     let (aliases, class_fallback, _guild_fallback) = load_identity_fallbacks(db);
     let skill_name = |sid: u32| -> String {
@@ -5915,7 +6482,14 @@ pub fn focus(
             .cloned()
             .unwrap_or_else(|| format!("навык {sid}"))
     };
-    let clan_map = session_clan_map(db, sid, &chars, &guilds);
+    let (session_maps, clan_map) = merged_clan_maps(db, &rows, &chars, &guilds);
+    if sessions.len() > 1 {
+        out.note = format!(
+            "{} Объединено записей: {}; дубли ударов из разных записей и потоков сведены.",
+            out.note,
+            sessions.len()
+        );
+    }
     let info = |cid: u32| -> (String, String, String) {
         let (mut nick, mut class, gid) = chars.get(&cid).cloned().unwrap_or_default();
         if nick.is_empty() {
@@ -5928,6 +6502,22 @@ pub fn focus(
         let guild = clan_map.get(&cid).cloned().unwrap_or_default();
         (nick, class, guild)
     };
+    let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
+    let started = gvg_base_time(&rows, &merged_hits);
+    {
+        let mut periods: BTreeSet<u32> = BTreeSet::new();
+        for h in &merged_hits {
+            if let Some(t) = h.time {
+                if let Some(base) = period_base(t) {
+                    periods.insert(base);
+                }
+            }
+        }
+        out.periods = periods
+            .into_iter()
+            .map(|h| format!("{h:02}:00"))
+            .collect();
+    }
 
     // Направление: 0 — били его, 1 — бил он.
     let mut peers: [HashMap<u32, (u64, u64)>; 2] = Default::default();
@@ -5940,30 +6530,7 @@ pub fn focus(
     // а не только на отрезке активности выбранного персонажа.
     let mut span: Option<(f64, f64)> = None;
 
-    let mut raw_hits: Vec<Hit> = Vec::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT attacker,target,skill,damage,time,stream FROM damage_hits
-             WHERE session_id=?1 ORDER BY \"offset\"",
-        )
-        .map_err(|e| e.to_string())?;
-    let it = stmt
-        .query_map(params![sid], |r| {
-            Ok(Hit {
-                attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
-                target: r.get::<_, i64>(1)? as u32,
-                skill: r.get::<_, i64>(2)? as u32,
-                damage: r.get::<_, i64>(3)?.max(0) as u64,
-                time: r.get::<_, Option<f64>>(4)?,
-                offset: 0,
-                stream: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    for row in it.flatten() {
-        raw_hits.push(row);
-    }
-    for h in dedup_stream_hits(raw_hits) {
+    for h in merged_hits {
         let time = h.time;
         if let Some(time) = time {
             if !in_period(time, period) {
@@ -6021,7 +6588,7 @@ pub fn focus(
             se.1 += damage;
             *peer_skills[dir].entry((peer, skill)).or_default() += damage;
             if let Some(time) = time {
-                let t = ((time - started as f64) / 30.0).floor();
+                let t = ((time - started) / 30.0).floor();
                 if t >= 0.0 {
                     let b = buckets.entry(t as i64).or_default();
                     if dir == 0 {
@@ -6043,53 +6610,10 @@ pub fn focus(
     out.hits_in = peers[0].values().map(|v| v.0).sum();
     out.hits_out = peers[1].values().map(|v| v.0).sum();
 
-    // Время в осадных машинах: те же окна по 60 секунд, что и в «Строениях».
-    let mut machine_secs: HashMap<u32, f64> = HashMap::new();
-    let mut machine_cnt: HashMap<u32, u32> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT machine,player,time FROM machine_binds
-                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
-            )
-            .map_err(|e| e.to_string())?;
-        let it = stmt
-            .query_map(params![sid], |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u32,
-                    r.get::<_, i64>(1)? as u32,
-                    r.get::<_, f64>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut cur: HashMap<u32, (u32, f64, f64)> = HashMap::new();
-        let mut spans: Vec<(u32, f64, f64)> = Vec::new();
-        for row in it.flatten() {
-            let (machine, player, time) = row;
-            if !chars.contains_key(&player) {
-                continue;
-            }
-            if let Some(c) = cur.get_mut(&player) {
-                if c.0 == machine && time - c.2 <= 60.0 {
-                    c.2 = time;
-                    continue;
-                }
-            }
-            if let Some(c) = cur.insert(player, (machine, time, time)) {
-                spans.push((player, c.1, c.2));
-            }
-        }
-        for (player, c) in cur {
-            spans.push((player, c.1, c.2));
-        }
-        for (player, start, end) in spans {
-            if !in_period(start, period) {
-                continue;
-            }
-            *machine_secs.entry(player).or_default() += (end - start).max(0.0);
-            *machine_cnt.entry(player).or_default() += 1;
-        }
-    }
+    // Время в осадных машинах: окна владения без задвоений записей.
+    let machines = merged_machine_totals(db, &rows, period, &chars);
+    let machine_secs: HashMap<u32, f64> = machines.iter().map(|(id, v)| (*id, v.0)).collect();
+    let machine_cnt: HashMap<u32, u32> = machines.iter().map(|(id, v)| (*id, v.1)).collect();
     out.machine_seconds = machine_secs.get(&id).copied().unwrap_or(0.0);
     out.machine_count = machine_cnt.get(&id).copied().unwrap_or(0);
 
@@ -6154,8 +6678,8 @@ pub fn focus(
     out.outgoing_skills = make_skills(&skills_acc[1], out.total_out);
 
     if let Some((first, last)) = span {
-        let min = ((first - started as f64) / 30.0).floor().max(0.0) as i64;
-        let max = ((last - started as f64) / 30.0).floor().max(0.0) as i64;
+        let min = ((first - started) / 30.0).floor().max(0.0) as i64;
+        let max = ((last - started) / 30.0).floor().max(0.0) as i64;
         for t in min..=max {
             let (incoming, outgoing) = buckets.get(&t).copied().unwrap_or((0, 0));
             out.timeline.push(FocusPoint {
@@ -6193,7 +6717,7 @@ pub fn focus(
             .then(a.id.cmp(&b.id))
     });
     out.players = players;
-    if let Ok(dr) = deaths(db, &[session_path.to_string()], period) {
+    if let Ok(dr) = deaths(db, sessions, period) {
         // Парные счёты: сколько раз этот игрок убил героя и сколько раз
         // погиб от героя. Это и есть «кто по кому», а не общие K/D.
         let mut killed_hero: HashMap<u32, u32> = HashMap::new();
@@ -6233,6 +6757,7 @@ fn fmt_secs(sec: f64) -> String {
 }
 
 /// Выгрузить разбор фокуса: время, игроки, навыки и сводку в Markdown.
+#[allow(dead_code)]
 pub fn export_focus(
     db: &Db,
     session_path: &str,
@@ -6240,7 +6765,18 @@ pub fn export_focus(
     period: &str,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    let f = focus(db, session_path, id, period)?;
+    export_focus_many(db, &[session_path.to_string()], id, period, out_dir)
+}
+
+/// Выгрузить разбор фокуса по одной или нескольким записям.
+pub fn export_focus_many(
+    db: &Db,
+    sessions: &[String],
+    id: u32,
+    period: &str,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let f = focus_many(db, sessions, id, period)?;
     if f.id == 0 {
         return Err("сначала выберите персонажа".into());
     }
@@ -6331,7 +6867,7 @@ pub fn export_focus(
         "# ГВГ · фокус: {}\n\nПериод: {}\n\nЗапись: `{}`\n\n",
         name,
         if period.trim().is_empty() { "всё ГВГ" } else { period },
-        session_path
+        sessions.join("`, `")
     );
     let _ = writeln!(
         md,
@@ -6433,63 +6969,55 @@ pub struct FocusDuel {
 }
 
 /// Удары между A и B: A по B и B по A, по порядку.
+#[allow(dead_code)]
 pub fn duel(db: &Db, session_path: &str, a: u32, b: u32, period: &str) -> Result<FocusDuel, String> {
-    let conn = db.connection();
+    duel_many(db, &[session_path.to_string()], a, b, period)
+}
+
+/// Обмен ударами между двумя персонажами по одной или нескольким записям.
+pub fn duel_many(
+    db: &Db,
+    sessions: &[String],
+    a: u32,
+    b: u32,
+    period: &str,
+) -> Result<FocusDuel, String> {
     let mut out = FocusDuel {
         a,
         b,
         ..Default::default()
     };
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT id,started_at FROM sessions WHERE path=?1",
-            params![session_path],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((sid, started)) = row else {
+    let rows = resolve_gvg_sessions(db, sessions)?;
+    if rows.is_empty() {
         return Ok(out);
-    };
+    }
+    let (chars, guilds) = load_chars_guilds(db)?;
     let skills = load_skill_names(db);
+    let (aliases, _, _) = load_identity_fallbacks(db);
     let nick = |cid: u32| -> String {
-        conn.query_row(
-            "SELECT nickname FROM characters WHERE id=?1",
-            params![cid as i64],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+        let (nick, _, _) = chars.get(&cid).cloned().unwrap_or_default();
+        if nick.is_empty() {
+            aliases.get(&cid).cloned().unwrap_or_default()
+        } else {
+            nick
+        }
     };
     out.a_nick = nick(a);
     out.b_nick = nick(b);
-    let mut stmt = conn
-        .prepare(
-            "SELECT attacker,skill,damage,time FROM damage_hits
-             WHERE session_id=?1 AND ((attacker=?2 AND target=?3) OR (attacker=?3 AND target=?2))
-             ORDER BY \"offset\"",
-        )
-        .map_err(|e| e.to_string())?;
-    let it = stmt
-        .query_map(params![sid, a as i64, b as i64], |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<f64>>(3)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-    for (att, skill, damage, time) in it.flatten() {
-        let Some(time) = time else { continue };
+    let (session_maps, _) = merged_clan_maps(db, &rows, &chars, &guilds);
+    let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
+    let started = gvg_base_time(&rows, &merged_hits);
+    for h in merged_hits {
+        let Some(time) = h.time else { continue };
         if !in_period(time, period) {
             continue;
         }
-        let att = att.unwrap_or(0) as u32 & 0x7FFF_FFFF;
+        let att = h.attacker;
+        if !((att == a && h.target == b) || (att == b && h.target == a)) {
+            continue;
+        }
         let outgoing = att == a;
-        let damage = damage.max(0) as u64;
+        let damage = h.damage;
         if outgoing {
             out.a_hits += 1;
             out.a_damage += damage;
@@ -6498,15 +7026,15 @@ pub fn duel(db: &Db, session_path: &str, a: u32, b: u32, period: &str) -> Result
             out.b_damage += damage;
         }
         out.hits.push(FocusHit {
-            t: (time - started as f64) as i64,
+            t: (time - started) as i64,
             time: msk_time(time),
-            skill: if skill == 0 {
+            skill: if h.skill == 0 {
                 "авто".into()
             } else {
                 skills
-                    .get(&(skill as u32))
+                    .get(&h.skill)
                     .cloned()
-                    .unwrap_or_else(|| format!("навык {skill}"))
+                    .unwrap_or_else(|| format!("навык {}", h.skill))
             },
             damage,
             outgoing,
@@ -6570,91 +7098,116 @@ pub struct GvgAssist {
 /// Отдельного пакета «ассист» в клиенте нет. Ближайшее свидетельство —
 /// `structure_targets.csv`: маркер `22 12 11 55 00` даёт пару «игрок → цель».
 /// Поэтому здесь показаны все, кто держал выбранного персонажа в цели.
+#[allow(dead_code)]
 pub fn assist(db: &Db, session_path: &str, query: &str) -> Result<GvgAssist, String> {
+    assist_many(db, &[session_path.to_string()], "", query)
+}
+
+/// Ассист по одной или нескольким записям с общим списком участников.
+pub fn assist_many(
+    db: &Db,
+    sessions: &[String],
+    period: &str,
+    query: &str,
+) -> Result<GvgAssist, String> {
     let conn = db.connection();
     let mut out = GvgAssist {
-        session: session_path.to_string(),
+        session: sessions.join(" | "),
         query: query.to_string(),
         note: "Отдельного пакета ассиста нет: показаны игроки, которые выделяли этого персонажа целью \
-               (structure_targets, маркер 22 12 11 55 00). Клан — по свидетельствам этой записи."
+               (structure_targets, маркер 22 12 11 55 00). Клан — по свидетельствам записей."
             .to_string(),
         ..Default::default()
     };
-    let sid: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM sessions WHERE path=?1",
-            params![session_path],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some(sid) = sid else {
+    let rows = resolve_gvg_sessions(db, sessions)?;
+    if rows.is_empty() {
         return Ok(out);
-    };
+    }
+    let sids: Vec<i64> = rows.iter().map(|r| r.sid).collect();
+    let (chars_full, guilds) = load_chars_guilds(db)?;
+    let chars: HashMap<u32, (String, String, u32)> = chars_full.clone();
+    let (_, clan_map) = merged_clan_maps(db, &rows, &chars_full, &guilds);
 
-    let mut chars: HashMap<u32, (String, String, u32)> = HashMap::new();
-    {
+    // События «игрок → цель» из всех записей без задвоений по времени.
+    struct TargetRec {
+        player: u32,
+        target: u32,
+        time: Option<f64>,
+    }
+    let mut recs: Vec<TargetRec> = Vec::new();
+    let mut seen_rec: HashSet<(u32, u32, i64)> = HashSet::new();
+    for sid in &sids {
         let mut stmt = conn
-            .prepare("SELECT id,nickname,class,COALESCE(guild_id,0) FROM characters")
+            .prepare(
+                "SELECT player,target,time FROM structure_targets
+                 WHERE session_id=?1 ORDER BY packet_offset",
+            )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
+        let it = stmt
+            .query_map(params![*sid], |r| {
                 Ok((
                     r.get::<_, i64>(0)? as u32,
-                    (
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)? as u32,
-                    ),
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, Option<f64>>(2)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
-        for row in rows.flatten() {
-            chars.insert(row.0, row.1);
-        }
-    }
-    let mut guilds: HashMap<u32, String> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id,name FROM guilds") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))
-        }) {
-            for (gid, name) in rows.flatten() {
-                guilds.insert(gid, name);
+        for (player, target, time) in it.flatten() {
+            if player == 0 || target == 0 {
+                continue;
             }
+            if let Some(t) = time {
+                if !in_period(t, period) {
+                    continue;
+                }
+                let key = (player, target, (t * 10.0).round() as i64);
+                if !seen_rec.insert(key) {
+                    continue;
+                }
+            } else if !period.trim().is_empty() {
+                continue;
+            }
+            recs.push(TargetRec {
+                player,
+                target,
+                time,
+            });
         }
     }
-    let clan_map = session_clan_map(db, sid, &chars, &guilds);
 
     let q = query.trim();
-
     let records_for = |target: u32| -> usize {
-        conn.query_row(
-            "SELECT COUNT(*) FROM structure_targets
-             WHERE session_id=?1 AND target=?2 AND player<>target",
-            params![sid, target as i64],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as usize
+        recs.iter()
+            .filter(|r| r.target == target && r.player != target)
+            .count()
     };
 
-    // Участники ГВГ этой записи: те, кто бил или был целью удара, а также
+    // Участники ГВГ: те, кто бил или был целью удара, а также
     // светился в целях/ассисте. Только две стороны ГВГ.
     let mut present: BTreeSet<u32> = BTreeSet::new();
-    let queries = [
-        "SELECT DISTINCT attacker FROM damage_hits WHERE session_id=?1 AND attacker IS NOT NULL",
-        "SELECT DISTINCT target FROM damage_hits WHERE session_id=?1 AND target IS NOT NULL",
-        "SELECT DISTINCT player FROM structure_targets WHERE session_id=?1 AND player IS NOT NULL",
-        "SELECT DISTINCT target FROM structure_targets WHERE session_id=?1 AND target IS NOT NULL",
-    ];
-    for sql in queries {
-        if let Ok(mut stmt) = conn.prepare(sql) {
-            if let Ok(rows) = stmt.query_map(params![sid], |r| Ok(r.get::<_, i64>(0)? as u32)) {
-                for id in rows.flatten() {
-                    if id != 0 && !is_nonplayer(id) {
-                        present.insert(id);
+    for sid in &sids {
+        let queries = [
+            "SELECT DISTINCT attacker FROM damage_hits WHERE session_id=?1 AND attacker IS NOT NULL",
+            "SELECT DISTINCT target FROM damage_hits WHERE session_id=?1 AND target IS NOT NULL",
+        ];
+        for sql in queries {
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map(params![*sid], |r| Ok(r.get::<_, i64>(0)? as u32)) {
+                    for id in rows.flatten() {
+                        if id != 0 && !is_nonplayer(id) {
+                            present.insert(id);
+                        }
                     }
                 }
             }
+        }
+    }
+    for r in &recs {
+        if r.player != 0 && !is_nonplayer(r.player) {
+            present.insert(r.player);
+        }
+        if r.target != 0 && !is_nonplayer(r.target) {
+            present.insert(r.target);
         }
     }
     for id in present {
@@ -6736,29 +7289,22 @@ pub fn assist(db: &Db, session_path: &str, query: &str) -> Result<GvgAssist, Str
     out.class = out.candidates[0].class.clone();
     out.clan = out.candidates[0].clan.clone();
 
-    let mut rows: Vec<(u32, usize, Option<f64>, Option<f64>)> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT player,COUNT(*),MIN(time),MAX(time) FROM structure_targets
-                 WHERE session_id=?1 AND target=?2 AND player<>target
-                 GROUP BY player",
-            )
-            .map_err(|e| e.to_string())?;
-        let it = stmt
-            .query_map(params![sid, target as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u32,
-                    r.get::<_, i64>(1)? as usize,
-                    r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, Option<f64>>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in it.flatten() {
-            rows.push(row);
+    let mut agg: HashMap<u32, (usize, Option<f64>, Option<f64>)> = HashMap::new();
+    for r in &recs {
+        if r.target != target || r.player == target {
+            continue;
+        }
+        let e = agg.entry(r.player).or_insert((0, None, None));
+        e.0 += 1;
+        if let Some(t) = r.time {
+            e.1 = Some(e.1.map_or(t, |v: f64| v.min(t)));
+            e.2 = Some(e.2.map_or(t, |v: f64| v.max(t)));
         }
     }
+    let mut rows: Vec<(u32, usize, Option<f64>, Option<f64>)> = agg
+        .into_iter()
+        .map(|(id, (n, first, last))| (id, n, first, last))
+        .collect();
     rows.sort_by_key(|(_, records, _, _)| std::cmp::Reverse(*records));
     // Ассист — часть ГВГ: оставляем только две стороны.
     rows.retain(|(id, _, _, _)| {
@@ -6927,7 +7473,30 @@ mod tests {
         assert_eq!(totals.len(), 1);
         assert_eq!(totals[0].seconds, 70.0);
         assert_eq!(totals[0].windows, 2);
-        assert_eq!(totals[0].machines, 2);
+    }
+
+    #[test]
+    fn duplicate_machine_windows_from_tworecordings_stay_one() {
+        let owner = |start: f64, end: f64| MachineOwner {
+            machine: 1,
+            player: 10,
+            nick: "Тест".into(),
+            guild: "Aura".into(),
+            kind: "атакующих".into(),
+            start,
+            end,
+        };
+        // Два наблюдателя увидели одно окно с небольшим сдвигом времени.
+        let merged = merge_machine_owners(vec![owner(100.0, 160.0), owner(101.0, 161.5)]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].start, 100.0);
+        assert_eq!(merged[0].end, 161.5);
+        let totals = machine_totals(&merged);
+        assert_eq!(totals[0].windows, 1);
+        assert_eq!(totals[0].seconds, 61.5);
+        // Два реальных разных подхвата с паузой больше 30 секунд не склеиваются.
+        let merged = merge_machine_owners(vec![owner(100.0, 160.0), owner(300.0, 340.0)]);
+        assert_eq!(merged.len(), 2);
     }
 
     #[test]
@@ -7225,6 +7794,71 @@ mod tests {
     }
 
     #[test]
+    fn death_damage_last_30s_grouped_and_deduped() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-death-dmg-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1796577430)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guilds(id,name) VALUES(5,'Eternals'),(6,'Aura')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+             (10,'Жертва','Маг',5),(20,'Убийца','Лучник',6),(30,'Помощник','Жрец',6)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
+             (10,5,'',1,''),(20,6,'',1,''),(30,6,'',1,'')",
+            [],
+        )
+        .unwrap();
+        // Смерть в t=130. В окно 100..130 входят удары; удар t=99 не входит.
+        c.execute(
+            "INSERT INTO deaths(session_id,\"offset\",time,killer,victim,stream) VALUES
+             (1,0,130.0,20,10,0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
+             (1,1,99.0,20,10,0,500,0),
+             (1,2,110.0,20,10,0,300,0),
+             (1,3,110.8,20,10,0,300,2),
+             (1,4,120.0,30,10,0,1000,0),
+             (1,5,125.0,20,10,0,700,0),
+             (1,6,129.0,10,10,0,999,0)",
+            [],
+        )
+        .unwrap();
+        let d = deaths(&db, &["/rec".to_string()], "").unwrap();
+        assert_eq!(d.deaths.len(), 1);
+        let death = &d.deaths[0];
+        assert_eq!(death.damage_total, 2000);
+        assert_eq!(death.damage.len(), 2);
+        assert_eq!(death.damage[0].nick, "Помощник");
+        assert_eq!(death.damage[0].damage, 1000);
+        assert_eq!(death.damage[1].nick, "Убийца");
+        assert_eq!(death.damage[1].damage, 1000);
+        assert_eq!(death.damage[1].hits, 2);
+        assert_eq!(death.damage[1].skill, "авто");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dragon_starts_match_within_minute() {
         assert!(starts_close("10:00:00", "10:00:59"));
         assert!(starts_close("10:01:00", "10:00:01"));
@@ -7321,5 +7955,66 @@ mod tests {
         merge_dragon(&mut a, &b);
         assert_eq!(a.total, 1000, "одни и те же удары не должны складываться");
         assert_eq!(a.all_players[0].damage, 500);
+    }
+
+    #[test]
+    fn focus_many_merges_clans_and_dedups_hits() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-focus-many-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO sessions(id,path,started_at) VALUES
+             (1,'/rec1',1796577430),(2,'/rec2',1796577430)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guilds(id,name) VALUES(5,'Eternals'),(6,'Aura')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+             (10,'Герой','Маг',5),(20,'Враг','Маг',6),
+             (30,'Союзник','Маг',5),(40,'Враг2','Маг',6)",
+            [],
+        )
+        .unwrap();
+        // В первой записи кланы известны только для героя и врага,
+        // во второй — для всех четверых.
+        c.execute(
+            "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
+             (10,5,'',1,''),(20,6,'',1,''),
+             (10,5,'',2,''),(20,6,'',2,''),(30,5,'',2,''),(40,6,'',2,'')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
+             (1,1,1796577440.0,30,40,0,100,0),
+             (1,2,1796577450.0,20,10,0,500,0),
+             (2,1,1796577441.0,30,40,0,100,1),
+             (2,2,1796577451.5,20,10,0,500,1),
+             (2,3,1796577460.0,40,30,0,300,1)",
+            [],
+        )
+        .unwrap();
+        let sessions = vec!["/rec1".to_string(), "/rec2".to_string()];
+        let f = focus_many(&db, &sessions, 10, "").unwrap();
+        assert_eq!(f.total_in, 500);
+        assert_eq!(f.incoming.len(), 1);
+        assert_eq!(f.incoming[0].id, 20);
+        let ids: BTreeSet<u32> = f.players.iter().map(|p| p.id).collect();
+        assert!(ids.contains(&30) && ids.contains(&40), "{ids:?}");
+        let p = players_many(&db, &sessions, "").unwrap();
+        let total: u64 = p.players.iter().map(|x| x.damage_out).sum();
+        assert_eq!(total, 900, "дубли ударов между записями не должны суммироваться");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

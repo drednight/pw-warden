@@ -6,16 +6,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::io::BufWriter;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
 mod gvg;
 mod live;
+mod localtunnel;
 mod zone;
 mod parse;
 mod paths;
@@ -1281,23 +1283,157 @@ fn default_capture_dir() -> String {
 }
 
 /// Запустить живую ссылку на карту (HTTP + WebSocket на этой машине).
+fn rpc_arg_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn rpc_req_str(v: &serde_json::Value, key: &str) -> Result<String, String> {
+    rpc_arg_str(v, key).ok_or_else(|| format!("RPC: нет строкового поля {key}"))
+}
+
+fn rpc_req_u32(v: &serde_json::Value, key: &str) -> Result<u32, String> {
+    v.get(key)
+        .and_then(|x| x.as_u64())
+        .map(|x| x as u32)
+        .ok_or_else(|| format!("RPC: нет целого поля {key}"))
+}
+
+fn rpc_strings(v: &serde_json::Value, key: &str) -> Result<Vec<String>, String> {
+    serde_json::from_value(v.get(key).cloned().unwrap_or(serde_json::Value::Null))
+        .map_err(|e| format!("RPC: поле {key}: {e}"))
+}
+
+fn rpc_out<T: Serialize>(value: T) -> Result<serde_json::Value, String> {
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+/// Локальный RPC для страницы живой ссылки: те же данные ГВГ, без выгрузок.
+fn live_rpc_db(
+    db: &store::Db,
+    cmd: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    match cmd {
+        "gvg_events" => rpc_out(gvg::event_list(db)?),
+        "gvg_report" => rpc_out(gvg::build(db, &rpc_req_str(&args, "session")?)?),
+        "gvg_report_many" => rpc_out(gvg::build_many(db, &rpc_strings(&args, "sessions")?)?),
+        "gvg_report_many_period" => rpc_out(gvg::build_period(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_coverage" => rpc_out(gvg::coverage_union(db, &rpc_strings(&args, "sessions")?)?),
+        "gvg_history_many" => rpc_out(gvg::history_many(db, &rpc_strings(&args, "sessions")?)?),
+        "gvg_structures" => rpc_out(gvg::structures(
+            db,
+            &rpc_req_str(&args, "session")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_structures_many" => rpc_out(gvg::structures_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_map" => rpc_out(gvg::map(
+            db,
+            &rpc_req_str(&args, "session")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_map_many" => rpc_out(gvg::map_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_focus" => rpc_out(gvg::focus_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            rpc_req_u32(&args, "id")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_duel" => rpc_out(gvg::duel_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            rpc_req_u32(&args, "a")?,
+            rpc_req_u32(&args, "b")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_assist" => rpc_out(gvg::assist_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+            &rpc_arg_str(&args, "query").unwrap_or_default(),
+        )?),
+        "gvg_deaths" => rpc_out(gvg::deaths(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_players" => rpc_out(gvg::players(
+            db,
+            &rpc_req_str(&args, "session")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_players_many" => rpc_out(gvg::players_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        other => Err(format!("RPC: неизвестная команда {other}")),
+    }
+}
+
 #[tauri::command]
 async fn live_start(
     state: tauri::State<'_, LiveState>,
+    db: tauri::State<'_, DbState>,
+    app: tauri::AppHandle,
     html: String,
     name: String,
 ) -> Result<String, String> {
     let old = state.0.lock().map_err(|e| e.to_string())?.take();
-    if let Some(mut old) = old {
-        old.stop();
-    }
+    drop(old);
     let dir = data_root()
         .join("отчёты")
         .join("ГВГ")
         .join(safe_folder_name(&name));
-    let handle = live::start(html, Some(dir.join("зарисовки.json"))).await?;
+    let db_arc = db.0.clone();
+    let rpc: live::RpcFn = Arc::new(move |cmd, args| {
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        live_rpc_db(&db, cmd, args)
+    });
+    let mut handle = live::start(html, Some(dir.join("зарисовки.json")), Some(rpc)).await?;
+    let local_url = handle.url.clone();
+    let mut tunnel = None;
+    if let Some(port) = parse_local_port(&local_url) {
+        // localtunnel быстрый и работает там, где Cloudflare Tunnel недоступен; cloudflared — запасной.
+        if let Ok((local, origin)) = localtunnel::start(port).await {
+            handle.url = with_tunnel_origin(&local_url, &origin);
+            tunnel = Some(LiveTunnel::Local(local));
+        }
+        if tunnel.is_none() {
+            // Сначала ищем встроенный в ресурсы cloudflared.exe, затем в PATH.
+            let mut bundled = vec![Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join("cloudflared.exe")];
+            if let Ok(res) = app.path().resource_dir() {
+                bundled.push(res.join("resources").join("cloudflared.exe"));
+                bundled.push(res.join("cloudflared.exe"));
+            }
+            let started = tauri::async_runtime::spawn_blocking(move || {
+                launch_cloudflared(port, &bundled)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((child, origin)) = started {
+                handle.url = with_tunnel_origin(&local_url, &origin);
+                tunnel = Some(LiveTunnel::Cloudflared(child));
+            }
+        }
+    }
     let url = handle.url.clone();
-    *state.0.lock().map_err(|e| e.to_string())? = Some(handle);
+    *state.0.lock().map_err(|e| e.to_string())? = Some(LiveSession { handle, tunnel });
     Ok(url)
 }
 
@@ -1306,10 +1442,7 @@ async fn live_start(
 fn live_stop(state: tauri::State<LiveState>) -> Result<String, String> {
     let old = state.0.lock().map_err(|e| e.to_string())?.take();
     match old {
-        Some(mut h) => {
-            h.stop();
-            Ok("живая ссылка остановлена".into())
-        }
+        Some(_session) => Ok("живая ссылка остановлена".into()),
         None => Ok("живая ссылка не запущена".into()),
     }
 }
@@ -1317,7 +1450,210 @@ fn live_stop(state: tauri::State<LiveState>) -> Result<String, String> {
 /// Адрес запущенной живой ссылки.
 #[tauri::command]
 fn live_status(state: tauri::State<LiveState>) -> Option<String> {
-    state.0.lock().ok().and_then(|g| g.as_ref().map(|h| h.url.clone()))
+    state
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.handle.url.clone()))
+}
+
+/// Живой сервер и (если найден) туннель.
+struct LiveSession {
+    handle: live::LiveHandle,
+    tunnel: Option<LiveTunnel>,
+}
+
+enum LiveTunnel {
+    Cloudflared(Child),
+    Local(localtunnel::LocalTunnel),
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.handle.stop();
+        match self.tunnel.take() {
+            Some(LiveTunnel::Cloudflared(mut child)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Some(LiveTunnel::Local(local)) => drop(local),
+            None => {}
+        }
+    }
+}
+
+fn with_tunnel_origin(local_url: &str, origin: &str) -> String {
+    let query = local_url
+        .split_once('?')
+        .map(|(_, q)| q)
+        .unwrap_or_default();
+    if query.is_empty() {
+        format!("{origin}/")
+    } else {
+        format!("{origin}/?{query}")
+    }
+}
+
+fn parse_local_port(url: &str) -> Option<u16> {
+    let rest = url.split("://").nth(1)?;
+    let host = rest.split('/').next()?;
+    host.rsplit(':').next()?.parse().ok()
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_tunnel_url(line: &str) -> Option<String> {
+    let line = strip_ansi(line);
+    for raw in line.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+        if !tok.starts_with("https://") {
+            continue;
+        }
+        if let Some(pos) = tok.find(".trycloudflare.com") {
+            return Some(tok[..pos + ".trycloudflare.com".len()].to_string());
+        }
+    }
+    None
+}
+
+fn find_cloudflared(extra: &[PathBuf]) -> Option<PathBuf> {
+    for p in extra {
+        if p.is_file() {
+            return Some(p.clone());
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["cloudflared.exe", "cloudflared"]
+    } else {
+        &["cloudflared"]
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let mut cands = vec![
+        PathBuf::from(r"C:\Program Files (x86)\cloudflared\cloudflared.exe"),
+        PathBuf::from(r"C:\Program Files\cloudflared\cloudflared.exe"),
+        PathBuf::from(r"C:\cloudflared\cloudflared.exe"),
+    ];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        cands.push(
+            PathBuf::from(&local).join("Microsoft/WinGet/Links/cloudflared.exe"),
+        );
+        if let Ok(entries) = std::fs::read_dir(PathBuf::from(&local).join("Microsoft/WinGet/Packages")) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if name.contains("cloudflare") || name.contains("cloudflared") {
+                    let direct = e.path().join("cloudflared.exe");
+                    if direct.is_file() {
+                        cands.push(direct);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        cands.push(PathBuf::from(profile).join("scoop/shims/cloudflared.exe"));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+fn pipe_lines<R: std::io::Read + Send + 'static>(
+    reader: R,
+    tx: std::sync::mpsc::Sender<String>,
+) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(reader).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+}
+
+fn launch_cloudflared(port: u16, extra: &[PathBuf]) -> Option<(Child, String)> {
+    let exe = find_cloudflared(extra)?;
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "tunnel",
+        "--url",
+        &format!("http://127.0.0.1:{port}"),
+        "--no-autoupdate",
+        "--protocol",
+        "http2",
+    ]);
+    // Go HTTP/2 к api.trycloudflare.com на части сетей/VPN зависает; HTTP/1.1 работает.
+    cmd.env("GODEBUG", "http2client=0");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        pipe_lines(out, tx.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        pipe_lines(err, tx.clone());
+    }
+    drop(tx);
+    // Ссылку отдаём только после регистрации на edge, иначе она какое-то время нерабочая.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut tunnel_url = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(500))) {
+            Ok(line) => {
+                if tunnel_url.is_none() {
+                    tunnel_url = parse_tunnel_url(&line);
+                }
+                if line.contains("Registered tunnel connection") {
+                    if let Some(url) = &tunnel_url {
+                        return Some((child, url.clone()));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 /// Путь к clan.csv самой свежей записи, где он есть.
@@ -1510,7 +1846,7 @@ struct CaptureState(Mutex<Option<CaptureHandle>>);
 struct DbState(Arc<Mutex<store::Db>>);
 
 #[derive(Default)]
-struct LiveState(Mutex<Option<live::LiveHandle>>);
+struct LiveState(Mutex<Option<LiveSession>>);
 
 /// Одна задача разбора: папка записи и её pcap.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3708,11 +4044,19 @@ fn settings_get() -> settings::Settings {
 }
 
 #[tauri::command]
-fn settings_save(my_nick: String, auto_decode: bool, map_stand_sec: u32) -> Result<(), String> {
+fn settings_save(
+    my_nick: String,
+    auto_decode: bool,
+    map_stand_sec: u32,
+    map_towers: Option<bool>,
+) -> Result<(), String> {
     let mut s = settings::Settings::load();
     s.my_nick = my_nick;
     s.auto_decode = auto_decode;
     s.map_stand_sec = map_stand_sec.clamp(5, 3600);
+    if let Some(v) = map_towers {
+        s.map_towers = v;
+    }
     s.save()
 }
 
@@ -3752,16 +4096,23 @@ fn gvg_report(state: tauri::State<DbState>, session: String) -> Result<gvg::GvgR
     gvg::build(&db, &session)
 }
 
-/// Кто держал персонажа в ассисте (выделял целью) в записи.
+/// Кто держал персонажа в ассисте (выделял целью) в записях.
 #[tauri::command]
 fn gvg_assist(
     state: tauri::State<DbState>,
-    session: String,
+    sessions: Vec<String>,
     query: String,
+    period: Option<String>,
+    date: Option<String>,
 ) -> Result<gvg::GvgAssist, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::assist(&db, &session, &query)
+    gvg::assist_many(
+        &db,
+        &sessions,
+        &event_period(period, date),
+        &query,
+    )
 }
 
 /// Период ГВГ с датой: `13.12.2026 22:00`, если дата передана.
@@ -3932,14 +4283,14 @@ fn gvg_map_many(
 #[tauri::command]
 fn gvg_focus(
     state: tauri::State<DbState>,
-    session: String,
+    sessions: Vec<String>,
     id: u32,
     period: Option<String>,
     date: Option<String>,
 ) -> Result<gvg::GvgFocus, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::focus(&db, &session, id, &event_period(period, date))
+    gvg::focus_many(&db, &sessions, id, &event_period(period, date))
 }
 
 /// Сводка по игрокам: урон, полученный урон, машины, убийства/смерти.
@@ -3972,21 +4323,25 @@ fn gvg_players_many(
 #[tauri::command]
 fn gvg_focus_export(
     state: tauri::State<DbState>,
-    session: String,
+    sessions: Vec<String>,
     id: u32,
     period: Option<String>,
     date: Option<String>,
 ) -> Result<Vec<String>, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    let name = std::path::Path::new(&session)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "ГВГ".to_string());
+    let name = if sessions.len() == 1 {
+        std::path::Path::new(&sessions[0])
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ГВГ".to_string())
+    } else {
+        "объединённый".to_string()
+    };
     let dir = data_root().join("отчёты").join("ГВГ").join("фокус").join(name);
-    let files = gvg::export_focus(
+    let files = gvg::export_focus_many(
         &db,
-        &session,
+        &sessions,
         id,
         &event_period(period, date),
         &dir,
@@ -4001,7 +4356,7 @@ fn gvg_focus_export(
 #[tauri::command]
 fn gvg_duel(
     state: tauri::State<DbState>,
-    session: String,
+    sessions: Vec<String>,
     a: u32,
     b: u32,
     period: Option<String>,
@@ -4009,7 +4364,7 @@ fn gvg_duel(
 ) -> Result<gvg::FocusDuel, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    gvg::duel(&db, &session, a, b, &event_period(period, date))
+    gvg::duel_many(&db, &sessions, a, b, &event_period(period, date))
 }
 
 /// Отчёт ГВГ по выбранным записям без двойного счёта.
@@ -5300,13 +5655,26 @@ mod tests {
         let html = std::fs::read_to_string(html_path).unwrap();
         let url_file = std::env::temp_dir().join("pw-live-url.txt");
         let _ = std::fs::remove_file(&url_file);
-        let handle = tauri::async_runtime::block_on(live::start(html, None)).unwrap();
+        let handle = tauri::async_runtime::block_on(live::start(html, None, None)).unwrap();
         std::fs::write(&url_file, &handle.url).unwrap();
         println!("живая ссылка: {}", handle.url);
         // Держим сервер, пока идёт проверка из браузера.
         tauri::async_runtime::block_on(async {
             tokio::time::sleep(std::time::Duration::from_secs(240)).await
         });
+    }
+
+    #[test]
+    fn cloudflared_url_parsing() {
+        assert_eq!(parse_local_port("http://192.168.0.10:54321/?t=abc"), Some(54321));
+        assert_eq!(
+            parse_tunnel_url("Your quick Tunnel has been created! Visit it at https://abc-def.trycloudflare.com"),
+            Some("https://abc-def.trycloudflare.com".into())
+        );
+        assert_eq!(
+            parse_tunnel_url("\x1b[32mhttps://x.trycloudflare.com\x1b[0m"),
+            Some("https://x.trycloudflare.com".into())
+        );
     }
 
     #[test]

@@ -11,9 +11,17 @@ import type { Character, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeath
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
+export interface MapBgCal {
+  dx: number;
+  dy: number;
+  sx: number;
+  sy: number;
+}
+
 /** Снимок данных для автономной HTML-ссылки на карту ГВГ. */
 export interface SharePayload {
-  view?: "gvg_map";
+  view?: string;
+  views?: string[];
   date?: string;
   event?: string;
   sessions: string[];
@@ -22,6 +30,10 @@ export interface SharePayload {
   gvgEvents: GvgEventRef[];
   map: GvgMap;
   structures?: StructuresReport | null;
+  map_bg?: MapBgCal;
+  map_bg_image?: string;
+  /** Ручные поправки точек башен/кристаллов в долях картинки (0..1). */
+  map_struct_pos?: Record<string, [number, number]>;
 }
 
 /** Данные встроенной ссылки, если страница открыта из общего HTML. */
@@ -30,6 +42,35 @@ export const shareData = (): SharePayload | undefined =>
 
 /** Открыта ли автономная ссылка вместо приложения. */
 export const shareMode = (): boolean => !!shareData();
+
+/** Токен живой ссылки (страница с сервера приложения). */
+const liveToken = (): string | null => {
+  try {
+    if (!/^https?:$/.test(location.protocol)) return null;
+    return new URLSearchParams(location.search).get("t");
+  } catch {
+    return null;
+  }
+};
+
+/** Открыта ли живая ссылка: данные можно запрашивать у приложения по RPC. */
+export const liveBridge = (): boolean => !inTauri() && !!liveToken();
+
+/** Запрос к приложению из страницы живой ссылки. */
+async function liveRpc<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  const token = liveToken();
+  if (!token) throw new Error("нет токена живой ссылки");
+  const res = await fetch(`/rpc?t=${encodeURIComponent(token)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cmd, args }),
+  });
+  if (res.status === 403) throw new Error("нет доступа: ссылка неполная");
+  if (!res.ok) throw new Error(await res.text());
+  const out = (await res.json()) as { ok: boolean; result?: T; error?: string };
+  if (!out.ok) throw new Error(out.error || "ошибка запроса");
+  return out.result as T;
+}
 
 const DEMO_RECORDINGS: Recording[] = [
   { name: "2026-12-06_20-17-10", path: "…\\Записи\\2026-12-06_20-17-10", size: 17_118_132, decoded: true,
@@ -293,15 +334,17 @@ export async function searchDb(query: string): Promise<TableData> {
 
 /** Отчёт ГВГ по записи: драконы, кланы, игроки, навыки. */
 export async function gvgReport(session: string): Promise<GvgReport> {
+  if (liveBridge()) return liveRpc<GvgReport>("gvg_report", { session });
   if (!inTauri()) return { session, events: [], summary: { dragons: [], clans: [] }, note: "отчёт ГВГ доступен только в приложении PW Warden" };
   return invoke<GvgReport>("gvg_report", { session });
 }
 
 /** История HP башен и кристаллов. */
 export async function gvgStructures(session: string, period?: string, date?: string): Promise<StructuresReport> {
+  if (liveBridge()) return liveRpc<StructuresReport>("gvg_structures", { session, period: period ?? null, date: date ?? null });
   const share = shareData();
   if (share?.structures) return share.structures;
-  if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
+  if (!inTauri()) return { series: [], map_series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures", { session, period: period ?? null, date: date ?? null });
 }
 
@@ -311,14 +354,16 @@ export async function gvgStructuresMany(
   period?: string,
   date?: string,
 ): Promise<StructuresReport> {
+  if (liveBridge()) return liveRpc<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null, date: date ?? null });
   const share = shareData();
   if (share?.structures) return share.structures;
-  if (!inTauri()) return { series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
+  if (!inTauri()) return { series: [], map_series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "доступно только в приложении PW Warden" };
   return invoke<StructuresReport>("gvg_structures_many", { sessions, period: period ?? null, date: date ?? null });
 }
 
 /** Лог смертей игроков по записям (период: пусто, 20:00 или 22:00). */
 export async function gvgDeaths(sessions: string[], period?: string, date?: string): Promise<GvgDeaths> {
+  if (liveBridge()) return liveRpc<GvgDeaths>("gvg_deaths", { sessions, period: period ?? null, date: date ?? null });
   if (!inTauri()) {
     return { session: sessions.join(" | "), period: period ?? "", note: "лог смертей доступен только в приложении PW Warden", periods: [], deaths: [], players: [], clan_stats: [], other_kills: 0, classes: [], clans: [] };
   }
@@ -327,6 +372,7 @@ export async function gvgDeaths(sessions: string[], period?: string, date?: stri
 
 /** Карта ГВГ по позициям X/Z. */
 export async function gvgMap(session: string, period?: string, date?: string): Promise<GvgMap> {
+  if (liveBridge()) return liveRpc<GvgMap>("gvg_map", { session, period: period ?? null, date: date ?? null });
   const share = shareData();
   if (share) return share.map;
   if (!inTauri()) {
@@ -341,6 +387,7 @@ export async function gvgMap(session: string, period?: string, date?: string): P
 
 /** Карта ГВГ по нескольким записям без задвоения точек. */
 export async function gvgMapMany(sessions: string[], period?: string, date?: string): Promise<GvgMap> {
+  if (liveBridge()) return liveRpc<GvgMap>("gvg_map_many", { sessions, period: period ?? null, date: date ?? null });
   const share = shareData();
   if (share) return share.map;
   if (!inTauri()) {
@@ -379,6 +426,7 @@ export async function saveHtmlPdf(html: string, name: string): Promise<string> {
 
 /** Сводка по всем игрокам записи. */
 export async function gvgPlayers(session: string, period?: string, date?: string): Promise<PlayersReport> {
+  if (liveBridge()) return liveRpc<PlayersReport>("gvg_players", { session, period: period ?? null, date: date ?? null });
   if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
   return invoke<PlayersReport>("gvg_players", { session, period: period ?? null, date: date ?? null });
 }
@@ -389,15 +437,22 @@ export async function gvgPlayersMany(
   period?: string,
   date?: string,
 ): Promise<PlayersReport> {
+  if (liveBridge()) return liveRpc<PlayersReport>("gvg_players_many", { sessions, period: period ?? null, date: date ?? null });
   if (!inTauri()) return { periods: [], players: [], note: "только в приложении PW Warden" };
   return invoke<PlayersReport>("gvg_players_many", { sessions, period: period ?? null, date: date ?? null });
 }
 
-/** Кто держал персонажа в ассисте (выделял целью) в записи. */
-export async function gvgAssist(session: string, query: string): Promise<GvgAssist> {
+/** Кто держал персонажа в ассисте (выделял целью) в записях. */
+export async function gvgAssist(
+  sessions: string[],
+  query: string,
+  period?: string,
+  date?: string,
+): Promise<GvgAssist> {
+  if (liveBridge()) return liveRpc<GvgAssist>("gvg_assist", { sessions, query, period: period ?? null, date: date ?? null });
   if (!inTauri()) {
     return {
-      session,
+      session: sessions.join(" | "),
       query,
       note: "ассист доступен только в приложении PW Warden",
       players: [],
@@ -414,11 +469,17 @@ export async function gvgAssist(session: string, query: string): Promise<GvgAssi
       clans: [],
     };
   }
-  return invoke<GvgAssist>("gvg_assist", { session, query });
+  return invoke<GvgAssist>("gvg_assist", { sessions, query, period: period ?? null, date: date ?? null });
 }
 
 /** Разбор ГВГ вокруг одного персонажа (id=0 — только список участников). */
-export async function gvgFocus(session: string, id: number, period?: string, date?: string): Promise<GvgFocus> {
+export async function gvgFocus(
+  sessions: string[],
+  id: number,
+  period?: string,
+  date?: string,
+): Promise<GvgFocus> {
+  if (liveBridge()) return liveRpc<GvgFocus>("gvg_focus", { sessions, id, period: period ?? null, date: date ?? null });
   if (!inTauri()) {
     return {
       id,
@@ -440,37 +501,45 @@ export async function gvgFocus(session: string, id: number, period?: string, dat
       note: "разбор ГВГ доступен только в приложении PW Warden",
     };
   }
-  return invoke<GvgFocus>("gvg_focus", { session, id, period: period ?? null, date: date ?? null });
+  return invoke<GvgFocus>("gvg_focus", { sessions, id, period: period ?? null, date: date ?? null });
 }
 
 /** Выгрузить разбор фокуса ГВГ в CSV + Markdown. */
-export async function gvgFocusExport(session: string, id: number, period?: string, date?: string): Promise<string[]> {
+export async function gvgFocusExport(
+  sessions: string[],
+  id: number,
+  period?: string,
+  date?: string,
+): Promise<string[]> {
   if (!inTauri()) return [];
-  return invoke<string[]>("gvg_focus_export", { session, id, period: period ?? null, date: date ?? null });
+  return invoke<string[]>("gvg_focus_export", { sessions, id, period: period ?? null, date: date ?? null });
 }
 
 /** Удары между двумя персонажами: A по B и B по A. */
 export async function gvgDuel(
-  session: string,
+  sessions: string[],
   a: number,
   b: number,
   period?: string,
   date?: string,
 ): Promise<FocusDuel> {
+  if (liveBridge()) return liveRpc<FocusDuel>("gvg_duel", { sessions, a, b, period: period ?? null, date: date ?? null });
   if (!inTauri()) {
     return { a, b, a_nick: "", b_nick: "", a_damage: 0, b_damage: 0, a_hits: 0, b_hits: 0, hits: [], note: "только в приложении" };
   }
-  return invoke<FocusDuel>("gvg_duel", { session, a, b, period: period ?? null, date: date ?? null });
+  return invoke<FocusDuel>("gvg_duel", { sessions, a, b, period: period ?? null, date: date ?? null });
 }
 
 /** Отчёт ГВГ по выбранным записям без двойного счёта. */
 export async function gvgReportMany(sessions: string[]): Promise<GvgReport> {
+  if (liveBridge()) return liveRpc<GvgReport>("gvg_report_many", { sessions });
   if (!inTauri()) return { session: "объединённый", events: [], summary: { dragons: [], clans: [] }, note: "только в приложении" };
   return invoke<GvgReport>("gvg_report_many", { sessions });
 }
 
 /** Отчёт ГВГ по выбранным записям только за один период. */
 export async function gvgReportManyPeriod(sessions: string[], period: string, date?: string): Promise<GvgReport> {
+  if (liveBridge()) return liveRpc<GvgReport>("gvg_report_many_period", { sessions, period, date: date ?? null });
   if (!inTauri()) return { session: "объединённый", events: [], summary: { dragons: [], clans: [] }, note: "только в приложении" };
   return invoke<GvgReport>("gvg_report_many_period", { sessions, period, date: date ?? null });
 }
@@ -538,12 +607,14 @@ export async function gvgHistory(): Promise<GvgHistory> {
 
 /** Покрытие выбранных записей ГВГ и что добавляет объединение. */
 export async function gvgCoverage(sessions: string[]): Promise<GvgCoverageUnion> {
+  if (liveBridge()) return liveRpc<GvgCoverageUnion>("gvg_coverage", { sessions });
   if (!inTauri()) return { sessions: [], players: 0, guilds: 0, machines: 0, structures: 0, controls: 0, note: "только в приложении" };
   return invoke<GvgCoverageUnion>("gvg_coverage", { sessions });
 }
 
 /** История ГВГ по выбранным записям без двойного счёта. */
 export async function gvgHistoryMany(sessions: string[]): Promise<GvgHistory> {
+  if (liveBridge()) return liveRpc<GvgHistory>("gvg_history_many", { sessions });
   if (!inTauri()) return { entries: [], summary: { dragons: [], clans: [] }, sessions: 0, dragons: 0, note: "только в приложении" };
   return invoke<GvgHistory>("gvg_history_many", { sessions });
 }
@@ -624,19 +695,25 @@ export interface Settings {
   my_nick: string;
   auto_decode: boolean;
   map_stand_sec: number;
+  map_towers?: boolean;
 }
 
 /** Настройки приложения. */
 export async function settingsGet(): Promise<Settings> {
   const share = shareData();
   if (share) return share.settings;
-  if (!inTauri()) return { my_nick: "", auto_decode: true, map_stand_sec: 60 };
+  if (!inTauri()) return { my_nick: "", auto_decode: true, map_stand_sec: 60, map_towers: true };
   return invoke<Settings>("settings_get");
 }
 
-export async function settingsSave(myNick: string, autoDecode: boolean, mapStandSec: number): Promise<void> {
+export async function settingsSave(
+  myNick: string,
+  autoDecode: boolean,
+  mapStandSec: number,
+  mapTowers?: boolean,
+): Promise<void> {
   if (!inTauri()) return;
-  await invoke("settings_save", { myNick, autoDecode, mapStandSec });
+  await invoke("settings_save", { myNick, autoDecode, mapStandSec, mapTowers: mapTowers ?? null });
 }
 
 /** Происхождение значений: откуда взято поле персонажа или гильдии. */

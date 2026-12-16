@@ -79,6 +79,9 @@
     drawBtn.style.border = "1px solid #2c3440";
     drawBtn.style.borderRadius = "5px";
     drawBtn.style.cursor = "pointer";
+    drawBtn.textContent = drawing ? "рисовать: вкл" : "рисовать";
+    const cv = ensureOverlay();
+    if (cv) cv.style.pointerEvents = drawing ? "auto" : "none";
   };
   panel.querySelectorAll("button").forEach((b) => {
     b.style.background = "#1a2028";
@@ -94,6 +97,7 @@
   panel.querySelectorAll("[data-ltool]").forEach((b) => {
     b.onclick = () => {
       tool = b.dataset.ltool;
+      drawing = true;
       styleTools();
     };
   });
@@ -103,8 +107,6 @@
   drawBtn.onclick = () => {
     drawing = !drawing;
     styleTools();
-    const cv = ensureOverlay();
-    if (cv) cv.style.pointerEvents = drawing ? "auto" : "none";
   };
   panel.querySelector("#live-all").onchange = (e) => {
     showAll = e.target.checked;
@@ -247,14 +249,21 @@
     const map = document.querySelector("#gvg-map");
     if (!map || !map.parentElement) return null;
     let cv = document.querySelector("#live-overlay");
-    if (cv && cv.parentElement === map.parentElement) return cv;
+    if (cv && cv.parentElement === map.parentElement) {
+      if (cv.width !== map.width || cv.height !== map.height) {
+        cv.width = map.width;
+        cv.height = map.height;
+      }
+      cv.style.pointerEvents = drawing ? "auto" : "none";
+      return cv;
+    }
     if (cv) cv.remove();
     cv = document.createElement("canvas");
     cv.id = "live-overlay";
     cv.width = map.width;
     cv.height = map.height;
     cv.style.cssText =
-      "position:absolute;inset:0;width:100%;height:100%;z-index:6;pointer-events:none;touch-action:none";
+      `position:absolute;inset:0;width:100%;height:100%;z-index:8;touch-action:none;pointer-events:${drawing ? "auto" : "none"}`;
     map.parentElement.append(cv);
     cv.addEventListener("pointerdown", onDown);
     cv.addEventListener("pointermove", onMove);
@@ -263,9 +272,42 @@
     return cv;
   }
 
+  // Текущее приближение/сдвиг карты (приложение публикует его в window.__PW_MAP_VIEW__).
+  function mapView() {
+    const v = window.__PW_MAP_VIEW__;
+    return {
+      zoom: v && Number(v.zoom) > 0 ? Number(v.zoom) : 1,
+      panX: v && Number.isFinite(Number(v.panX)) ? Number(v.panX) : 0,
+      panY: v && Number.isFinite(Number(v.panY)) ? Number(v.panY) : 0,
+    };
+  }
+
+  // Экранные 0..1 -> координаты подложки (zoom=1, pan=0). В них храним зарисовки.
+  function viewportToBase(p, cv) {
+    const v = mapView();
+    const W = cv.width, H = cv.height;
+    const cx = W / 2, cy = H / 2;
+    return [
+      (cx + (p[0] * W - cx - v.panX) / v.zoom) / W,
+      (cy + (p[1] * H - cy - v.panY) / v.zoom) / H,
+    ];
+  }
+
+  // Координаты подложки -> текущие экранные 0..1.
+  function baseToViewport(p, cv) {
+    const v = mapView();
+    const W = cv.width, H = cv.height;
+    const cx = W / 2, cy = H / 2;
+    return [
+      (cx + (p[0] * W - cx) * v.zoom + v.panX) / W,
+      (cy + (p[1] * H - cy) * v.zoom + v.panY) / H,
+    ];
+  }
+
   function toNorm(e, cv) {
     const r = cv.getBoundingClientRect();
-    return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
+    const view = [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
+    return viewportToBase(view, cv);
   }
 
   function onDown(e) {
@@ -315,8 +357,8 @@
 
   function drawAnnotation(ctx, a, cv) {
     if (!a.points || !a.points.length) return;
-    const X = (p) => p[0] * cv.width;
-    const Y = (p) => p[1] * cv.height;
+    const X = (p) => baseToViewport(p, cv)[0] * cv.width;
+    const Y = (p) => baseToViewport(p, cv)[1] * cv.height;
     ctx.save();
     ctx.strokeStyle = a.color || "#ffd166";
     ctx.fillStyle = a.color || "#ffd166";
@@ -361,11 +403,12 @@
     if (draft) drawAnnotation(ctx, { ...draft, time: currentTime }, cv);
   }
 
+  window.addEventListener("pwmap:view", () => redraw());
+  window.addEventListener("resize", () => redraw());
+
   // Приложение перерисовывает DOM — следим, чтобы слой и панель не потерялись.
   setInterval(() => {
     ensureOverlay();
-    const cv = document.querySelector("#live-overlay");
-    if (cv) cv.style.pointerEvents = drawing ? "auto" : "none";
     redraw();
   }, 1000);
 
