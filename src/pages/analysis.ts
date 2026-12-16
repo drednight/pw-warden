@@ -1,5 +1,6 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
@@ -3821,6 +3822,7 @@ async function drawMap(
         <div><b>Наблюдатели</b> — зелёные линии с квадратом: перемещения собственных персонажей по потокам объединённой записи; список с уроном и числом игроков ниже карты.</div>
         <div><b>A / B / C</b> — дороги; <b>1–4</b> — столбы телепортации. Чёрные стрелки — старт сторон, чёрные круги — респаун драконов.</div>
         <div><b>Только зона ГВГ</b> — точки до входа в локацию и после выхода скрыты, поэтому карта не растягивается на километры.</div>
+        <div><b>Живая ссылка</b> — локальный сервер на этой машине: другие устройства открывают адрес и видят ту же карту; время и зарисовки общие.</div>
         <div class="muted">Подложка — схема локации (дороги A/B/C, замки, башни); положение треков точное.</div>
       </div>
     </div>
@@ -3903,7 +3905,7 @@ async function drawMap(
       <button class="btn sm" id="map-png" title="Сохранить карту в PNG">Сохранить PNG</button>
       <button class="btn sm" id="map-csv" title="Экспорт дистанций и времени у дракона">Сохранить CSV</button>
       <button class="btn sm" id="map-video" title="Записать текущую карту в короткое видео WebM">Видео</button>
-      ${shareMode() ? "" : `<button class="btn sm" id="map-share" title="Собрать автономный HTML со встроенными данными карты">Поделиться…</button>`}
+      ${shareMode() ? "" : `<button class="btn sm" id="map-share" title="Собрать автономный HTML со встроенными данными карты">Поделиться…</button><button class="btn sm" id="map-live" title="Поднять локальный сервер и раздать живую ссылку на эту карту">Живая ссылка…</button><button class="btn sm" id="map-live-stop" title="Остановить живую ссылку">Стоп</button>`}
       <span id="map-png-status" class="muted" style="font-size:11px"></span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
@@ -4427,6 +4429,39 @@ async function drawMap(
       if (status) status.textContent = String(e);
     }
   });
+  pane.querySelector<HTMLElement>("#map-live")?.addEventListener("click", async () => {
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    try {
+      if (status) status.textContent = "поднимаю живую ссылку…";
+      const html = await buildShareHtml(s, rec, m, picked, period, true);
+      const url = await liveStart(html, rec.name);
+      if (status) {
+        status.innerHTML = `живая ссылка: <code>${esc(url)}</code>`;
+        try {
+          await navigator.clipboard.writeText(url);
+          status.textContent += " (скопировано)";
+        } catch {
+          /* буфер обмена может быть запрещён */
+        }
+      }
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  });
+  pane.querySelector<HTMLElement>("#map-live-stop")?.addEventListener("click", async () => {
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    try {
+      const msg = await liveStop();
+      if (status) status.textContent = msg;
+    } catch (e) {
+      if (status) status.textContent = String(e);
+    }
+  });
+  void liveStatus().then((url) => {
+    if (!url) return;
+    const status = pane.querySelector<HTMLElement>("#map-png-status");
+    if (status) status.innerHTML = `живая ссылка: <code>${esc(url)}</code>`;
+  });
   insp.querySelectorAll<HTMLElement>("[data-map-pick]").forEach((b) => {
     b.onclick = () => {
       s.mapPlayer = Number(b.dataset.mapPick);
@@ -4455,6 +4490,7 @@ async function buildShareHtml(
   m: GvgMap,
   picked: string[],
   period: string,
+  live = false,
 ): Promise<string> {
   if (!import.meta.env.PROD) {
     throw new Error("ссылку можно собрать только в собранном приложении (npm run build)");
@@ -4506,7 +4542,7 @@ async function buildShareHtml(
 .nav{display:none!important}.statusbar{display:none!important}.body{display:block!important}.main{width:100%!important}
 </style></head><body><div id="app"></div>
 <script>window.__PW_SHARE__=${json};location.hash="#/gvg";</script>
-<script type="module">${code}</script></body></html>`;
+<script type="module">${code}</script>${live ? `<script>${liveClient}</script>` : ""}</body></html>`;
 }
 
 function guildColor(name: string): string {

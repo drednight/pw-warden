@@ -22,3 +22,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 pwcap = { package = "pw-capture", path = "../engine/pwcap" }
 pwkeys = { path = "../engine/pwkeys" }
 notify = "9.0.0"
+# Живая ссылка: встроенный HTTP/WebSocket-сервер для синхронного просмотра.
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["net", "sync", "rt", "time", "macros"] }

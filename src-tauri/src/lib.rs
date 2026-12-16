@@ -15,6 +15,7 @@ use serde::Serialize;
 use tauri::{Emitter, Manager};
 
 mod gvg;
+mod live;
 mod zone;
 mod parse;
 mod paths;
@@ -1279,6 +1280,46 @@ fn default_capture_dir() -> String {
     recordings_root().display().to_string()
 }
 
+/// Запустить живую ссылку на карту (HTTP + WebSocket на этой машине).
+#[tauri::command]
+async fn live_start(
+    state: tauri::State<'_, LiveState>,
+    html: String,
+    name: String,
+) -> Result<String, String> {
+    let old = state.0.lock().map_err(|e| e.to_string())?.take();
+    if let Some(mut old) = old {
+        old.stop();
+    }
+    let dir = data_root()
+        .join("отчёты")
+        .join("ГВГ")
+        .join(safe_folder_name(&name));
+    let handle = live::start(html, Some(dir.join("зарисовки.json"))).await?;
+    let url = handle.url.clone();
+    *state.0.lock().map_err(|e| e.to_string())? = Some(handle);
+    Ok(url)
+}
+
+/// Остановить живую ссылку.
+#[tauri::command]
+fn live_stop(state: tauri::State<LiveState>) -> Result<String, String> {
+    let old = state.0.lock().map_err(|e| e.to_string())?.take();
+    match old {
+        Some(mut h) => {
+            h.stop();
+            Ok("живая ссылка остановлена".into())
+        }
+        None => Ok("живая ссылка не запущена".into()),
+    }
+}
+
+/// Адрес запущенной живой ссылки.
+#[tauri::command]
+fn live_status(state: tauri::State<LiveState>) -> Option<String> {
+    state.0.lock().ok().and_then(|g| g.as_ref().map(|h| h.url.clone()))
+}
+
 /// Путь к clan.csv самой свежей записи, где он есть.
 #[allow(dead_code)]
 fn latest_clan_path() -> Option<PathBuf> {
@@ -1467,6 +1508,9 @@ struct CaptureState(Mutex<Option<CaptureHandle>>);
 
 /// Своя база: один писатель, чтение через те же команды.
 struct DbState(Arc<Mutex<store::Db>>);
+
+#[derive(Default)]
+struct LiveState(Mutex<Option<live::LiveHandle>>);
 
 /// Одна задача разбора: папка записи и её pcap.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4917,6 +4961,7 @@ pub fn run() {
             let db = store::Db::open()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             app.manage(DbState(Arc::new(Mutex::new(db))));
+            app.manage(LiveState::default());
             app.manage(DecodeState::default());
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::TrayIconBuilder;
@@ -4979,7 +5024,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -5242,6 +5287,26 @@ mod tests {
         let t = Instant::now();
         db.ingest_session(Path::new(&session)).unwrap();
         println!("импорт {}: {:?}", session, t.elapsed());
+    }
+
+    /// Поднять живой сервер для проверки в браузере:
+    /// `PW_LIVE_TEST=1 PW_LIVE_HTML="..." cargo test --lib live_server_if_requested -- --nocapture`.
+    #[test]
+    fn live_server_if_requested() {
+        if std::env::var_os("PW_LIVE_TEST").is_none() {
+            return;
+        }
+        let html_path = std::env::var("PW_LIVE_HTML").expect("PW_LIVE_HTML");
+        let html = std::fs::read_to_string(html_path).unwrap();
+        let url_file = std::env::temp_dir().join("pw-live-url.txt");
+        let _ = std::fs::remove_file(&url_file);
+        let handle = tauri::async_runtime::block_on(live::start(html, None)).unwrap();
+        std::fs::write(&url_file, &handle.url).unwrap();
+        println!("живая ссылка: {}", handle.url);
+        // Держим сервер, пока идёт проверка из браузера.
+        tauri::async_runtime::block_on(async {
+            tokio::time::sleep(std::time::Duration::from_secs(240)).await
+        });
     }
 
     #[test]

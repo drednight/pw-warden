@@ -788,6 +788,24 @@ export async function archiveMergedSources(sources: string[], merged: string): P
   return invoke<string>("archive_merged_sources", { sources, merged });
 }
 
+/** Запустить живую ссылку на карту (локальный HTTP/WebSocket-сервер). */
+export async function liveStart(html: string, name: string): Promise<string> {
+  if (!inTauri()) throw new Error("живая ссылка доступна только в приложении PW Warden");
+  return invoke<string>("live_start", { html, name });
+}
+
+/** Остановить живую ссылку. */
+export async function liveStop(): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("live_stop");
+}
+
+/** Адрес запущенной живой ссылки, если она есть. */
+export async function liveStatus(): Promise<string | null> {
+  if (!inTauri()) return null;
+  return invoke<string | null>("live_status");
+}
+
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */
 export async function stopCapture(): Promise<string | null> {
   if (!inTauri()) return null;
