@@ -1904,13 +1904,23 @@ fn pick_files(filters: Vec<String>) -> Vec<String> {
 
 /// Идущая запись трафика в pcap.
 struct LiveKeys {
+    /// Сколько разных ключевых пар выведено (новые после перезахода растут).
     keys: usize,
     /// Фоновый поиск ключей уже запущен: второй раз не запускаем.
     scanning: bool,
     last_size: u64,
     last_check: Instant,
-    /// Пауза до следующего поиска: растёт до 60 секунд.
+    /// Пауза до следующего поиска: зависит от размера pcap (10–60 с).
     interval: f64,
+}
+
+/// Число уникальных ключевых пар среди выведенных ключей.
+fn distinct_key_count(derived: &[pwkeys::DerivedKey]) -> usize {
+    derived
+        .iter()
+        .map(|k| (k.kc, k.ks))
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 struct CaptureHandle {
@@ -2427,30 +2437,37 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(h) = guard.as_ref() {
         let mut live = h.live.lock().map_err(|e| e.to_string())?;
-        // Рукопожатие может случиться позже первых минут (долгий вход), а
-        // pcap быстро растёт: в реальной записи 12.12 ключи нашлись только
-        // после 64 МБ. Поэтому читаем файл целиком, но в отдельном потоке и с
-        // растущей паузой, чтобы не тормозить окно и не гонять диск каждые 2 с.
-        if live.keys == 0
-            && !live.scanning
-            && live.last_check.elapsed().as_secs_f64() >= live.interval
-        {
+        // Рукопожатие может случиться в любой момент: долгий вход, перезаход
+        // в игру или смена персонажа открывают новое соединение с новыми
+        // ключами. Поэтому ищем ключи на протяжении всей записи, а не только
+        // пока ключей ещё нет. Чтение идёт в отдельном потоке, с растущей
+        // паузой (зависит от размера файла), чтобы не тормозить окно.
+        if !live.scanning && live.last_check.elapsed().as_secs_f64() >= live.interval {
             if let Ok(mut w) = h.writer.lock() {
                 let _ = w.flush();
             }
             let size = std::fs::metadata(&h.pcap).map(|m| m.len()).unwrap_or(0);
-            if size > 24 && size != live.last_size {
+            if size > 24 && size > live.last_size {
                 live.scanning = true;
                 live.last_size = size;
                 live.last_check = Instant::now();
-                live.interval = (live.interval * 2.0).min(60.0);
+                // Маленькие записи перепроверяем каждые 10 с, большие — реже.
+                let max_interval = (size as f64 / (10.0 * 1024.0 * 1024.0)).clamp(10.0, 60.0);
+                live.interval = (live.interval * 1.5).clamp(10.0, max_interval);
                 let pcap = h.pcap.clone();
                 let live2 = h.live.clone();
                 std::thread::spawn(move || {
                     let derived = pwkeys::derive(&pcap);
+                    let unique = distinct_key_count(&derived);
                     if let Ok(mut l) = live2.lock() {
-                        l.keys = derived.len();
+                        // Новые ключи после перезахода: сбрасываем паузу,
+                        // чтобы следующие проверки шли чаще.
+                        if unique > l.keys {
+                            l.interval = 10.0;
+                        }
+                        l.keys = unique;
                         l.scanning = false;
+                        l.last_check = Instant::now();
                     }
                 });
             }
@@ -2463,7 +2480,7 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             bytes: h.bytes.load(Ordering::Relaxed),
             skipped: h.skipped.load(Ordering::Relaxed),
             seconds: h.started.elapsed().as_secs_f64(),
-            handshakes: if keys > 0 { 1 } else { 0 },
+            handshakes: keys,
             keys,
         })
     } else {

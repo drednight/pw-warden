@@ -96,9 +96,9 @@ fn derive_inner(path: &Path, max_bytes: Option<u64>) -> Vec<DerivedKey> {
             s.s2c.add(seg.seq, &seg.payload, seg.flags & pwcap::net::SYN != 0)
         };
         if to_server {
-            s.cli.extend_from_slice(&out);
+            extend_capped(&mut s.cli, &out);
         } else {
-            s.srv.extend_from_slice(&out);
+            extend_capped(&mut s.srv, &out);
         }
     }
 
@@ -155,6 +155,19 @@ struct Session {
     s2c: Reassembler,
     cli: Vec<u8>,
     srv: Vec<u8>,
+}
+
+/// Для вывода ключей достаточно начала потока (рукопожатие и первый
+/// зашифрованный пакет). Не копим весь многогигабайтный поток в памяти —
+/// иначе живая проверка ключей на большом pcap съедала бы гигабайты RAM.
+const MAX_HANDSHAKE_BYTES: usize = 4096;
+
+fn extend_capped(dst: &mut Vec<u8>, src: &[u8]) {
+    if dst.len() >= MAX_HANDSHAKE_BYTES {
+        return;
+    }
+    let take = (MAX_HANDSHAKE_BYTES - dst.len()).min(src.len());
+    dst.extend_from_slice(&src[..take]);
 }
 
 fn derive_one(cli: &[u8], srv: &[u8]) -> Option<([u8; 16], [u8; 16], String)> {

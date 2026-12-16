@@ -69,7 +69,7 @@ export function renderCapture(): PageResult {
           const caught = st.running && st.handshakes > 0;
           if (hs) hs.className = "dot " + (caught ? "ok" : "bad");
           if (kl) kl.className = "dot " + (st.keys > 0 ? "ok" : "bad");
-          if (hsText) hsText.textContent = caught ? "поймано" : "нет";
+          if (hsText) hsText.textContent = caught ? (st.handshakes > 1 ? `поймано (${st.handshakes})` : "поймано") : "нет";
           if (keysText) keysText.textContent = String(st.keys);
         } catch (e) {
           statusEl.textContent = String(e);
