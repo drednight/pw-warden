@@ -1,6 +1,7 @@
 /** Каркас окна: шапка, меню, состояние и переключение страниц. */
 import type { PageResult } from "./types";
 import { renderAnalysis } from "./pages/analysis";
+import { renderArena } from "./pages/arena";
 import { renderBase } from "./pages/base";
 import { renderChat } from "./pages/chat";
 import { renderMerit } from "./pages/merit";
@@ -46,6 +47,12 @@ export const NAV: NavGroup[] = [
     ],
   },
   {
+    title: "Арена",
+    items: [
+      { id: "arena", icon: "⚔", title: "Арена", hint: "будущие разборы арены", render: renderArena },
+    ],
+  },
+  {
     title: "Данные",
     items: [
       { id: "base", icon: "◈", title: "База", hint: "персонажи, гильдии, события", render: renderBase },
@@ -60,6 +67,7 @@ export const NAV: NavGroup[] = [
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
   gvg: "ГВГ",
+  arena: "Арена",
   base: "База", chat: "Чат", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
 };
 

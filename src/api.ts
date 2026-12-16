@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -151,6 +151,11 @@ const DEMO_GUILD_LIST: Guild[] = [
   { id: 42446, name: "КopниOзеp", members: 199, unity: 43327, rank: 1, master: 12084774 },
   { id: 51285, name: "Order", members: 200, unity: 29486, rank: 1, master: 2083156641 },
 ];
+
+export async function diskStats(): Promise<DiskStats> {
+  if (!inTauri()) return { own: 0, incoming: 0, trash: 0, archive: 0, reports: 0, database: 0, backups: 0, total: 0 };
+  return invoke<DiskStats>("disk_stats");
+}
 
 export async function recordings(): Promise<Recording[]> {
   const share = shareData();

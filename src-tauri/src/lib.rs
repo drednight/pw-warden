@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::io::BufWriter;
 use std::process::{Child, Command, Stdio};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -334,6 +335,118 @@ fn recordings(state: tauri::State<DbState>) -> Result<Vec<Recording>, String> {
     recordings_inner(&in_db)
 }
 
+#[derive(Clone)]
+struct RecordingMeta {
+    stamp: u64,
+    /// Полный путь к pcap/pcapng внутри папки записи.
+    pcap: String,
+    size: u64,
+    decoded: bool,
+    tables: Vec<String>,
+    files: Vec<String>,
+    has_chat: bool,
+    modified: u64,
+    started: i64,
+    has_keys: bool,
+    error: String,
+}
+
+fn recording_meta_cache() -> &'static Mutex<HashMap<String, RecordingMeta>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, RecordingMeta>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Отпечаток изменений папки записи: метаданные и содержимое ключевых файлов.
+/// Содержимое pcap при копировании меняется без mtime папки, поэтому файл тоже.
+fn recording_stamp(dir: &Path, pcap: Option<&Path>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut add = |p: &Path| {
+        match std::fs::metadata(p) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                (p.to_string_lossy().into_owned(), mtime, meta.len()).hash(&mut h);
+            }
+            Err(_) => (p.to_string_lossy().into_owned(), 0u64).hash(&mut h),
+        }
+    };
+    add(dir);
+    for sub in ["таблицы", "расшифровка"] {
+        add(&dir.join(sub));
+    }
+    for file in [
+        "чат_весь.csv",
+        "ключи.txt",
+        "разбор.json",
+        "s2c.bin",
+        "s2c_plain.bin",
+        "s2c_восстановленный.bin",
+    ] {
+        add(&dir.join(file));
+    }
+    let ov = override_session_dir(dir);
+    if ov != dir {
+        add(&ov);
+        add(&ov.join("таблицы"));
+        add(&ov.join("чат_весь.csv"));
+        add(&ov.join("ключи.txt"));
+    }
+    if let Some(pcap) = pcap {
+        add(pcap);
+    }
+    h.finish()
+}
+
+fn compute_recording_meta(path: &Path, dir_name: &str, pcap: &Option<PathBuf>, stamp: u64) -> RecordingMeta {
+    let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".csv"))
+                .collect()
+        })
+        .unwrap_or_default();
+    tables.sort();
+    let mut files: Vec<String> = std::fs::read_dir(path)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".csv"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let has_chat = path.join("чат_весь.csv").exists()
+        || override_session_dir(path).join("чат_весь.csv").exists();
+    let modified = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    RecordingMeta {
+        stamp,
+        pcap: pcap
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        size: dir_size(path),
+        decoded: recording_decoded(path),
+        tables,
+        files,
+        has_chat,
+        modified,
+        started: store::recording_started_at(path, dir_name),
+        has_keys: path.join("ключи.txt").is_file()
+            || override_session_dir(path).join("ключи.txt").is_file(),
+        error: recording_error(path),
+    }
+}
+
 fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> {
     let mut out = Vec::new();
     let own = recordings_root();
@@ -352,61 +465,49 @@ fn recordings_inner(in_db: &BTreeSet<String>) -> Result<Vec<Recording>, String> 
             .to_string_lossy()
             .into_owned();
         let name = recording_label_in(&path, &roots);
-        let pcap = pcap_in(&path).map(|p| p.display().to_string()).unwrap_or_default();
+        let pcap_path = pcap_in(&path);
         // В своих записях показываем и уже расшифрованные папки без pcap;
         // в дополнительных — только то, что можно расшифровать.
-        if pcap.is_empty() && root != own {
+        if pcap_path.is_none() && root != own {
             continue;
         }
-        let mut tables: Vec<String> = std::fs::read_dir(path.join("таблицы"))
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| n.ends_with(".csv"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        tables.sort();
-        let mut files: Vec<String> = std::fs::read_dir(&path)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| n.ends_with(".csv"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        files.sort();
-        let decoded = recording_decoded(&path);
-        let has_chat = path.join("чат_весь.csv").exists()
-            || override_session_dir(&path).join("чат_весь.csv").exists();
-        let modified = std::fs::metadata(&path)
+        let path_str = path.display().to_string();
+        let stamp = recording_stamp(&path, pcap_path.as_deref());
+        let cached = recording_meta_cache()
+            .lock()
             .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .and_then(|cache| cache.get(&path_str).filter(|m| m.stamp == stamp).cloned());
+        let meta = match cached {
+            Some(m) => m,
+            None => {
+                let m = compute_recording_meta(&path, &dir_name, &pcap_path, stamp);
+                if let Ok(mut cache) = recording_meta_cache().lock() {
+                    cache.insert(path_str.clone(), m.clone());
+                }
+                m
+            }
+        };
+        let pcap = meta.pcap.clone();
         let has_pcap = !pcap.is_empty();
-        let has_keys = path.join("ключи.txt").is_file()
-            || override_session_dir(&path).join("ключи.txt").is_file();
-        let busy = !pcap.is_empty() && pcap_check(Path::new(&pcap)) == PcapCheck::Busy;
+        let busy = has_pcap && pcap_check(Path::new(&pcap)) == PcapCheck::Busy;
         out.push(Recording {
             busy,
-            started: store::recording_started_at(&path, &dir_name),
+            started: meta.started,
             name,
             pcap,
-            path: path.display().to_string(),
-            size: dir_size(&path),
-            decoded,
-            tables,
-            files,
-            has_chat,
-            modified,
-            excluded: excluded.contains(&path.display().to_string()),
+            path: path_str.clone(),
+            size: meta.size,
+            decoded: meta.decoded,
+            tables: meta.tables,
+            files: meta.files,
+            has_chat: meta.has_chat,
+            modified: meta.modified,
+            excluded: excluded.contains(&path_str),
             incoming: root != own,
             has_pcap,
-            has_keys,
-            error: recording_error(&path),
-            in_db: in_db.contains(&path.display().to_string()),
+            has_keys: meta.has_keys,
+            error: meta.error,
+            in_db: in_db.contains(&path_str),
         });
     }
     // Свежие сверху: по точному началу записи, иначе по времени изменения
@@ -4894,6 +4995,52 @@ fn db_stats(state: tauri::State<DbState>) -> Result<String, String> {    let mut
     ))
 }
 
+/// Занятое место на диске по разделам приложения.
+#[derive(Serialize)]
+pub struct DiskStats {
+    pub own: u64,
+    pub incoming: u64,
+    pub trash: u64,
+    pub archive: u64,
+    pub reports: u64,
+    pub database: u64,
+    pub backups: u64,
+    pub total: u64,
+}
+
+#[tauri::command]
+fn disk_stats() -> DiskStats {
+    let roots = recording_roots();
+    let trash: u64 = roots.iter().map(|r| dir_size(&r.join("_Удалённые"))).sum();
+    let own_total = dir_size(&recordings_root());
+    let own = own_total.saturating_sub(trash);
+    let incoming = dir_size(&paths::incoming_root());
+    let archive = dir_size(&data_root().join("Записи").join("_Объединённые"))
+        + dir_size(&data_root().join("Записи").join("_Архив"));
+    let reports = dir_size(&data_root().join("отчёты"));
+    let db_dir = data_root();
+    let database = ["pwwarden.db", "pwwarden.db-wal", "pwwarden.db-shm"]
+        .iter()
+        .map(|f| {
+            std::fs::metadata(db_dir.join(f))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    let backups = dir_size(&paths::backups_dir());
+    let total = own + incoming + trash + archive + reports + database + backups;
+    DiskStats {
+        own,
+        incoming,
+        trash,
+        archive,
+        reports,
+        database,
+        backups,
+        total,
+    }
+}
+
 /// Поиск по персонажам и чату во всей базе.
 #[tauri::command]
 fn db_search(state: tauri::State<DbState>, query: String) -> Result<TableData, String> {
@@ -5379,7 +5526,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -5882,6 +6029,21 @@ mod tests {
             lines.rows.len()
         );
         assert!(!recs.is_empty() && !chars.is_empty() && !g.is_empty());
+    }
+
+    #[test]
+    fn recording_stamp_changes_with_folder_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-stamp-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = recording_stamp(&dir, None);
+        std::fs::write(dir.join("разбор.json"), r#"{"error":"x"}"#).unwrap();
+        let s2 = recording_stamp(&dir, None);
+        assert_ne!(s1, s2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

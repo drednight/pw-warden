@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc, mskTime, weekLabel, weekStartOf } from "../util";
 
@@ -11,6 +11,8 @@ export async function renderDecode(): Promise<PageResult> {
       <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><input id="rec-filter" placeholder="фильтр по имени" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:150px" /><select id="rec-week" title="Переключение по неделям" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px"></select><button class="btn sm" id="rec-show-all" title="Показать и уже разобранные записи">Все записи</button><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir" title="Скопировать выбранную папку с записями в «Присланные»">Добавить папку в Присланные…</button><button class="btn sm" id="merge-selected" title="Объединить отмеченные записи с pcap в одну">Объединить выбранные…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
         <div class="bd"><div class="filelist scrolly" id="rec-list"></div>
           <div class="filelist" id="dir-list" style="margin-top:8px"></div></div></div>
+      <div class="card"><div class="hd"><span class="t">Размер на диске</span><span class="right"><span class="chip" id="disk-total">…</span><button class="btn sm" id="disk-refresh">Обновить</button></span></div>
+        <div class="bd"><div class="tiles" id="disk-stats" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))"></div></div></div>
       <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
         <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></div>
       <div class="card"><div class="hd"><span class="t">Сторонние файлы и ключи</span></div><div class="bd">
@@ -41,6 +43,34 @@ export async function renderDecode(): Promise<PageResult> {
         logEl.textContent += "\n" + s;
         logEl.scrollTop = logEl.scrollHeight;
       };
+      const loadDisk = async () => {
+        const box = root.querySelector<HTMLElement>("#disk-stats");
+        const total = root.querySelector<HTMLElement>("#disk-total");
+        if (!box) return;
+        try {
+          const d = await diskStats();
+          const cells: [string, number][] = [
+            ["Свои записи", d.own],
+            ["Присланные", d.incoming],
+            ["Корзина", d.trash],
+            ["Архив", d.archive],
+            ["Отчёты", d.reports],
+            ["База", d.database],
+            ["Бэкапы", d.backups],
+          ];
+          box.innerHTML = cells
+            .map(
+              ([k, v]) =>
+                `<div class="tile"><div class="k">${esc(k)}</div><div class="v" style="font-size:16px">${bytes(v)}</div></div>`,
+            )
+            .join("");
+          if (total) total.textContent = `всего ${bytes(d.total)}`;
+        } catch (e) {
+          box.innerHTML = `<div class="muted" style="font-size:12px">${esc(String(e))}</div>`;
+        }
+      };
+      root.querySelector("#disk-refresh")?.addEventListener("click", () => void loadDisk());
+      void loadDisk();
       const decodeRec = async (r: Recording) => {
         log("расшифровка " + r.name);
         try {

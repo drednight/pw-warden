@@ -1,8 +1,8 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
-import { characters, deleteCharacter, deleteGuild, guilds, hiddenEntities, myClan, playerLines, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
+import { characters, deleteCharacter, deleteGuild, guilds, hiddenEntities, myClan, playerLines, recordings, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
 import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
-import { esc } from "../util";
+import { esc, mskTime } from "../util";
 
 const CARD_TABS = ["Личность", "Снаряжение", "Предметы", "Чат"] as const;
 
@@ -24,13 +24,19 @@ interface State {
 }
 
 export async function renderBase(): Promise<PageResult> {
-  const [chars, guildList] = await Promise.all([characters(), guilds()]);
+  const [chars, guildList, recs] = await Promise.all([characters(), guilds(), recordings().catch(() => [])]);
   const icons = await loadGuildIcons();
   const classIcons = await loadJson<Record<string, string>>("/class_icons.json", {});
   const byId = new Map(chars.map((c) => [c.id, c]));
+  const analyzed = recs.filter((r) => r.in_db && !r.excluded);
+  const latest = (analyzed.length ? analyzed : recs)
+    .slice()
+    .sort((a, b) => (b.started || b.modified || 0) - (a.started || a.modified || 0))[0];
+  const latestStamp = latest ? latest.started || latest.modified || 0 : 0;
+  const latestLabel = latest ? mskTime(latestStamp) || latest.name : "—";
   return {
     html: `
-      <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений</span><span style="flex:1"></span><button data-focus title="Скрыть карточку">⇔ во всю ширину</button></div>
+      <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений · последняя запись разбора: ${esc(latestLabel)}${latest?.name && latestLabel !== latest.name ? ` · ${esc(latest.name)}` : ""}</span><span style="flex:1"></span><button data-focus title="Скрыть карточку">⇔ во всю ширину</button></div>
       <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button><button data-btab="hidden">Скрытые</button></div>
       <div class="ws">
         <div class="pane" id="b-pane" style="flex:1;min-width:0"></div>

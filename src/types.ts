@@ -1,5 +1,16 @@
 /** Общие типы данных между фронтендом и Rust-командами. */
 
+export interface DiskStats {
+  own: number;
+  incoming: number;
+  trash: number;
+  archive: number;
+  reports: number;
+  database: number;
+  backups: number;
+  total: number;
+}
+
 export interface Recording {
   name: string;
   path: string;

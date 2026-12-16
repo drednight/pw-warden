@@ -786,7 +786,13 @@ impl Db {
             if self.session_is_current(&path, modified) {
                 continue;
             }
-            let _ = self.ingest_session(&dir);
+            let t = std::time::Instant::now();
+            let res = self.ingest_session(&dir);
+            if let Err(e) = res {
+                eprintln!("[ingest] {} — ошибка: {e}", dir.display());
+            } else {
+                eprintln!("[ingest] {} — {:.1} с", dir.display(), t.elapsed().as_secs_f64());
+            }
         }
         self.synced = true;
         self.stats()
@@ -848,7 +854,9 @@ impl Db {
             .collect();
         dirs.sort_by_key(|p| session_sort_key(p));
         for dir in dirs {
+            let t = std::time::Instant::now();
             self.ingest_session(&dir)?;
+            eprintln!("[rebuild] {} — {:.1} с", dir.display(), t.elapsed().as_secs_f64());
         }
         let _ = self.conn.execute_batch(
             "INSERT INTO character_fts(character_fts) VALUES('rebuild');
