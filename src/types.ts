@@ -272,6 +272,56 @@ export interface PageResult {
   mount?: (root: HTMLElement) => void;
 }
 
+export interface ArenaPlayer {
+  side: number;
+  name: string;
+  class: string;
+  clan: string;
+  kills: number;
+  deaths: number;
+  rating: number;
+  wins: number;
+  games: number;
+  damage_out: number;
+  damage_in: number;
+  local: boolean;
+}
+
+export interface ArenaDamage {
+  attacker: number;
+  target: number;
+  damage: number;
+  hits: number;
+}
+
+export interface ArenaMatch {
+  session: string;
+  session_path: string;
+  stream: number;
+  status: string;
+  teams: string[];
+  winner: number;
+  local_team: number;
+  score: number[];
+  deaths: number[];
+  team_rating: number[];
+  team_rating_delta: number[];
+  team_games: number[];
+  team_damage: number[];
+  participants: ArenaPlayer[];
+  damage: ArenaDamage[];
+  hits: number;
+  local_out: number | null;
+  local_in: number | null;
+  note: string;
+}
+
+export interface ArenaReport {
+  matches: ArenaMatch[];
+  sessions: number;
+  note: string;
+}
+
 export interface ZonePlayer {
   id: number;
   nick: string;

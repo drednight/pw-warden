@@ -49,7 +49,7 @@ export const NAV: NavGroup[] = [
   {
     title: "Арена",
     items: [
-      { id: "arena", icon: "⚔", title: "Арена", hint: "будущие разборы арены", render: renderArena },
+      { id: "arena", icon: "⚔", title: "Арена", hint: "бои Арены Авроры", render: renderArena },
     ],
   },
   {

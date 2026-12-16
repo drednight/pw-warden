@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -596,6 +596,12 @@ export async function gvgPeriodPdf(sessions: string[], period: string, date?: st
 export async function gvgPdfCheck(): Promise<PdfCheck> {
   if (!inTauri()) return { ready: false, detail: "только в приложении" };
   return invoke<PdfCheck>("gvg_pdf_check");
+}
+
+/** Бои «Арены Авроры» из расшифрованных записей. */
+export async function arenaReport(): Promise<ArenaReport> {
+  if (!inTauri()) return { matches: [], sessions: 0, note: "разбор арены доступен только в приложении PW Warden" };
+  return invoke<ArenaReport>("arena_report");
 }
 
 /** Монитор зоны: кто был в локации и что о нём известно. */

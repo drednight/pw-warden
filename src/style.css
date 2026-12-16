@@ -355,3 +355,41 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 
 .grid-modal-panel > [data-gridbox] { display: flex; flex-direction: column; }
 .grid-modal .gridwrap { max-height: none; flex: 1; min-height: 0; }
+
+/* Арена Авроры */
+.arena-list { display: flex; flex-direction: column; }
+.arena-match .hd { flex-wrap: wrap; }
+.arena-match .hd .t { font-size: 14px; }
+.chip.bad { border-color: rgba(240, 90, 96, .5); color: var(--bad); }
+.arena-summary { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 0 0 10px; }
+.arena-score { font-size: 24px; font-weight: 800; color: var(--heading); letter-spacing: .04em; }
+.arena-score-sub { font-size: 11px; color: var(--faint); }
+.arena-teamstats { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; font-size: 11px; color: var(--muted); }
+.arena-teamstats b { color: var(--text); }
+.arena-parts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 10px; }
+.arena-part { min-width: 0; background: var(--tile); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.arena-part-hd { padding: 6px 8px; font-size: 12px; color: var(--heading); border-bottom: 1px solid var(--border); background: var(--nav); }
+.arena-scroll { overflow-x: auto; }
+.arena-table { width: 100%; font-size: 11px; }
+.arena-table th { background: var(--nav); color: var(--accent); }
+.arena-table td.cl { color: var(--muted); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arena-table td.nm { white-space: nowrap; }
+.arena-table tr.arena-local td { background: rgba(106, 160, 240, .12); }
+.arena-table td.num { color: var(--text); }
+.arena-noFight { margin: 0 0 8px; }
+.arena-localnote { font-size: 11px; color: var(--muted); margin: 4px 0 8px; }
+.arena-localnote b { color: var(--heading); }
+.arena-note { font-size: 11px; margin-top: 6px; }
+.arena-details { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; }
+.arena-details summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+.arena-matrix-wrap { overflow: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; max-height: 430px; }
+.arena-matrix { border-collapse: separate; border-spacing: 0; font-size: 11px; width: max-content; min-width: 100%; }
+.arena-matrix th { position: sticky; top: 0; z-index: 2; background: var(--nav); color: var(--muted); font-weight: 600; padding: 5px 7px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); white-space: nowrap; text-align: right; }
+.arena-matrix th:first-child { left: 0; z-index: 3; text-align: left; }
+.arena-matrix td { padding: 4px 7px; text-align: right; border-bottom: 1px solid rgba(58, 63, 71, .45); border-right: 1px solid rgba(58, 63, 71, .3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.arena-matrix td.nm { position: sticky; left: 0; z-index: 1; background: var(--card); text-align: left; color: var(--heading); font-weight: 600; }
+.arena-matrix td.diag, .arena-matrix td.zero { color: var(--faint); }
+.arena-matrix td.has { color: var(--accent2); font-weight: 600; }
+.arena-matrix-note { font-size: 11px; margin-top: 6px; }
+.arena-foot { font-size: 11px; margin-top: 4px; }
+@media (max-width: 1050px) { .arena-parts { grid-template-columns: 1fr; } }

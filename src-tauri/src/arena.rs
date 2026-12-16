@@ -1,0 +1,817 @@
+//! Бои «Арены Авроры» из расшифрованных потоков записей.
+//!
+//! Каждый бой идёт в отдельном TCP-соединении (`расшифровка/s2c_N.bin`):
+//! команда 442 — состав/названия команд, команда 446 — итог боя с таблицей
+//! участников, 92 — появление игроков арены (ник с суффиксом `[N]`),
+//! 4815 и команда 4 — гильдии участников. Урон берётся из обычных маркеров
+//! урона в этом же потоке; урон самого наблюдателя сервер ему не присылает,
+//! поэтому его итог восстанавливается из суммарного урона команды в 446.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::parse::damage;
+use crate::parse::frame::Pkt;
+
+const CLASSES: [&str; 17] = [
+    "Воин", "Маг", "Шаман", "Друид", "Оборотень", "Убийца", "Лучник", "Жрец", "Страж", "Мистик",
+    "Гост", "Жнец", "Стрелок", "Паладин", "Странник", "Бард", "Дух Крови",
+];
+
+/// Смещения блока гильдии внутри записи `PLAYER_INFO_1_LIST` (команда 4).
+const APPEARANCE_GUILD_OFFSETS: &[usize] = &[34, 39, 42, 47, 78, 83, 86, 91];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaReport {
+    pub matches: Vec<ArenaMatch>,
+    pub sessions: usize,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaMatch {
+    pub session: String,
+    pub session_path: String,
+    pub stream: u32,
+    /// `finished` — есть пакет итогов 446; `unfinished` — только начало 442.
+    pub status: String,
+    pub teams: Vec<String>,
+    /// 1 или 2; 0 — нет итогов.
+    pub winner: u8,
+    /// Сторона наблюдателя (1/2), если её удалось определить.
+    pub local_team: u8,
+    pub score: Vec<u32>,
+    pub deaths: Vec<u32>,
+    pub team_rating: Vec<i64>,
+    pub team_rating_delta: Vec<i32>,
+    pub team_games: Vec<u32>,
+    /// Суммарный урон по игрокам из итогового пакета (сторона 1, сторона 2).
+    pub team_damage: Vec<u64>,
+    pub participants: Vec<ArenaPlayer>,
+    /// Записанный в логе урон «атакующий → жертва» между игроками.
+    pub damage: Vec<ArenaDamage>,
+    /// Всего записанных ударов по игрокам (без нулевого урона).
+    pub hits: u32,
+    /// Урон наблюдателя по игрокам (восстановлен из итога команды).
+    pub local_out: Option<u64>,
+    /// Урон по наблюдателю от игроков (восстановлен из итога команды).
+    pub local_in: Option<u64>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaPlayer {
+    pub side: u8,
+    pub name: String,
+    pub class: String,
+    pub clan: String,
+    pub kills: u32,
+    pub deaths: u32,
+    pub rating: u32,
+    pub wins: u32,
+    pub games: u32,
+    /// Урон по игрокам: для остальных — записанный в логе, для наблюдателя — итог из 446.
+    pub damage_out: u64,
+    /// Полученный урон от игроков: для остальных — записанный в логе, для наблюдателя — из 446.
+    pub damage_in: u64,
+    pub local: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaDamage {
+    pub attacker: usize,
+    pub target: usize,
+    pub damage: u64,
+    pub hits: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawResult {
+    hdr: [u32; 13],
+    teams: [String; 2],
+    records: Vec<RawRecord>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawRecord {
+    side: u8,
+    class_id: u32,
+    rating: u32,
+    wins: u32,
+    games: u32,
+    kills: u32,
+    deaths: u32,
+    name: String,
+}
+
+fn be32(b: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([
+        *b.get(p)?,
+        *b.get(p + 1)?,
+        *b.get(p + 2)?,
+        *b.get(p + 3)?,
+    ]))
+}
+
+fn le32(b: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(p)?,
+        *b.get(p + 1)?,
+        *b.get(p + 2)?,
+        *b.get(p + 3)?,
+    ]))
+}
+
+fn f32_at(b: &[u8], p: usize) -> Option<f32> {
+    Some(f32::from_le_bytes([
+        *b.get(p)?,
+        *b.get(p + 1)?,
+        *b.get(p + 2)?,
+        *b.get(p + 3)?,
+    ]))
+}
+
+fn decode_utf16(raw: &[u8]) -> String {
+    let mut units = Vec::with_capacity(raw.len() / 2);
+    for c in raw.chunks_exact(2) {
+        units.push(u16::from_le_bytes([c[0], c[1]]));
+    }
+    String::from_utf16_lossy(&units)
+        .trim_matches('\0')
+        .trim()
+        .to_string()
+}
+
+fn decode_utf16_fixed(raw: &[u8]) -> String {
+    let end = raw.len() - raw.len() % 2;
+    decode_utf16(&raw[..end])
+}
+
+/// Ник игрока арены: `Ник[2]` / `Ник[3]`. Возвращает ник без суффикса.
+fn strip_arena_suffix(name: &str) -> Option<String> {
+    let s = name.trim_end_matches('\0').trim();
+    let open = s.rfind('[')?;
+    let close = s.rfind(']')?;
+    if close + 1 != s.len() || close <= open + 1 {
+        return None;
+    }
+    let inside = &s[open + 1..close];
+    if !inside.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let base = s[..open].trim();
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+/// Разбор GNET-потока в плоский список пакетов (контейнеры 0 раскрываются).
+fn parse_packets(buf: &[u8], base: usize, depth: u8, out: &mut Vec<Pkt>) {
+    if depth > 8 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < buf.len() {
+        let Some((op, j)) = pwcap::protocol::read_cuint(buf, i) else {
+            break;
+        };
+        let Some((ln, j2)) = pwcap::protocol::read_cuint(buf, j) else {
+            break;
+        };
+        let ln = ln as usize;
+        if ln > (1 << 24) || j2.checked_add(ln).map(|e| e > buf.len()).unwrap_or(true) {
+            break;
+        }
+        out.push(Pkt {
+            offset: base + i,
+            opcode: op,
+            body: base + j2,
+            len: ln,
+            ts: None,
+            depth,
+        });
+        if op == 0 && ln > 0 {
+            parse_packets(&buf[j2..j2 + ln], base + j2, depth + 1, out);
+        }
+        i = j2 + ln;
+    }
+}
+
+/// Полезная нагрузка команды 34: `cuint длина | u16 cmd | данные`.
+fn cmd34_payload<'a>(buf: &'a [u8], p: &Pkt) -> Option<(u16, &'a [u8])> {
+    if p.opcode != 34 || p.len < 3 {
+        return None;
+    }
+    let body = buf.get(p.body..p.body + p.len)?;
+    let (plen, pos) = pwcap::protocol::read_cuint(body, 0)?;
+    let plen = plen as usize;
+    if plen < 2 || pos.checked_add(plen)? > body.len() {
+        return None;
+    }
+    let payload = &body[pos..pos + plen];
+    Some((u16::from_le_bytes([payload[0], payload[1]]), payload))
+}
+
+fn parse_442(data: &[u8]) -> Option<(String, String)> {
+    if data.len() < 92 {
+        return None;
+    }
+    Some((
+        decode_utf16_fixed(&data[20..56]),
+        decode_utf16_fixed(&data[56..92]),
+    ))
+}
+
+fn parse_446(data: &[u8]) -> Option<RawResult> {
+    if data.len() < 0x7c {
+        return None;
+    }
+    let mut hdr = [0u32; 13];
+    for (i, v) in hdr.iter_mut().enumerate() {
+        *v = le32(data, i * 4)?;
+    }
+    let teams = [
+        decode_utf16_fixed(&data[0x34..0x58]),
+        decode_utf16_fixed(&data[0x58..0x7c]),
+    ];
+    let rest = &data[0x7c..];
+    let total = rest.len() / 68;
+    if hdr[11] as usize + hdr[12] as usize > total {
+        return None;
+    }
+    let mut records = Vec::with_capacity(total);
+    for idx in 0..total {
+        let rec = &rest[idx * 68..(idx + 1) * 68];
+        let class_id = le32(rec, 0)?;
+        let rating = le32(rec, 4)?;
+        let wins = le32(rec, 8)?;
+        let games = le32(rec, 12)?;
+        let kills = le32(rec, 16)?;
+        let deaths = le32(rec, 20)?;
+        let name = decode_utf16_fixed(&rec[28..68]);
+        if name.is_empty() {
+            continue;
+        }
+        let side = if idx < hdr[11] as usize { 1 } else { 2 };
+        records.push(RawRecord {
+            side,
+            class_id,
+            rating,
+            wins,
+            games,
+            kills,
+            deaths,
+            name,
+        });
+    }
+    Some(RawResult { hdr, teams, records })
+}
+
+fn parse_guild_4815(body: &[u8]) -> Option<(u32, String)> {
+    if body.len() < 17 {
+        return None;
+    }
+    let gid = be32(body, 12)?;
+    let nlen = body[16] as usize;
+    if gid == 0 || nlen == 0 || nlen % 2 != 0 || 17 + nlen > body.len() {
+        return None;
+    }
+    let name = decode_utf16(&body[17..17 + nlen]);
+    (!name.is_empty()).then_some((gid, name))
+}
+
+fn sane_xyz(x: f32, y: f32, z: f32) -> bool {
+    [x, y, z]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() > 0.01 && v.abs() < 10_000.0)
+}
+
+/// Гильдии из `PLAYER_INFO_1_LIST` (команда 4) по известным ID арены.
+fn parse_cmd4_guilds(
+    payload: &[u8],
+    runtime_ids: &HashSet<u32>,
+    guilds: &HashMap<u32, String>,
+    out: &mut HashMap<u32, String>,
+) {
+    if payload.len() < 4 {
+        return;
+    }
+    let count = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+    if count == 0 || count > 64 {
+        return;
+    }
+    let mut starts: Vec<(usize, u32)> = Vec::new();
+    for &eid in runtime_ids {
+        let nb = eid.to_le_bytes();
+        let mut pos = 4usize;
+        while pos + 16 <= payload.len() {
+            if payload[pos..pos + 4] == nb {
+                if let (Some(x), Some(y), Some(z)) = (
+                    f32_at(payload, pos + 4),
+                    f32_at(payload, pos + 8),
+                    f32_at(payload, pos + 12),
+                ) {
+                    if sane_xyz(x, y, z) {
+                        starts.push((pos, eid));
+                        break;
+                    }
+                }
+            }
+            pos += 1;
+        }
+    }
+    starts.sort_by_key(|x| x.0);
+    starts.dedup_by_key(|x| x.0);
+    if starts.len() != count {
+        return;
+    }
+    for k in 0..starts.len() {
+        let (st, eid) = starts[k];
+        let en = starts.get(k + 1).map(|x| x.0).unwrap_or(payload.len());
+        for &o in APPEARANCE_GUILD_OFFSETS {
+            if st + o + 5 > en {
+                continue;
+            }
+            let Some(gid) = le32(payload, st + o) else {
+                continue;
+            };
+            let post = payload[st + o + 4];
+            if (2..=6).contains(&post) {
+                if let Some(name) = guilds.get(&gid) {
+                    out.insert(eid, name.clone());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn class_name(id: u32) -> String {
+    CLASSES
+        .get(id as usize)
+        .copied()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn analyze_stream(
+    path: &Path,
+    session: &str,
+    session_path: &str,
+    stream: u32,
+    my_nick: &str,
+) -> Option<ArenaMatch> {
+    let buf = std::fs::read(path).ok()?;
+    let mut packets = Vec::new();
+    parse_packets(&buf, 0, 0, &mut packets);
+    if packets.is_empty() {
+        return None;
+    }
+
+    let mut op92: HashMap<u32, String> = HashMap::new();
+    let mut local_id: Option<u32> = None;
+    let mut guilds: HashMap<u32, String> = HashMap::new();
+    let mut start_teams: Option<(String, String)> = None;
+    let mut result: Option<RawResult> = None;
+
+    for p in &packets {
+        if p.opcode == 92 && p.depth == 0 && p.len >= 18 {
+            let bb = &buf[p.body..p.body + p.len];
+            let Some(eid) = be32(bb, 13) else { continue };
+            let nlen = bb[17] as usize;
+            if nlen == 0 || nlen % 2 != 0 || 18 + nlen > bb.len() {
+                continue;
+            }
+            let full = decode_utf16(&bb[18..18 + nlen]);
+            if let Some(base) = strip_arena_suffix(&full) {
+                local_id = Some(be32(bb, 4).unwrap_or(0));
+                op92.insert(eid, base);
+            }
+        } else if p.opcode == 4815 && p.depth == 0 {
+            if let Some((gid, name)) = parse_guild_4815(&buf[p.body..p.body + p.len]) {
+                guilds.insert(gid, name);
+            }
+        } else if p.opcode == 34 {
+            let Some((cmd, payload)) = cmd34_payload(&buf, p) else {
+                continue;
+            };
+            let data = &payload[2..];
+            match cmd {
+                442 => {
+                    if let Some((a, b)) = parse_442(data) {
+                        start_teams = Some((a, b));
+                    }
+                }
+                446 => {
+                    if let Some(r) = parse_446(data) {
+                        result = Some(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if result.is_none() && start_teams.is_none() {
+        return None;
+    }
+
+    // Гильдии участников из команды 4 (после того как известны ID арены).
+    let mut runtime_ids: HashSet<u32> = op92.keys().copied().collect();
+    if let Some(id) = local_id {
+        runtime_ids.insert(id);
+    }
+    let mut guild_by_id: HashMap<u32, String> = HashMap::new();
+    if !guilds.is_empty() {
+        for p in &packets {
+            if p.opcode != 34 {
+                continue;
+            }
+            let Some((4, payload)) = cmd34_payload(&buf, p) else {
+                continue;
+            };
+            parse_cmd4_guilds(payload, &runtime_ids, &guilds, &mut guild_by_id);
+        }
+    }
+
+    let Some(res) = result else {
+        let teams = start_teams
+            .map(|(a, b)| vec![a, b])
+            .unwrap_or_else(|| vec![String::new(), String::new()]);
+        let mut participants: Vec<String> = op92.values().cloned().collect();
+        participants.sort();
+        participants.dedup();
+        return Some(ArenaMatch {
+            session: session.to_string(),
+            session_path: session_path.to_string(),
+            stream,
+            status: "unfinished".into(),
+            teams,
+            winner: 0,
+            local_team: 0,
+            score: vec![0, 0],
+            deaths: vec![0, 0],
+            team_rating: vec![0, 0],
+            team_rating_delta: vec![0, 0],
+            team_games: vec![0, 0],
+            team_damage: vec![0, 0],
+            participants: Vec::new(),
+            damage: Vec::new(),
+            hits: 0,
+            local_out: None,
+            local_in: None,
+            note: format!(
+                "Бой начат, но пакета итогов 446 нет. В стартовом списке: {}.",
+                participants.join(", ")
+            ),
+        });
+    };
+
+    let hdr = res.hdr;
+    let team1 = res.teams[0].clone();
+    let team2 = res.teams[1].clone();
+    let winner = if (1..=2).contains(&hdr[0]) {
+        hdr[0] as u8
+    } else {
+        0
+    };
+    let team_damage = [hdr[3] as u64, hdr[1] as u64];
+    let team_rating = [hdr[5] as i64, hdr[6] as i64];
+    let team_rating_delta = [hdr[7] as i32, hdr[8] as i32];
+    let team_games = [hdr[9], hdr[10]];
+
+    // Сопоставляем записи итога с ID арены по никам.
+    let mut by_name: HashMap<String, Vec<u32>> = HashMap::new();
+    for (eid, base) in &op92 {
+        by_name.entry(base.clone()).or_default().push(*eid);
+    }
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut eid_of: Vec<Option<u32>> = vec![None; res.records.len()];
+    for (i, rec) in res.records.iter().enumerate() {
+        let mut found = None;
+        if let Some(list) = by_name.get(&rec.name) {
+            if let Some(&eid) = list.iter().find(|e| !used.contains(e)) {
+                found = Some(eid);
+            }
+        }
+        if found.is_none() {
+            for (base, list) in &by_name {
+                if base.starts_with(&rec.name) || rec.name.starts_with(base) {
+                    if let Some(&eid) = list.iter().find(|e| !used.contains(e)) {
+                        found = Some(eid);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(eid) = found {
+            used.insert(eid);
+            eid_of[i] = Some(eid);
+        }
+    }
+
+    let mut local_idx: Option<usize> = None;
+    let unmatched: Vec<usize> = (0..res.records.len())
+        .filter(|&i| eid_of[i].is_none())
+        .collect();
+    if unmatched.len() == 1 {
+        local_idx = Some(unmatched[0]);
+    } else if !my_nick.trim().is_empty() {
+        let need = my_nick.trim().trim_start_matches('#');
+        let hits: Vec<usize> = unmatched
+            .iter()
+            .copied()
+            .filter(|&i| res.records[i].name.trim_start_matches('#') == need)
+            .collect();
+        if hits.len() == 1 {
+            local_idx = Some(hits[0]);
+        }
+    }
+    if let (Some(li), Some(lid)) = (local_idx, local_id) {
+        if eid_of[li].is_none() {
+            eid_of[li] = Some(lid);
+            used.insert(lid);
+        }
+    }
+
+    let eid2part: HashMap<u32, usize> = eid_of
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.map(|id| (id, i)))
+        .collect();
+
+    // Урон из маркеров этого потока.
+    let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
+    let mut rec_out = vec![0u64; res.records.len()];
+    let mut rec_in = vec![0u64; res.records.len()];
+    let mut hits_total = 0u32;
+    for h in damage::extract(&buf, &packets) {
+        let Some(a) = h.attacker else { continue };
+        let Some(&ai) = eid2part.get(&a) else { continue };
+        let Some(&ti) = eid2part.get(&h.target) else { continue };
+        if res.records[ai].side == res.records[ti].side {
+            continue;
+        }
+        let dmg = h.damage as u64;
+        let e = matrix.entry((ai, ti)).or_insert((0, 0));
+        e.0 = e.0.saturating_add(dmg);
+        e.1 = e.1.saturating_add(1);
+        rec_out[ai] = rec_out[ai].saturating_add(dmg);
+        rec_in[ti] = rec_in[ti].saturating_add(dmg);
+        hits_total = hits_total.saturating_add(1);
+    }
+
+    let mut side_out = [0u64; 3];
+    for (i, rec) in res.records.iter().enumerate() {
+        side_out[rec.side as usize] = side_out[rec.side as usize].saturating_add(rec_out[i]);
+    }
+    let mut local_out = None;
+    let mut local_in = None;
+    let mut local_team = 0u8;
+    if let Some(li) = local_idx {
+        let ls = res.records[li].side;
+        local_team = ls;
+        let os = if ls == 1 { 2 } else { 1 };
+        local_out = Some(team_damage[(ls - 1) as usize].saturating_sub(side_out[ls as usize]));
+        local_in = Some(team_damage[(os - 1) as usize].saturating_sub(side_out[os as usize]));
+    }
+
+    let mut score = [0u32; 2];
+    let mut deaths = [0u32; 2];
+    for rec in &res.records {
+        let s = (rec.side - 1) as usize;
+        score[s] = score[s].saturating_add(rec.kills);
+        deaths[s] = deaths[s].saturating_add(rec.deaths);
+    }
+
+    let participants: Vec<ArenaPlayer> = res
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, rec)| {
+            let is_local = local_idx == Some(i);
+            let eid = eid_of[i];
+            let clan = eid
+                .and_then(|id| guild_by_id.get(&id).cloned())
+                .unwrap_or_default();
+            ArenaPlayer {
+                side: rec.side,
+                name: rec.name.clone(),
+                class: class_name(rec.class_id),
+                clan,
+                kills: rec.kills,
+                deaths: rec.deaths,
+                rating: rec.rating,
+                wins: rec.wins,
+                games: rec.games,
+                damage_out: if is_local {
+                    local_out.unwrap_or(0)
+                } else {
+                    rec_out[i]
+                },
+                damage_in: if is_local {
+                    local_in.unwrap_or(0)
+                } else {
+                    rec_in[i]
+                },
+                local: is_local,
+            }
+        })
+        .collect();
+
+    let mut damage_vec: Vec<ArenaDamage> = matrix
+        .into_iter()
+        .filter(|(_, (d, _))| *d > 0)
+        .map(|((attacker, target), (dmg, hits))| ArenaDamage {
+            attacker,
+            target,
+            damage: dmg,
+            hits,
+        })
+        .collect();
+    damage_vec.sort_by(|a, b| {
+        b.damage
+            .cmp(&a.damage)
+            .then(a.attacker.cmp(&b.attacker))
+            .then(a.target.cmp(&b.target))
+    });
+
+    let battle_started = start_teams.is_some();
+    let no_fight = team_damage[0] == 0 && team_damage[1] == 0 && hits_total == 0;
+    let mut note = String::new();
+    if !battle_started {
+        note.push_str("Пакет старта 442 не встретился. ");
+    }
+    if no_fight {
+        note.push_str("Бой без урона: соперник не появился/вышел, засчитана техническая победа. ");
+    }
+    if local_idx.is_some() && !no_fight {
+        note.push_str("Сервер не присылает наблюдателю его собственные удары: урон наблюдателя и урон по нему показаны итогом из пакета 446, в матрице — только удары между остальными игроками.");
+    } else if local_idx.is_none() && !no_fight {
+        note.push_str("Наблюдатель не сопоставлен с записью итога: в матрице только записанные удары между остальными игроками.");
+    }
+
+    Some(ArenaMatch {
+        session: session.to_string(),
+        session_path: session_path.to_string(),
+        stream,
+        status: "finished".into(),
+        teams: vec![team1, team2],
+        winner,
+        local_team,
+        score: score.to_vec(),
+        deaths: deaths.to_vec(),
+        team_rating: team_rating.to_vec(),
+        team_rating_delta: team_rating_delta.to_vec(),
+        team_games: team_games.to_vec(),
+        team_damage: team_damage.to_vec(),
+        participants,
+        damage: damage_vec,
+        hits: hits_total,
+        local_out,
+        local_in,
+        note: note.trim().to_string(),
+    })
+}
+
+fn session_local_nick(dir: &Path) -> Option<String> {
+    for rel in ["таблицы/role_faction.csv", "таблицы/role_clan.csv"] {
+        let Ok(text) = std::fs::read_to_string(dir.join(rel)) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        let Some(hdr) = lines.next() else { continue };
+        let Some(idx) = hdr
+            .trim_start_matches('\u{feff}')
+            .split(';')
+            .position(|x| x.trim() == "Никнейм")
+        else {
+            continue;
+        };
+        for line in lines {
+            if let Some(nick) = line.split(';').nth(idx) {
+                let nick = nick.trim();
+                if !nick.is_empty() {
+                    return Some(nick.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn session_dirs() -> Vec<PathBuf> {
+    let mut dirs = crate::recording_folders();
+    let excluded = crate::paths::excluded_recordings();
+    dirs.retain(|d| !excluded.contains(&d.display().to_string()));
+    dirs
+}
+
+/// Все бои Арены Авроры из расшифрованных записей.
+pub fn build_report() -> ArenaReport {
+    let my_nick = crate::settings::Settings::load().my_nick;
+    let mut dirs = session_dirs();
+    // Свежие записи сверху (по времени изменения папки).
+    dirs.sort_by(|a, b| {
+        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+        mb.cmp(&ma)
+    });
+    let mut matches: Vec<ArenaMatch> = Vec::new();
+    let mut used_sessions = HashSet::new();
+    for dir in dirs {
+        let streams_dir = dir.join("расшифровка");
+        let Ok(rd) = std::fs::read_dir(&streams_dir) else {
+            continue;
+        };
+        let mut streams: Vec<u32> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix("s2c_").and_then(|s| s.strip_suffix(".bin")) {
+                if rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        streams.push(n);
+                    }
+                }
+            }
+        }
+        streams.sort_unstable();
+        let session = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let session_path = dir.display().to_string();
+        let local_hint = session_local_nick(&dir)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| my_nick.clone());
+        let mut found_in_session = false;
+        for stream in streams {
+            let path = streams_dir.join(format!("s2c_{stream}.bin"));
+            if let Some(m) =
+                analyze_stream(&path, &session, &session_path, stream, &local_hint)
+            {
+                matches.push(m);
+                found_in_session = true;
+            }
+        }
+        if found_in_session {
+            used_sessions.insert(session);
+        }
+    }
+    ArenaReport {
+        matches,
+        sessions: used_sessions.len(),
+        note: "Бои Арены Авроры разбираются из потоков записей: команды и итоги — из пакетов 442/446, гильдии — из списка появления игроков арены, урон — из маркеров урона соответствующего потока.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_team_suffix() {
+        assert_eq!(strip_arena_suffix("Спутник_diona[3]").as_deref(), Some("Спутник_diona"));
+        assert_eq!(strip_arena_suffix("MORRI$ON[2]").as_deref(), Some("MORRI$ON"));
+        assert_eq!(strip_arena_suffix("NoSuffix"), None);
+        assert_eq!(strip_arena_suffix("Bad[]"), None);
+    }
+
+    #[test]
+    fn fnv_header_and_names() {
+        let mut data = vec![0u8; 0x7c + 68];
+        // winner = 2; team1 damage (hdr3) = 884281; team2 damage (hdr1) = 3850142
+        data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        data[4..8].copy_from_slice(&3850142u32.to_le_bytes());
+        data[12..16].copy_from_slice(&884281u32.to_le_bytes());
+        data[20..24].copy_from_slice(&15680u32.to_le_bytes());
+        data[24..28].copy_from_slice(&21865u32.to_le_bytes());
+        data[44..48].copy_from_slice(&1u32.to_le_bytes());
+        data[48..52].copy_from_slice(&0u32.to_le_bytes());
+        for (want, rng) in [("Не_Ойкай", 0x34..0x58), ("Лесоповал", 0x58..0x7c)] {
+            for (i, ch) in want.encode_utf16().enumerate() {
+                let p = rng.start + i * 2;
+                data[p..p + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+        }
+        // одна запись игрока: класс Лучник (6), рейтинг 2098, 93/172, 1/3
+        let rec = 0x7c;
+        data[rec..rec + 4].copy_from_slice(&6u32.to_le_bytes());
+        data[rec + 4..rec + 8].copy_from_slice(&2098u32.to_le_bytes());
+        data[rec + 8..rec + 12].copy_from_slice(&93u32.to_le_bytes());
+        data[rec + 12..rec + 16].copy_from_slice(&172u32.to_le_bytes());
+        data[rec + 16..rec + 20].copy_from_slice(&1u32.to_le_bytes());
+        data[rec + 20..rec + 24].copy_from_slice(&3u32.to_le_bytes());
+        for (i, ch) in "#Дреднайт".encode_utf16().enumerate() {
+            let p = rec + 28 + i * 2;
+            data[p..p + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        let r = parse_446(&data).unwrap();
+        assert_eq!(r.hdr[0], 2);
+        assert_eq!(r.teams[0], "Не_Ойкай");
+        assert_eq!(r.teams[1], "Лесоповал");
+        assert_eq!(r.records.len(), 1);
+        assert_eq!(r.records[0].name, "#Дреднайт");
+        assert_eq!(r.records[0].deaths, 3);
+    }
+}
