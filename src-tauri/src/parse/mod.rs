@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.9";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.10";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -93,6 +93,37 @@ fn known_opcode(op: u32) -> bool {
             | 30503
             | 30504
     )
+}
+
+/// Наблюдатель обычного мира и признак арены.
+///
+/// В `92` (появление сущности) поле `[4..8]` — ID локального персонажа
+/// (big-endian). У арены вместо него временный ID, а команды 442/446
+/// однозначно говорят, что поток арены: там урон наблюдателя разбирает
+/// отдельный модуль `arena`.
+fn observer_context(s2c: &[u8], packets: &[frame::Pkt]) -> (bool, u32) {
+    let mut observer = 0u32;
+    let mut arena = false;
+    for p in packets {
+        if p.opcode == 34 {
+            let Some(body) = s2c.get(p.body..p.body + p.len) else {
+                continue;
+            };
+            if let Some((plen, pos)) = pwcap::protocol::read_cuint(body, 0) {
+                let plen = plen as usize;
+                if plen >= 2 && pos + plen <= body.len() {
+                    let cmd = u16::from_le_bytes([body[pos], body[pos + 1]]);
+                    if cmd == 442 || cmd == 446 {
+                        arena = true;
+                    }
+                }
+            }
+        } else if p.opcode == 92 && p.depth == 0 && p.len >= 18 && observer == 0 {
+            let body = &s2c[p.body..p.body + p.len];
+            observer = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+        }
+    }
+    (arena, observer)
 }
 
 fn coverage_of(scan: &frame::Scan, packets: &[frame::Pkt]) -> Coverage {
@@ -521,7 +552,16 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
 
     let mut tables = tables::extract(&s2c_packets, &s2c);
     let chat_lines = chat::extract(&s2c, &s2c_packets);
-    let damage_hits = damage::extract(&s2c, &s2c_packets);
+    let (is_arena, observer_id) = observer_context(&s2c, &s2c_packets);
+    let mut damage_hits = damage::extract(&s2c, &s2c_packets);
+    if !is_arena && observer_id != 0 {
+        damage_hits.extend(damage::extract_observer(
+            &s2c,
+            &s2c_packets,
+            observer_id,
+        ));
+        damage_hits.sort_by_key(|h| h.offset);
+    }
     let death_events = deaths::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
     let structure_points = structures::extract(&s2c, &s2c_packets);

@@ -110,6 +110,76 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
     out
 }
 
+fn cmd34_payload<'a>(body: &'a [u8]) -> Option<(u16, &'a [u8])> {
+    let (plen, pos) = pwcap::protocol::read_cuint(body, 0)?;
+    let plen = plen as usize;
+    if plen < 2 || pos.checked_add(plen)? > body.len() {
+        return None;
+    }
+    let payload = &body[pos..pos + plen];
+    Some((u16::from_le_bytes([payload[0], payload[1]]), &payload[2..]))
+}
+
+/// Урон, который сервер присылает только наблюдателю:
+/// `cmd 142` — наблюдатель бил цель (`target, skill, damage`),
+/// `cmd 144` — цель била наблюдателя (`attacker, skill, damage`).
+///
+/// Возвращает обычные `Hit`: для 142 атакующий — наблюдатель, для 144 цель —
+/// наблюдатель; `direction` = 0/1, `packet` = 142/144.
+pub fn extract_observer(s2c: &[u8], packets: &[Pkt], observer: u32) -> Vec<Hit> {
+    if observer == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for p in packets {
+        if p.opcode != 34 || p.len < 6 {
+            continue;
+        }
+        let Some(body) = s2c.get(p.body..p.body + p.len) else {
+            continue;
+        };
+        let Some((cmd, data)) = cmd34_payload(body) else {
+            continue;
+        };
+        if cmd != 142 && cmd != 144 {
+            continue;
+        }
+        if data.len() < 12 {
+            continue;
+        }
+        let other = read_u32(data, 0);
+        let skill = read_u32(data, 4);
+        let damage = read_u32(data, 8);
+        if other == 0 || damage == 0 {
+            continue;
+        }
+        let (attacker, target, direction) = if cmd == 142 {
+            (observer, other, 0)
+        } else {
+            (other, observer, 1)
+        };
+        if attacker == 0 || target == 0 {
+            continue;
+        }
+        out.push(Hit {
+            offset: p.offset,
+            time: p.ts,
+            attacker: Some(attacker),
+            target,
+            packet_target: target,
+            skill,
+            damage,
+            flag: 0,
+            extra: 0,
+            variant: 0,
+            direction,
+            packet: cmd as u32,
+        });
+    }
+    out.sort_by_key(|h| h.offset);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +193,48 @@ mod tests {
         b.extend_from_slice(&100000u32.to_le_bytes());
         let h = extract(&b, &[]);
         assert!(h.is_empty(), "без пакета маркер не считается");
+    }
+
+    fn observer_packet(cmd: u16, other: u32, skill: u32, damage: u32) -> (Vec<u8>, Pkt) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&cmd.to_le_bytes());
+        payload.extend_from_slice(&other.to_le_bytes());
+        payload.extend_from_slice(&skill.to_le_bytes());
+        payload.extend_from_slice(&damage.to_le_bytes());
+        let mut body = Vec::new();
+        pwcap::protocol::write_cuint(payload.len() as u32, &mut body);
+        body.extend_from_slice(&payload);
+        let len = body.len();
+        (
+            body,
+            Pkt {
+                offset: 0,
+                opcode: 34,
+                body: 0,
+                len,
+                ts: Some(1.5),
+                depth: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn observer_commands_142_144() {
+        let (buf, pkt) = observer_packet(142, 207, 7933, 1500);
+        let h = extract_observer(&buf, &[pkt], 500);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].attacker, Some(500));
+        assert_eq!(h[0].target, 207);
+        assert_eq!(h[0].damage, 1500);
+        assert_eq!(h[0].direction, 0);
+
+        let (buf, pkt) = observer_packet(144, 207, 5009, 250);
+        let h = extract_observer(&buf, &[pkt], 500);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].attacker, Some(207));
+        assert_eq!(h[0].target, 500);
+        assert_eq!(h[0].skill, 5009);
+        assert_eq!(h[0].damage, 250);
+        assert_eq!(h[0].direction, 1);
     }
 }
