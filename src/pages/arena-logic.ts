@@ -72,6 +72,14 @@ export function gearLabel(kind: GearKind | null): string {
   return "";
 }
 
+/** Бой начался вне обычного окна Арены 19:00–23:30 МСК. */
+export function outsideArenaWindow(ts?: number | null): boolean {
+  if (!ts) return false;
+  const d = mskDate(ts);
+  const minutes = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return minutes < 19 * 60 || minutes > 23 * 60 + 30;
+}
+
 /** Начало недели Арены — среда (МСК), ключ `ГГГГ-ММ-ДД`. */
 export function weekStartWed(ts: number): string {
   const d = mskDate(ts);

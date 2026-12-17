@@ -330,9 +330,20 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     const allowed = share.views?.length ? share.views : [share.view ?? "gvg_map"];
     views = views.filter(([id]) => allowed.includes(id));
   }
+  const viewPrefKey = opts?.gvgOnly ? "pwan:view:gvg" : "pwan:view:main";
+  const savedView = share ? null : prefGet(viewPrefKey);
+  const restoredView =
+    savedView && views.some(([id]) => id === savedView) ? (savedView as ViewId) : undefined;
   let initialView: ViewId =
     (share?.view && VIEWS.some(([id]) => id === share.view) ? (share.view as ViewId) : undefined) ??
+    restoredView ??
     (opts?.gvgOnly ? "gvg" : "summary");
+  const savedFilter = share ? null : prefGet("pwan:recfilter");
+  const initialRecFilter: State["recFilter"] =
+    savedFilter === "mine" || savedFilter === "incoming" ? savedFilter : "all";
+  const savedWeek = share ? null : prefGet("pwan:recweek");
+  const initialRecWeek =
+    savedWeek && recs.some((r) => weekStartOf(r.started ?? 0) === savedWeek) ? savedWeek : undefined;
   return {
     html: `
       <div class="title-row"><h1>${opts?.gvgOnly ? "ГВГ" : "Разборы"}</h1><span class="sub">${
@@ -383,17 +394,22 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
             ? undefined
             : loadMapStructPos(),
         mapOnlyDeaths: prefGet("pwmap:deathsonly") === "1",
-        recFilter: "all",
         mapNickSize: Number(prefGet("pwmap:nick") ?? 11) || 11,
         mapTrail: prefGet("pwmap:trail") ?? "",
         mapSpeed: Number(prefGet("pwmap:speed") ?? 8) || 8,
         mapDeathsHide: prefGet("pwmap:deathhide") !== "0",
         mapDeaths: prefGet("pwmap:deaths") !== "0",
+        recFilter: initialRecFilter,
+        recQuery: share ? undefined : (prefGet("pwan:recquery") || undefined),
+        recWeek: initialRecWeek,
       };
       const draw = async () => {
         const cur = state.recs[state.rec];
         // Вкладки без данных у выбранной записи не показываем.
-        if (!state.eventMode && cur && !viewAvailable(cur, state.view)) state.view = "summary";
+        if (!state.eventMode && cur && !viewAvailable(cur, state.view)) {
+          state.view = "summary";
+          if (!share) prefSet(viewPrefKey, state.view);
+        }
         root.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => {
           const v = b.dataset.view as ViewId;
           b.style.display = !state.eventMode && cur && !viewAvailable(cur, v) ? "none" : "";
@@ -684,6 +700,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         const rf = t.closest<HTMLElement>("[data-recfilter]");
         if (rf) {
           state.recFilter = rf.dataset.recfilter as State["recFilter"];
+          if (!share) prefSet("pwan:recfilter", state.recFilter);
           const vis = visibleRecs(state);
           if (!vis.some((x) => x.i === state.rec)) state.rec = -1;
           state.gvgPick = undefined;
@@ -886,6 +903,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         const tab = t.closest<HTMLElement>("[data-view]");
         if (tab) {
           state.view = tab.dataset.view as ViewId;
+          if (!share) prefSet(viewPrefKey, state.view);
           state.row = undefined;
           state.eventsRows = undefined;
           state.anomaliesRows = undefined;
@@ -1191,6 +1209,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         const rq = (e.target as HTMLElement).closest<HTMLInputElement>("[data-rec-query]");
         if (rq) {
           state.recQuery = rq.value;
+          if (!share) prefSet("pwan:recquery", rq.value);
           state.rec = -1;
           state.gvgPick = undefined;
           dropGvgCaches(state);
@@ -1200,6 +1219,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         const rw = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-rec-week]");
         if (rw) {
           state.recWeek = rw.value || undefined;
+          if (!share) prefSet("pwan:recweek", rw.value);
           state.rec = -1;
           state.gvgPick = undefined;
           dropGvgCaches(state);

@@ -5,6 +5,7 @@ import {
   filterArenaMatches,
   gearKind,
   matchPeriodKind,
+  outsideArenaWindow,
   teamSide,
   teamSummary,
   weekStartWed,
@@ -45,6 +46,14 @@ describe("arena-logic: шмот и недели", () => {
     expect(gearKind(msk(2026, 12, 21))).toBe("own");   // понедельник
     expect(gearKind(msk(2026, 12, 22))).toBe("equal"); // вторник
     expect(gearKind(null)).toBeNull();
+  });
+
+  it("помечает бои вне окна 19:00–23:30 МСК", () => {
+    expect(outsideArenaWindow(msk(2026, 12, 16, 18, 59))).toBe(true);
+    expect(outsideArenaWindow(msk(2026, 12, 16, 19, 0))).toBe(false);
+    expect(outsideArenaWindow(msk(2026, 12, 16, 23, 30))).toBe(false);
+    expect(outsideArenaWindow(msk(2026, 12, 16, 23, 31))).toBe(true);
+    expect(outsideArenaWindow(null)).toBe(false);
   });
 
   it("неделя наград считается со среды", () => {

@@ -10,6 +10,7 @@ import {
   filterArenaMatches,
   gearKind,
   gearLabel,
+  outsideArenaWindow,
   periodBreakdown,
   teamSummary,
   uniqueCharacters,
@@ -348,6 +349,7 @@ function matchHead(m: ArenaMatch, mi: number, withButtons: boolean): string {
   const gear = gearKind(m.started_at);
   const chips = [
     date ? `<span class="chip">${esc(date)} МСК</span>` : "",
+    outsideArenaWindow(m.started_at) ? `<span class="chip warn">вне окна 19:00–23:30</span>` : "",
     gear ? `<span class="chip">${gearLabel(gear)}</span>` : "",
     `<span class="chip">${esc(m.session)} · поток ${m.stream}</span>`,
     resultChip(m),
