@@ -1,6 +1,6 @@
 /** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы и урон. */
 import { arenaReport } from "../api";
-import type { ArenaMatch, ArenaPlayer, ArenaReport, PageResult } from "../types";
+import type { ArenaMatch, ArenaObserverDamage, ArenaPlayer, ArenaReport, PageResult } from "../types";
 import { esc, num } from "../util";
 
 function deltaText(v: number): string {
@@ -76,8 +76,46 @@ function matrixHtml(m: ArenaMatch): string {
       <thead><tr><th>Атакующий ↓ / цель →</th>${head}</tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    <div class="muted arena-matrix-note">Только записанные в этом потоке удары между игроками. Урон наблюдателя и урон по наблюдателю сервер ему не присылает — их итог показан в таблице участников (из пакета итогов 446).</div>
+    <div class="muted arena-matrix-note">Только записанные в этом потоке удары между остальными игроками (маркеры урона). Урон наблюдателя и по наблюдателю — в блоках 142/144 выше и итогом из пакета 446.</div>
   </details>`;
+}
+
+function observerPanel(title: string, rows: ArenaObserverDamage[]): string {
+  const total = rows.reduce((s, r) => s + r.damage, 0);
+  const hits = rows.reduce((s, r) => s + r.hits, 0);
+  if (!rows.length) return "";
+  const tr = rows.map((r) => {
+    const skills = r.skills
+      .map((s) => `#${s.skill} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`)
+      .join(", ");
+    return `<tr>
+      <td class="nm">${esc(r.name)}${r.idx == null ? ` <span class="tag">юнит</span>` : ""}</td>
+      <td class="num">${num(r.damage)}</td>
+      <td>${r.hits}</td>
+      <td class="cl">${esc(skills)}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="arena-part">
+    <div class="arena-part-hd"><b>${esc(title)}</b> <span class="muted">— ${num(total)} · ${hits} уд.</span></div>
+    <div class="arena-scroll"><table class="gvg-table arena-table">
+      <thead><tr><th>Игрок</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
+      <tbody>${tr}</tbody>
+    </table></div>
+  </div>`;
+}
+
+function obsPanels(m: ArenaMatch): string {
+  const out = m.observer_out ?? [];
+  const inc = m.observer_in ?? [];
+  if (!out.length && !inc.length) return "";
+  return `<div class="arena-obs">
+    <div class="arena-obs-title">Урон наблюдателя — по целям и навыкам</div>
+    <div class="arena-parts">
+      ${observerPanel("Наблюдатель бил по целям (пакет 142)", out)}
+      ${observerPanel("По наблюдателю били (пакет 144)", inc)}
+    </div>
+    <div class="muted arena-matrix-note">Команды 142/144 дают разбивку по целям/атакующим и навыкам. Их сумма может немного отличаться от итога 446 (часть ударов, например автоатаки, в эти команды не входит); в таблице участников показан итог 446.</div>
+  </div>`;
 }
 
 function matchCard(m: ArenaMatch): string {
@@ -118,6 +156,7 @@ function matchCard(m: ArenaMatch): string {
       ${noFight ? `<div class="chip warn arena-noFight">бой без урона — соперник не появился / вышел</div>` : ""}
       <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
       ${localNote}
+      ${obsPanels(m)}
       ${matrixHtml(m)}
       ${note}
     </div>

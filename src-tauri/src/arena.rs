@@ -58,7 +58,29 @@ pub struct ArenaMatch {
     pub local_out: Option<u64>,
     /// Урон по наблюдателю от игроков (восстановлен из итога команды).
     pub local_in: Option<u64>,
+    /// Урон наблюдателя по целям и навыкам из команды 142.
+    pub observer_out: Vec<ArenaObserverDamage>,
+    /// Урон по наблюдателю от атакующих и навыков из команды 144.
+    pub observer_in: Vec<ArenaObserverDamage>,
     pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaSkillDamage {
+    pub skill: u32,
+    pub damage: u64,
+    pub hits: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaObserverDamage {
+    /// ID цели (для 142) или атакующего (для 144).
+    pub id: u32,
+    pub name: String,
+    pub idx: Option<usize>,
+    pub damage: u64,
+    pub hits: u32,
+    pub skills: Vec<ArenaSkillDamage>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -373,6 +395,8 @@ fn analyze_stream(
     let mut guilds: HashMap<u32, String> = HashMap::new();
     let mut start_teams: Option<(String, String)> = None;
     let mut result: Option<RawResult> = None;
+    let mut obs_out_raw: Vec<(u32, u32, u32)> = Vec::new();
+    let mut obs_in_raw: Vec<(u32, u32, u32)> = Vec::new();
 
     for p in &packets {
         if p.opcode == 92 && p.depth == 0 && p.len >= 18 {
@@ -405,6 +429,26 @@ fn analyze_stream(
                 446 => {
                     if let Some(r) = parse_446(data) {
                         result = Some(r);
+                    }
+                }
+                // 142: урон наблюдателя по цели — target, skill, damage, ...
+                142 if data.len() >= 12 => {
+                    if let (Some(id), Some(skill), Some(dmg)) =
+                        (le32(data, 0), le32(data, 4), le32(data, 8))
+                    {
+                        if dmg > 0 {
+                            obs_out_raw.push((id, skill, dmg));
+                        }
+                    }
+                }
+                // 144: урон по наблюдателю — attacker, skill, damage, ...
+                144 if data.len() >= 12 => {
+                    if let (Some(id), Some(skill), Some(dmg)) =
+                        (le32(data, 0), le32(data, 4), le32(data, 8))
+                    {
+                        if dmg > 0 {
+                            obs_in_raw.push((id, skill, dmg));
+                        }
                     }
                 }
                 _ => {}
@@ -460,6 +504,8 @@ fn analyze_stream(
             hits: 0,
             local_out: None,
             local_in: None,
+            observer_out: Vec::new(),
+            observer_in: Vec::new(),
             note: format!(
                 "Бой начат, но пакета итогов 446 нет. В стартовом списке: {}.",
                 participants.join(", ")
@@ -619,6 +665,9 @@ fn analyze_stream(
         })
         .collect();
 
+    let observer_out = build_observer_details(&obs_out_raw, &eid2part, &participants);
+    let observer_in = build_observer_details(&obs_in_raw, &eid2part, &participants);
+
     let mut damage_vec: Vec<ArenaDamage> = matrix
         .into_iter()
         .filter(|(_, (d, _))| *d > 0)
@@ -670,8 +719,54 @@ fn analyze_stream(
         hits: hits_total,
         local_out,
         local_in,
+        observer_out,
+        observer_in,
         note: note.trim().to_string(),
     })
+}
+
+fn build_observer_details(
+    rows: &[(u32, u32, u32)],
+    eid2part: &HashMap<u32, usize>,
+    participants: &[ArenaPlayer],
+) -> Vec<ArenaObserverDamage> {
+    let mut by: HashMap<u32, (u64, u64, HashMap<u32, (u64, u32)>)> = HashMap::new();
+    for &(id, skill, dmg) in rows {
+        let e = by.entry(id).or_default();
+        e.0 = e.0.saturating_add(dmg as u64);
+        e.1 = e.1.saturating_add(1);
+        let s = e.2.entry(skill).or_insert((0, 0));
+        s.0 = s.0.saturating_add(dmg as u64);
+        s.1 = s.1.saturating_add(1);
+    }
+    let mut out: Vec<ArenaObserverDamage> = by
+        .into_iter()
+        .map(|(id, (damage, hits, skills))| {
+            let idx = eid2part.get(&id).copied();
+            let name = idx
+                .and_then(|i| participants.get(i).map(|p| p.name.clone()))
+                .unwrap_or_else(|| format!("#{id}"));
+            let mut sk: Vec<ArenaSkillDamage> = skills
+                .into_iter()
+                .map(|(skill, (damage, hits))| ArenaSkillDamage {
+                    skill,
+                    damage,
+                    hits: hits as u32,
+                })
+                .collect();
+            sk.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
+            ArenaObserverDamage {
+                id,
+                name,
+                idx,
+                damage,
+                hits: hits as u32,
+                skills: sk,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.id.cmp(&b.id)));
+    out
 }
 
 fn session_local_nick(dir: &Path) -> Option<String> {

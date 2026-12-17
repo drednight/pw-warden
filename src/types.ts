@@ -294,6 +294,21 @@ export interface ArenaDamage {
   hits: number;
 }
 
+export interface ArenaSkillDamage {
+  skill: number;
+  damage: number;
+  hits: number;
+}
+
+export interface ArenaObserverDamage {
+  id: number;
+  name: string;
+  idx: number | null;
+  damage: number;
+  hits: number;
+  skills: ArenaSkillDamage[];
+}
+
 export interface ArenaMatch {
   session: string;
   session_path: string;
@@ -313,6 +328,8 @@ export interface ArenaMatch {
   hits: number;
   local_out: number | null;
   local_in: number | null;
+  observer_out: ArenaObserverDamage[];
+  observer_in: ArenaObserverDamage[];
   note: string;
 }
 
