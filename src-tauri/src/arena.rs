@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::parse::{casts, damage};
+use crate::parse::{casts, damage, heals, spawns};
 use crate::parse::frame::{PacketTimes, Pkt};
 
 const CLASSES: [&str; 17] = [
@@ -56,8 +56,10 @@ pub struct ArenaMatch {
     pub damage: Vec<ArenaDamage>,
     /// Урон призывов и питомцев (не входящих в состав участников).
     pub summon_damage: Vec<ArenaSummonDamage>,
-    /// Применения навыков лечения (без суммы лечения).
+    /// Применения навыков лечения (из команды 85).
     pub heal_casts: Vec<ArenaHealCast>,
+    /// Числовое лечение (из команды 602): сумма по каждому срабатыванию.
+    pub heal_events: Vec<ArenaHealEvent>,
     /// Применения навыков призыва.
     pub summon_casts: Vec<ArenaSummonCast>,
     /// Всего записанных ударов по игрокам (без нулевого урона).
@@ -130,6 +132,18 @@ pub struct ArenaHealCast {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ArenaHealEvent {
+    pub t: Option<f64>,
+    pub caster: Option<usize>,
+    pub caster_name: String,
+    pub target: Option<usize>,
+    pub target_name: String,
+    pub skill: u32,
+    pub name: String,
+    pub amount: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ArenaSummonCast {
     pub t: Option<f64>,
     pub caster: Option<usize>,
@@ -142,7 +156,10 @@ pub struct ArenaSummonCast {
 #[derive(Clone, Debug, Serialize)]
 pub struct ArenaSummonDamage {
     pub id: u32,
-    /// Сторона владельца призыва (определена по цели удара).
+    /// Владелец призыва, если его пакет появления (команда 16) есть в потоке.
+    pub owner: Option<usize>,
+    pub owner_name: String,
+    /// Сторона владельца призыва; для существ без владельца — по цели удара.
     pub side: u8,
     pub damage: u64,
     pub hits: u32,
@@ -161,9 +178,10 @@ pub struct ArenaPlayer {
     pub rating: u32,
     pub wins: u32,
     pub games: u32,
-    /// Урон по игрокам: для остальных — записанный в логе, для наблюдателя — итог из 446.
+    /// Урон по игрокам: для остальных — записанный в логе (включая призывы с
+    /// известным владельцем), для наблюдателя — итог из 446.
     pub damage_out: u64,
-    /// Полученный урон от игроков: для остальных — записанный в логе, для наблюдателя — из 446.
+    /// Полученный урон: для остальных — записанный в логе, для наблюдателя — из 446.
     pub damage_in: u64,
     pub local: bool,
 }
@@ -451,19 +469,6 @@ fn relative_time(ts: Option<f64>, start: Option<f64>) -> Option<f64> {
     Some((ts? - start?).max(0.0))
 }
 
-/// Навыки лечения из справочника `skillstr` (сетевые ID).
-fn is_heal_skill(skill: u32) -> bool {
-    matches!(
-        skill,
-        15 | 16 | 44 | 113 | 114 | 115 | 116 | 122 | 192 | 307 | 329 | 330 | 462 | 542 | 543
-            | 544 | 545 | 546 | 547 | 552 | 553 | 554 | 555 | 568 | 569 | 650 | 651 | 664
-            | 1027 | 1087 | 1094 | 1135 | 1248 | 1249 | 1276 | 1277 | 1381 | 1393 | 1394
-            | 1498 | 1632 | 1633 | 1766 | 1920 | 2223 | 3213 | 3261 | 3356 | 3357 | 3358
-            | 3359 | 3546 | 3552 | 4052 | 4053 | 4054 | 4055 | 4056 | 4057 | 4076 | 4077
-            | 4078 | 4079 | 4080 | 4081 | 6292 | 7453 | 7875 | 7876
-    )
-}
-
 /// Тип призыва по навыку применения (сетевые ID).
 fn summon_cast_kind(skill: u32) -> Option<&'static str> {
     Some(match skill {
@@ -661,6 +666,7 @@ fn analyze_stream(
             damage: Vec::new(),
             summon_damage: Vec::new(),
             heal_casts: Vec::new(),
+            heal_events: Vec::new(),
             summon_casts: Vec::new(),
             hits: 0,
             local_out: None,
@@ -750,11 +756,24 @@ fn analyze_stream(
         .filter_map(|(i, e)| e.map(|id| (id, i)))
         .collect();
 
+    // Владелец призыва из пакета появления (команда 16); урон приходит
+    // с WID без старшего бита, поэтому ключ — wid & 0x7FFF_FFFF.
+    let mut spawn_owner: HashMap<u32, u32> = HashMap::new();
+    for s in spawns::extract(&buf, &packets) {
+        spawn_owner.entry(s.wid & 0x7FFF_FFFF).or_insert(s.owner);
+    }
+    let entity_part = |wid: u32| -> Option<usize> {
+        eid2part.get(&wid).copied().or_else(|| {
+            let owner = spawn_owner.get(&(wid & 0x7FFF_FFFF))?;
+            eid2part.get(owner).copied()
+        })
+    };
+
     let mut heal_casts: Vec<ArenaHealCast> = Vec::new();
     let mut summon_casts: Vec<ArenaSummonCast> = Vec::new();
     for c in casts::extract(&buf, &packets) {
-        let caster = eid2part.get(&c.caster).copied();
-        let target = eid2part.get(&c.target).copied();
+        let caster = entity_part(c.caster);
+        let target = entity_part(c.target);
         let caster_name = caster
             .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
             .unwrap_or_else(|| format!("#{}", c.caster));
@@ -773,7 +792,7 @@ fn analyze_stream(
                 kind: kind.to_string(),
             });
         }
-        if is_heal_skill(c.skill) {
+        if heals::is_heal_skill(c.skill) {
             heal_casts.push(ArenaHealCast {
                 t,
                 caster,
@@ -784,6 +803,28 @@ fn analyze_stream(
                 name,
             });
         }
+    }
+
+    let mut heal_events: Vec<ArenaHealEvent> = Vec::new();
+    for h in heals::extract(&buf, &packets) {
+        let caster = entity_part(h.source);
+        let target = entity_part(h.target);
+        let caster_name = caster
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", h.source));
+        let target_name = target
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", h.target));
+        heal_events.push(ArenaHealEvent {
+            t: relative_time(h.time, started_abs),
+            caster,
+            caster_name,
+            target,
+            target_name,
+            skill: h.skill,
+            name: skill_label(h.skill, skill_names),
+            amount: h.amount as u64,
+        });
     }
 
     let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)
@@ -846,8 +887,16 @@ fn analyze_stream(
     let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
     let mut pair_skills: HashMap<(usize, usize), HashMap<u32, (u64, u32)>> = HashMap::new();
     let mut pair_events: HashMap<(usize, usize), Vec<ArenaHit>> = HashMap::new();
-    let mut summon_agg: HashMap<u32, (u8, u64, u32, HashMap<u32, (u64, u32)>, Vec<ArenaHit>)> =
-        HashMap::new();
+    struct SummonAgg {
+        owner: Option<usize>,
+        owner_name: String,
+        side: u8,
+        damage: u64,
+        hits: u32,
+        skills: HashMap<u32, (u64, u32)>,
+        events: Vec<ArenaHit>,
+    }
+    let mut summon_agg: HashMap<u32, SummonAgg> = HashMap::new();
     let mut rec_out = vec![0u64; res.records.len()];
     let mut rec_in = vec![0u64; res.records.len()];
     let mut hits_total = 0u32;
@@ -856,28 +905,68 @@ fn analyze_stream(
         let Some(&ti) = eid2part.get(&h.target) else { continue };
         let Some(&ai) = eid2part.get(&a) else {
             // Атакующий не игрок, а призыв/питомец: сохраняем его урон отдельно,
-            // чтобы не терять удары мечей стража, фантомов и растений.
+            // а владельца берём из пакета появления (команда 16).
             if !crate::gvg::is_nonplayer(a) {
                 continue;
             }
+            let owner = spawn_owner
+                .get(&(a & 0x7FFF_FFFF))
+                .and_then(|w| eid2part.get(w).copied());
             let target_side = res.records[ti].side;
-            let summon_side = if target_side == 1 { 2 } else { 1 };
+            if let Some(oi) = owner {
+                if res.records[oi].side == target_side {
+                    continue;
+                }
+            }
+            let summon_side = owner
+                .map(|i| res.records[i].side)
+                .unwrap_or(if target_side == 1 { 2 } else { 1 });
             let dmg = h.damage as u64;
-            let e = summon_agg
-                .entry(a)
-                .or_insert_with(|| (summon_side, 0, 0, HashMap::new(), Vec::new()));
-            e.0 = summon_side;
-            e.1 = e.1.saturating_add(dmg);
-            e.2 = e.2.saturating_add(1);
-            let se = e.3.entry(h.skill).or_insert((0, 0));
+            let owner_name = owner
+                .map(|i| res.records[i].name.clone())
+                .unwrap_or_default();
+            let e = summon_agg.entry(a).or_insert_with(|| SummonAgg {
+                owner,
+                owner_name: owner_name.clone(),
+                side: summon_side,
+                damage: 0,
+                hits: 0,
+                skills: HashMap::new(),
+                events: Vec::new(),
+            });
+            e.owner = owner;
+            e.owner_name = owner_name;
+            e.side = summon_side;
+            e.damage = e.damage.saturating_add(dmg);
+            e.hits = e.hits.saturating_add(1);
+            let se = e.skills.entry(h.skill).or_insert((0, 0));
             se.0 = se.0.saturating_add(dmg);
             se.1 = se.1.saturating_add(1);
-            e.4.push(ArenaHit {
+            e.events.push(ArenaHit {
                 t: relative_time(h.time, started_abs),
                 skill: h.skill,
                 name: skill_label(h.skill, skill_names),
                 damage: h.damage,
             });
+            // Урон призыва засчитываем владельцу, чтобы таблицы игроков и
+            // матрица учитывали его как урон игрока.
+            if let Some(oi) = owner {
+                let e = matrix.entry((oi, ti)).or_insert((0, 0));
+                e.0 = e.0.saturating_add(dmg);
+                e.1 = e.1.saturating_add(1);
+                let se = pair_skills.entry((oi, ti)).or_default().entry(h.skill).or_insert((0, 0));
+                se.0 = se.0.saturating_add(dmg);
+                se.1 = se.1.saturating_add(1);
+                pair_events.entry((oi, ti)).or_default().push(ArenaHit {
+                    t: relative_time(h.time, started_abs),
+                    skill: h.skill,
+                    name: skill_label(h.skill, skill_names),
+                    damage: h.damage,
+                });
+                rec_out[oi] = rec_out[oi].saturating_add(dmg);
+                rec_in[ti] = rec_in[ti].saturating_add(dmg);
+                hits_total = hits_total.saturating_add(1);
+            }
             continue;
         };
         if res.records[ai].side == res.records[ti].side {
@@ -903,8 +992,9 @@ fn analyze_stream(
 
     let mut summon_damage: Vec<ArenaSummonDamage> = summon_agg
         .into_iter()
-        .map(|(id, (side, damage, hits, skills, mut events))| {
-            let mut sk: Vec<ArenaSkillDamage> = skills
+        .map(|(id, agg)| {
+            let mut sk: Vec<ArenaSkillDamage> = agg
+                .skills
                 .into_iter()
                 .map(|(skill, (damage, n))| ArenaSkillDamage {
                     skill,
@@ -914,12 +1004,15 @@ fn analyze_stream(
                 })
                 .collect();
             sk.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
+            let mut events = agg.events;
             sort_hits(&mut events);
             ArenaSummonDamage {
                 id,
-                side,
-                damage,
-                hits,
+                owner: agg.owner,
+                owner_name: agg.owner_name,
+                side: agg.side,
+                damage: agg.damage,
+                hits: agg.hits,
                 skills: sk,
                 events,
             }
@@ -1109,6 +1202,7 @@ fn analyze_stream(
         damage: damage_vec,
         summon_damage,
         heal_casts,
+        heal_events,
         summon_casts,
         hits: hits_total,
         local_out,
@@ -1295,7 +1389,7 @@ fn arena_richness(m: &ArenaMatch) -> usize {
         .filter(|r| r.idx.is_none())
         .map(|r| r.events.len())
         .sum();
-    events + extra
+    events + extra + m.heal_events.len() + m.summon_casts.len()
 }
 
 /// Склеить одинаковые бои из разных записей: считать один раз, оставить более
@@ -1531,6 +1625,7 @@ mod tests {
             damage,
             summon_damage: Vec::new(),
             heal_casts: Vec::new(),
+            heal_events: Vec::new(),
             summon_casts: Vec::new(),
             hits: hits as u32,
             local_out: Some(0),

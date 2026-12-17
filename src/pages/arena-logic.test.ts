@@ -35,7 +35,7 @@ function match(over: Partial<ArenaMatch> = {}): ArenaMatch {
     session: "s", session_path: "p", stream: 1, status: "finished",
     teams: ["Моя", "Чужая"], winner: 1, local_team: 1,
     score: [0, 0], deaths: [0, 0], death_events: [], team_rating: [0, 0], team_rating_delta: [0, 0],
-    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], summon_damage: [], heal_casts: [], summon_casts: [], hits: 0,
+    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], summon_damage: [], heal_casts: [], heal_events: [], summon_casts: [], hits: 0,
     local_out: null, local_in: null, observer_out: [], observer_in: [],
     started_at: msk(2026, 12, 16, 20), duration: 300, merged_sessions: [], note: "", ...over,
   };
@@ -62,7 +62,7 @@ describe("arena-logic: шмот и недели", () => {
   });
 
   it("определяет тип призыва по навыкам", () => {
-    const base: ArenaSummonDamage = { id: 1, side: 1, damage: 100, hits: 2, skills: [], events: [] };
+    const base: ArenaSummonDamage = { id: 1, owner: null, owner_name: "", side: 1, damage: 100, hits: 2, skills: [], events: [] };
     expect(summonKindName({ ...base, skills: [{ skill: 1879, name: "Удар демона", damage: 50, hits: 1 }] })).toContain("Дух меча");
     expect(summonKindName({ ...base, skills: [{ skill: 1524, name: "Стремительная птица", damage: 50, hits: 1 }] })).toContain("Фантом");
     expect(summonKindName({ ...base, skills: [{ skill: 3278, name: "Бог пустоты", damage: 50, hits: 1 }] })).toContain("Бог пустоты");
@@ -207,6 +207,8 @@ describe("arena-logic: шмот и недели", () => {
     m1.summon_damage = [
       {
         id: 123,
+        owner: 0,
+        owner_name: "Герой",
         side: 1,
         damage: 500,
         hits: 3,
@@ -216,6 +218,9 @@ describe("arena-logic: шмот и недели", () => {
     ];
     m1.heal_casts = [
       { t: 10, caster: 0, caster_name: "Герой", target: 1, target_name: "Враг", skill: 113, name: "Молитва о ясности" },
+    ];
+    m1.heal_events = [
+      { t: 10, caster: 0, caster_name: "Герой", target: 1, target_name: "Враг", skill: 113, name: "Молитва о ясности", amount: 1500 },
     ];
     m1.summon_casts = [
       { t: 20, caster: 0, caster_name: "Герой", skill: 1870, name: "Зов меча", kind: "Дух меча (Страж)" },
@@ -231,8 +236,8 @@ describe("arena-logic: шмот и недели", () => {
     expect(csv).toContain("ПРИЗЫВЫ (ПРИМЕНЕНИЯ)");
     expect(csv).toContain("Альфа;2;1;1;1;3;3;1300;1990;2");
     expect(csv).toContain("Свой шмот;Равный шмот");
-    expect(csv).toContain("Дух меча (Страж);500;3");
-    expect(csv).toContain("Молитва о ясности;1;1");
+    expect(csv).toContain("Альфа;Герой;Дух меча (Страж);500;3");
+    expect(csv).toContain("Молитва о ясности;1500;1;1;1");
     expect(csv).toContain("Дух меча (Страж);Зов меча;1");
   });
 
@@ -240,6 +245,8 @@ describe("arena-logic: шмот и недели", () => {
     expect(skillKindTag(1879, "Удар демона")).toBe("призыв");
     expect(skillKindTag(796, "Похищение энергии")).toBe("питомец");
     expect(skillKindTag(113, "Молитва о ясности")).toBe("лечение");
+    expect(skillKindTag(4054)).toBe("лечение");
+    expect(skillKindTag(3556)).toBe("лечение");
     expect(skillKindTag(12345, "Обычный удар")).toBe("");
   });
 });

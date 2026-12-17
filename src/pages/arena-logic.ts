@@ -94,10 +94,14 @@ export function summonKindName(s: ArenaSummonDamage): string {
 }
 
 const HEAL_SKILL_IDS = new Set([
-  15, 16, 44, 113, 114, 115, 116, 122, 192, 307, 329, 330, 462, 542, 543, 544, 545, 546, 547,
-  552, 553, 554, 555, 568, 569, 650, 651, 664, 1027, 1094, 1135, 1248, 1249, 1276, 1277, 1381,
-  1393, 1394, 1498, 2223, 3213, 3356, 3357, 3358, 3359, 3546, 3552, 4052, 4053, 4054, 4055,
-  4056, 4057, 4076, 4077, 4078, 4079, 4080, 4081, 6292, 7453, 7875, 7876,
+  15, 16, 44, 113, 114, 115, 116, 122, 192, 231, 258, 307, 329, 330, 366, 370, 462, 463,
+  542, 543, 544, 545, 546, 547, 552, 553, 554, 555, 568, 569, 650, 651, 664, 1027, 1087, 1094,
+  1135, 1197, 1248, 1249, 1276, 1277, 1381, 1393, 1394, 1498, 1632, 1633, 1714, 1766, 1813,
+  1920, 2223, 3213, 3240,
+  3261, 3356, 3357, 3358, 3359, 3363, 3538, 3546, 3548, 3550, 3552, 3553, 3555, 3556, 3559,
+  3562, 3830, 4052, 4053, 4054, 4055, 4056, 4057, 4076, 4077, 4078, 4079, 4080, 4081, 5002,
+  5125, 5192, 5194, 5402, 5432, 5463, 6292, 6294, 6518, 6642, 7453, 7559, 7560, 7561, 7562,
+  7563, 7564, 7589, 7590, 7591, 7592, 7593, 7594, 7622, 7623, 7875, 7876, 8253, 8493,
 ]);
 const PET_SKILL_IDS = new Set([
   687, 748, 749, 750, 751, 752, 753, 757, 795, 796, 797, 798, 799, 802, 1560, 2079,
@@ -559,6 +563,7 @@ export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: 
       summons.push([
         date,
         m.teams[s.side - 1] ?? `Команда ${s.side}`,
+        s.owner_name || "—",
         summonKindName(s),
         s.damage,
         s.hits,
@@ -569,7 +574,7 @@ export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: 
   if (summons.length) {
     lines.push("");
     lines.push("ПРИЗЫВЫ");
-    lines.push(csvLine(["Дата и время МСК", "Команда", "Призыв", "Урон", "Удары", "Навыки"]));
+    lines.push(csvLine(["Дата и время МСК", "Команда", "Владелец", "Призыв", "Урон", "Удары", "Навыки"]));
     for (const row of summons) lines.push(csvLine(row));
   }
 
@@ -578,16 +583,32 @@ export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: 
   for (const m of matches) {
     if (m.status !== "finished") continue;
     const date = m.started_at ? mskTime(m.started_at) : "";
-    const healBy = new Map<string, { caster: string; skill: string; count: number; targets: Set<string> }>();
-    for (const h of m.heal_casts ?? []) {
-      const key = `${h.caster_name}\u0001${h.skill}`;
-      const e = healBy.get(key) ?? { caster: h.caster_name, skill: h.name, count: 0, targets: new Set<string>() };
-      e.count += 1;
+    const healBy = new Map<
+      string,
+      { caster: string; skill: string; amount: number; events: number; casts: number; targets: Set<string> }
+    >();
+    const healEntry = (caster: string, skillId: number, name: string) => {
+      const key = `${caster}\u0001${skillId}`;
+      let e = healBy.get(key);
+      if (!e) {
+        e = { caster, skill: name, amount: 0, events: 0, casts: 0, targets: new Set<string>() };
+        healBy.set(key, e);
+      }
+      return e;
+    };
+    for (const h of m.heal_events ?? []) {
+      const e = healEntry(h.caster_name, h.skill, h.name);
+      e.amount += h.amount;
+      e.events += 1;
       e.targets.add(h.target_name || `#${h.target ?? 0}`);
-      healBy.set(key, e);
+    }
+    for (const h of m.heal_casts ?? []) {
+      const e = healEntry(h.caster_name, h.skill, h.name);
+      e.casts += 1;
+      e.targets.add(h.target_name || `#${h.target ?? 0}`);
     }
     for (const h of healBy.values()) {
-      heals.push([date, h.caster, h.skill, h.count, h.targets.size]);
+      heals.push([date, h.caster, h.skill, h.amount, h.events, h.casts, h.targets.size]);
     }
     const sumBy = new Map<string, { caster: string; kind: string; skill: string; count: number }>();
     for (const s of m.summon_casts ?? []) {
@@ -603,7 +624,7 @@ export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: 
   if (heals.length) {
     lines.push("");
     lines.push("ЛЕЧЕНИЕ");
-    lines.push(csvLine(["Дата и время МСК", "Игрок", "Навык", "Применений", "Целей"]));
+    lines.push(csvLine(["Дата и время МСК", "Игрок", "Навык", "Сумма лечения", "Событий (602)", "Применений (85)", "Целей"]));
     for (const row of heals) lines.push(csvLine(row));
   }
   if (summonCasts.length) {

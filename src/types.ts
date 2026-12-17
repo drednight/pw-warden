@@ -331,7 +331,10 @@ export interface ArenaObserverDamage {
 
 export interface ArenaSummonDamage {
   id: number;
-  /** Сторона владельца призыва (определена по цели удара). */
+  /** Владелец призыва, если его пакет появления есть в потоке. */
+  owner: number | null;
+  owner_name: string;
+  /** Сторона владельца призыва; для существ без владельца — по цели удара. */
   side: number;
   damage: number;
   hits: number;
@@ -347,6 +350,17 @@ export interface ArenaHealCast {
   target_name: string;
   skill: number;
   name: string;
+}
+
+export interface ArenaHealEvent {
+  t: number | null;
+  caster: number | null;
+  caster_name: string;
+  target: number | null;
+  target_name: string;
+  skill: number;
+  name: string;
+  amount: number;
 }
 
 export interface ArenaSummonCast {
@@ -377,6 +391,7 @@ export interface ArenaMatch {
   damage: ArenaDamage[];
   summon_damage: ArenaSummonDamage[];
   heal_casts: ArenaHealCast[];
+  heal_events: ArenaHealEvent[];
   summon_casts: ArenaSummonCast[];
   hits: number;
   local_out: number | null;

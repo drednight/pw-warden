@@ -7,8 +7,10 @@ pub mod casts;
 pub mod chat;
 pub mod damage;
 pub mod deaths;
+pub mod heals;
 pub mod frame;
 pub mod positions;
+pub mod spawns;
 pub mod structures;
 pub mod tables;
 

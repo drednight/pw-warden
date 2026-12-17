@@ -1,6 +1,6 @@
 /** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы, урон и разбивка. */
 import { arenaPdf, arenaReport, saveTextFile } from "../api";
-import type { ArenaDeath, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaObserverDamage, PageResult } from "../types";
+import type { ArenaDeath, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaSummonDamage, ArenaObserverDamage, PageResult } from "../types";
 import { esc, mskTime, num } from "../util";
 import {
   DEFAULT_ARENA_CONFIG,
@@ -121,7 +121,7 @@ function resultChip(m: ArenaMatch): string {
   return `<span class="chip warn">не определено</span>`;
 }
 
-function playerRow(p: ArenaPlayer, idx: number): string {
+function playerRow(p: ArenaPlayer, idx: number, healOut = 0): string {
   return `<tr class="${p.local ? "arena-local" : ""} arena-pick" data-arena-pick="${idx}" style="cursor:pointer" title="Нажмите, чтобы увидеть урон по целям и навыкам">
     <td class="nm">${esc(p.name)}${p.local ? ` <span class="tag">вы</span>` : ""}</td>
     <td class="cl">${esc(p.clan || "—")}</td>
@@ -129,8 +129,9 @@ function playerRow(p: ArenaPlayer, idx: number): string {
     <td>${p.kills} / ${p.deaths}</td>
     <td class="num">${num(p.rating)}</td>
     <td>${num(p.wins)} / ${num(p.games)}</td>
-    <td class="num" title="${p.local ? "Итог из пакета результата: сервер не присылает наблюдателю собственные удары" : "Записанный в логе урон по игрокам; без ударов по наблюдателю"}">${num(p.damage_out)}</td>
-    <td class="num" title="${p.local ? "Итог из пакета результата по наблюдателю" : "Записанный в логе полученный урон; без урона от наблюдателя"}">${num(p.damage_in)}</td>
+    <td class="num" title="${p.local ? "Итог из пакета результата по наблюдателю" : "Записанный в логе урон по игрокам, включая урон призывов с известным владельцем"}">${num(p.damage_out)}</td>
+    <td class="num" title="${p.local ? "Итог из пакета результата по наблюдателю" : "Записанный в логе полученный урон, включая урон призывов"}">${num(p.damage_in)}</td>
+    <td class="num" title="Сумма восстановленного здоровья из команды 602 (включая тики и срабатывания)">${healOut ? num(healOut) : "—"}</td>
   </tr>`;
 }
 
@@ -138,15 +139,19 @@ function teamPanel(m: ArenaMatch, side: number): string {
   const players = m.participants
     .map((p, i) => ({ p, i }))
     .filter((x) => x.p.side === side);
+  const healOut = new Map<number, number>();
+  for (const h of m.heal_events ?? []) {
+    if (h.caster != null) healOut.set(h.caster, (healOut.get(h.caster) ?? 0) + h.amount);
+  }
   const name = m.teams[side - 1] ?? `Команда ${side}`;
   const won = m.status === "finished" && m.winner === side;
   return `<div class="arena-part">
     <div class="arena-part-hd"><b>${esc(name)}</b>${won ? ` <span class="tag">победа</span>` : ""}</div>
     <div class="arena-scroll"><table class="gvg-table arena-table">
       <thead><tr>
-        <th>Игрок</th><th>Клан</th><th>Класс</th><th>У / С</th><th>Рейтинг</th><th>Поб. / Бои</th><th>Урон</th><th>Получено</th>
+        <th>Игрок</th><th>Клан</th><th>Класс</th><th>У / С</th><th>Рейтинг</th><th>Поб. / Бои</th><th>Урон</th><th>Получено</th><th>Лечение</th>
       </tr></thead>
-      <tbody>${players.length ? players.map((x) => playerRow(x.p, x.i)).join("") : `<tr><td colspan="8" class="muted">нет участников</td></tr>`}</tbody>
+      <tbody>${players.length ? players.map((x) => playerRow(x.p, x.i, healOut.get(x.i) ?? 0)).join("") : `<tr><td colspan="9" class="muted">нет участников</td></tr>`}</tbody>
     </table></div>
   </div>`;
 }
@@ -171,8 +176,8 @@ function matrixHtml(m: ArenaMatch, forExport = false): string {
     })
     .join("");
   const note = forExport
-    ? "Удары между игроками — из маркеров потока; строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446)."
-    : "Вся собранная информация по урону: удары между игроками — из маркеров потока, строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446). Нажмите на игрока в верхней таблице, чтобы увидеть его урон по целям и навыкам.";
+    ? "Удары между игроками (включая урон призывов с известным владельцем) — из маркеров потока; строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446)."
+    : "Вся собранная информация по урону: удары между игроками и призывов (засчитаны владельцу) — из маркеров потока, строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446). Нажмите на игрока в верхней таблице, чтобы увидеть его урон по целям и навыкам.";
   return `<details class="arena-details" open>
     <summary>Урон игроков друг по другу · связей ${m.damage.length}</summary>
     <div class="arena-matrix-wrap"><table class="arena-matrix">
@@ -330,7 +335,11 @@ function summonSummaryHtml(m: ArenaMatch): string {
       .join(", ");
     return `${num(summonTotal(m, side))} <span class="muted">(${details})</span>`;
   };
-  return `<div class="arena-localnote arena-summonnote">Урон призывов и питомцев: <b>${esc(m.teams[0] || "Команда 1")}</b> — ${part(1)}; <b>${esc(m.teams[1] || "Команда 2")}</b> — ${part(2)}.</div>`;
+  return `<div class="arena-localnote arena-summonnote">Урон призывов и питомцев (учтён у владельца, а без владельца — по стороне): <b>${esc(m.teams[0] || "Команда 1")}</b> — ${part(1)}; <b>${esc(m.teams[1] || "Команда 2")}</b> — ${part(2)}.</div>`;
+}
+
+function ownerCell(s: ArenaSummonDamage): string {
+  return s.owner_name ? esc(s.owner_name) : `<span class="muted">не определён</span>`;
 }
 
 function summonDetailsHtml(m: ArenaMatch): string {
@@ -340,6 +349,7 @@ function summonDetailsHtml(m: ArenaMatch): string {
     .map(
       (s) => `<tr>
         <td class="nm">${esc(m.teams[s.side - 1] || `Команда ${s.side}`)}</td>
+        <td class="nm">${ownerCell(s)}</td>
         <td class="nm">${esc(summonKindName(s))} <span class="muted">#${s.id}</span></td>
         <td class="num">${num(s.damage)}</td>
         <td>${s.hits}</td>
@@ -349,28 +359,47 @@ function summonDetailsHtml(m: ArenaMatch): string {
     .join("");
   return `<details class="arena-details"><summary>Урон призывов по существам · ${list.length}</summary>
     <div class="arena-scroll"><table class="gvg-table arena-table">
-      <thead><tr><th>Сторона</th><th>Призыв</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
+      <thead><tr><th>Сторона</th><th>Владелец</th><th>Призыв</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    <div class="muted arena-matrix-note">Урон существ вне состава игроков (мечи/призраки стража, фантомы, растения, питомцы). Сторона определена по цели удара.</div>
+    <div class="muted arena-matrix-note">Владелец призыва берётся из пакета появления существа (команда 16); его урон уже входит в урон игрока и матрицу. Если пакета появления в записи нет, сторона определяется по цели удара.</div>
   </details>`;
 }
 
 function castSummaryHtml(m: ArenaMatch, open = false): string {
   const heals = m.heal_casts ?? [];
+  const healEvents = m.heal_events ?? [];
   const summons = m.summon_casts ?? [];
-  if (!heals.length && !summons.length) return "";
-  const healMap = new Map<string, { caster: string; skill: string; count: number; targets: Set<string> }>();
-  for (const h of heals) {
-    const key = `${h.caster_name}\u0001${h.skill}`;
-    const e = healMap.get(key) ?? { caster: h.caster_name, skill: h.name, count: 0, targets: new Set<string>() };
-    e.count += 1;
+  if (!heals.length && !healEvents.length && !summons.length) return "";
+  const healMap = new Map<
+    string,
+    { caster: string; skill: string; amount: number; events: number; casts: number; targets: Set<string> }
+  >();
+  const healEntry = (caster: string, skillId: number, name: string) => {
+    const key = `${caster}\u0001${skillId}`;
+    let e = healMap.get(key);
+    if (!e) {
+      e = { caster, skill: name, amount: 0, events: 0, casts: 0, targets: new Set<string>() };
+      healMap.set(key, e);
+    }
+    return e;
+  };
+  for (const h of healEvents) {
+    const e = healEntry(h.caster_name, h.skill, h.name);
+    e.amount += h.amount;
+    e.events += 1;
     e.targets.add(h.target_name || `#${h.target ?? 0}`);
-    healMap.set(key, e);
+  }
+  for (const h of heals) {
+    const e = healEntry(h.caster_name, h.skill, h.name);
+    e.casts += 1;
+    e.targets.add(h.target_name || `#${h.target ?? 0}`);
   }
   const healRows = [...healMap.values()].sort(
-    (a, b) => b.count - a.count || a.caster.localeCompare(b.caster, "ru") || a.skill.localeCompare(b.skill, "ru"),
+    (a, b) => b.amount - a.amount || b.events - a.events || b.casts - a.casts
+      || a.caster.localeCompare(b.caster, "ru") || a.skill.localeCompare(b.skill, "ru"),
   );
+  const totalHeal = healRows.reduce((sum, r) => sum + r.amount, 0);
   const summonMap = new Map<string, { caster: string; kind: string; skill: string; count: number }>();
   for (const s of summons) {
     const key = `${s.caster_name}\u0001${s.skill}`;
@@ -382,10 +411,10 @@ function castSummaryHtml(m: ArenaMatch, open = false): string {
     (a, b) => b.count - a.count || a.caster.localeCompare(b.caster, "ru"),
   );
   const healHtml = healRows.length
-    ? `<div class="arena-part-hd"><b>Лечение</b> <span class="muted">— сумма лечения в записи не передаётся, только применения</span></div>
+    ? `<div class="arena-part-hd"><b>Лечение</b> <span class="muted">— сумма ${num(totalHeal)} · срабатываний ${healEvents.length} · применений ${heals.length}</span></div>
       <div class="arena-scroll"><table class="gvg-table arena-table">
-        <thead><tr><th>Игрок</th><th>Навык</th><th>Применений</th><th>Целей</th></tr></thead>
-        <tbody>${healRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.count}</td><td class="num">${r.targets.size}</td></tr>`).join("")}</tbody>
+        <thead><tr><th>Игрок</th><th>Навык</th><th>Сумма лечения</th><th>Событий</th><th>Применений</th><th>Целей</th></tr></thead>
+        <tbody>${healRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.amount ? num(r.amount) : "—"}</td><td class="num">${r.events || "—"}</td><td class="num">${r.casts || "—"}</td><td class="num">${r.targets.size}</td></tr>`).join("")}</tbody>
       </table></div>`
     : "";
   const summonHtml = summonRows.length
@@ -395,10 +424,10 @@ function castSummaryHtml(m: ArenaMatch, open = false): string {
         <tbody>${summonRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.kind)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.count}</td></tr>`).join("")}</tbody>
       </table></div>`
     : "";
-  return `<details class="arena-details"${open ? " open" : ""}><summary>Лечение и призывы (применения)${heals.length ? ` · лечение ${heals.length}` : ""}${summons.length ? ` · призывы ${summons.length}` : ""}</summary>
+  return `<details class="arena-details"${open ? " open" : ""}><summary>Лечение и призывы${totalHeal ? ` · лечение ${num(totalHeal)}` : ""}${heals.length ? ` · применений ${heals.length}` : ""}${summons.length ? ` · призывы ${summons.length}` : ""}</summary>
     ${healHtml}
     ${summonHtml}
-    <div class="muted arena-matrix-note">Применения взяты из маркера навыка 22 12 11 55 00. Для лечения величина не передаётся в записи; сумма лечения появится только после разбора отдельного пакета.</div>
+    <div class="muted arena-matrix-note">Сумма лечения — из команды 602 (фактические срабатывания, включая тики и щиты); применения — из команды 85. В команде 602 есть и другие эффекты, поэтому учтены только известные лечащие навыки.</div>
   </details>`;
 }
 
@@ -845,6 +874,7 @@ function exportSummonHtml(m: ArenaMatch): string {
     .map(
       (s) => `<tr>
         <td class="nm">${esc(m.teams[s.side - 1] || `Команда ${s.side}`)}</td>
+        <td class="nm">${ownerCell(s)}</td>
         <td class="nm">${esc(summonKindName(s))} <span class="muted">#${s.id}</span></td>
         <td class="num">${num(s.damage)}</td>
         <td>${s.hits}</td>
@@ -855,7 +885,7 @@ function exportSummonHtml(m: ArenaMatch): string {
   return `<div class="arena-export-extra-summon">
     <div class="arena-export-section-title">Урон призывов и питомцев</div>
     <div class="arena-scroll"><table class="gvg-table arena-table">
-      <thead><tr><th>Сторона</th><th>Призыв</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
+      <thead><tr><th>Сторона</th><th>Владелец</th><th>Призыв</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
   </div>`;
