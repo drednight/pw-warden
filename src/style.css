@@ -398,3 +398,5 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .arena-obs-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
 .arena-obs .arena-part-hd .muted { font-weight: 400; font-size: 11px; }
 .arena-obs .arena-table td.cl { white-space: normal; max-width: 260px; }
+
+.arena-table td.nm, .arena-table tr:nth-child(-n+3) td.nm { color: var(--heading); width: auto; font-weight: 600; }
