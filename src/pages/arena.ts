@@ -110,7 +110,7 @@ function teamPanel(m: ArenaMatch, side: number): string {
   </div>`;
 }
 
-function matrixHtml(m: ArenaMatch): string {
+function matrixHtml(m: ArenaMatch, forExport = false): string {
   if (!m.damage.length) return "";
   const by = new Map<string, number>();
   for (const d of m.damage) by.set(`${d.attacker}-${d.target}`, d.damage);
@@ -129,13 +129,16 @@ function matrixHtml(m: ArenaMatch): string {
       return `<tr><td class="nm">${esc(a.name)}</td>${cells}</tr>`;
     })
     .join("");
+  const note = forExport
+    ? "Удары между игроками — из маркеров потока; строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446)."
+    : "Вся собранная информация по урону: удары между игроками — из маркеров потока, строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446). Нажмите на игрока в верхней таблице, чтобы увидеть его урон по целям и навыкам.";
   return `<details class="arena-details" open>
     <summary>Урон игроков друг по другу · связей ${m.damage.length}</summary>
     <div class="arena-matrix-wrap"><table class="arena-matrix">
       <thead><tr><th>Атакующий ↓ / цель →</th>${head}</tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    <div class="muted arena-matrix-note">Вся собранная информация по урону: удары между игроками — из маркеров потока, строка и столбец наблюдателя — из команд 142/144 (часть автоатак может не входить; итог — в таблице участников из пакета 446). Нажмите на игрока в верхней таблице, чтобы увидеть его урон по целям и навыкам.</div>
+    <div class="muted arena-matrix-note">${note}</div>
   </details>`;
 }
 
@@ -265,7 +268,7 @@ function selectedDamagePanel(m: ArenaMatch, idx: number): string {
   </div>`;
 }
 
-function matchCoreHtml(m: ArenaMatch): string {
+function matchCoreHtml(m: ArenaMatch, forExport = false): string {
   const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}`;
   if (m.status !== "finished") {
     return `<div class="arena-match-title">${title}</div>
@@ -293,9 +296,11 @@ function matchCoreHtml(m: ArenaMatch): string {
     ${noFight ? `<div class="chip warn arena-noFight">бой без урона — соперник не появился / вышел</div>` : ""}
     <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
     ${localNote}
-    <div class="muted arena-pick-hint">Нажмите на игрока в таблице выше — появится его урон по целям и навыкам; внутри детализации нажмите на цель/атакующего для времени ударов.</div>
-    <div class="arena-detail" data-arena-detail></div>
-    ${matrixHtml(m)}
+    ${forExport
+      ? ""
+      : `<div class="muted arena-pick-hint">Нажмите на игрока в таблице выше — появится его урон по целям и навыкам; внутри детализации нажмите на цель/атакующего для времени ударов.</div>
+         <div class="arena-detail" data-arena-detail></div>`}
+    ${matrixHtml(m, forExport)}
     ${note}`;
 }
 
@@ -428,10 +433,9 @@ function openMatchModal(m: ArenaMatch, mi: number, matches: ArenaMatch[]): void 
   const actions = `<button class="btn sm" data-modal-export-html>⇩ HTML</button><button class="btn sm" data-modal-export-pdf>⇩ PDF</button>`;
   const dialog = openArenaDialog(title, `<div class="arena-match arena-modal-match" data-arena-match="${mi}">${matchCoreHtml(m)}</div>`, actions);
   bindArenaClicks(dialog.body, matches);
-  const html = () => exportArenaHtml([m], matchExportTitle(m));
   const name = () => fileStem(matchExportTitle(m));
-  dialog.actions.querySelector<HTMLElement>("[data-modal-export-html]")?.addEventListener("click", () => void exportHtml(html(), name()));
-  dialog.actions.querySelector<HTMLElement>("[data-modal-export-pdf]")?.addEventListener("click", () => void exportPdf(html(), name()));
+  dialog.actions.querySelector<HTMLElement>("[data-modal-export-html]")?.addEventListener("click", () => void exportHtml(exportArenaHtml([m], matchExportTitle(m), false), name()));
+  dialog.actions.querySelector<HTMLElement>("[data-modal-export-pdf]")?.addEventListener("click", () => void exportPdf(exportArenaHtml([m], matchExportTitle(m), true), name()));
 }
 
 function openArenaConfigDialog(cfg: ArenaConfig, onSave: () => void): void {
@@ -503,61 +507,84 @@ function openArenaConfigDialog(cfg: ArenaConfig, onSave: () => void): void {
 // ---------- экспорт ----------
 
 const EXPORT_CSS = `
+@page{size:A4 landscape;margin:8mm}
 :root{--bg:#14161a;--nav:#1b1e23;--card:#22262c;--tile:#2b2f36;--border:#3a3f47;--border-strong:#525861;--accent:#6aa0f0;--accent2:#60beb4;--good:#5cc896;--warn:#f0ba62;--bad:#f05a60;--heading:#f0f2f5;--text:#d6dbe2;--muted:#9ea6b0;--faint:#78808a}
 *{box-sizing:border-box}html,body{margin:0;padding:0}
-body{background:var(--bg);color:var(--text);font:13.5px/1.45 "Segoe UI",Inter,system-ui,sans-serif;padding:20px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-h1{font-size:22px;color:var(--heading);margin:0 0 4px}
+body{background:var(--bg);color:var(--text);font:13px/1.45 "Segoe UI",Inter,system-ui,sans-serif;padding:18px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+h1{font-size:21px;color:var(--heading);margin:0 0 4px}
 .muted{color:var(--muted)}.faint{color:var(--faint)}.num{font-variant-numeric:tabular-nums}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;margin:12px 0;overflow:hidden}
-.card>.hd{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px;border-bottom:1px solid var(--border);background:var(--nav)}
-.card>.hd .t{font-weight:700;color:var(--heading);font-size:14px}
-.card>.bd{padding:10px 12px}
-.chip{display:inline-block;font-size:11px;padding:3px 8px;border-radius:20px;background:var(--tile);border:1px solid var(--border);color:var(--muted);white-space:nowrap;margin-left:4px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;margin:12px 0;overflow:visible}
+.card>.hd{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 11px;border-bottom:1px solid var(--border);background:var(--nav);break-inside:avoid}
+.card>.hd .t{font-weight:700;color:var(--heading);font-size:13.5px}
+.card>.bd{padding:9px 11px}
+.chip{display:inline-block;font-size:10.5px;padding:2px 7px;border-radius:20px;background:var(--tile);border:1px solid var(--border);color:var(--muted);white-space:nowrap;margin-left:4px}
 .chip.good{color:var(--good);border-color:rgba(92,200,150,.5)}.chip.warn{color:var(--warn);border-color:rgba(240,186,98,.5)}.chip.bad{color:var(--bad);border-color:rgba(240,90,96,.5)}
 .tag{font-size:10px;padding:2px 6px;border-radius:20px;background:rgba(106,160,240,.16);color:var(--accent)}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:10px 0}
-.tile{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
-.tile .k{font-size:11px;color:var(--muted)}.tile .v{font-size:22px;font-weight:700;color:var(--heading);margin:3px 0}.tile .s{font-size:11px;color:var(--faint)}
 .gvg-table{border-collapse:collapse;width:100%;font-size:11px}
-.gvg-table th{background:var(--nav);color:var(--accent);font-weight:600;text-align:right;padding:5px 7px;white-space:nowrap;border-bottom:1px solid var(--border)}
+.gvg-table th{background:var(--nav);color:var(--accent);font-weight:600;text-align:right;padding:4px 6px;border-bottom:1px solid var(--border);vertical-align:bottom}
 .gvg-table th:first-child,.gvg-table td.nm,.gvg-table td.cl{text-align:left}
-.gvg-table td{padding:4px 7px;text-align:right;white-space:nowrap;border-bottom:1px solid rgba(255,255,255,.05);font-variant-numeric:tabular-nums}
-.gvg-table td.cl{color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis}
-.arena-match{break-inside:avoid-page}
-.arena-summary{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:0 0 10px}
-.arena-score{font-size:24px;font-weight:800;color:var(--heading);letter-spacing:.04em}
+.gvg-table td{padding:3px 6px;text-align:right;border-bottom:1px solid rgba(255,255,255,.05);font-variant-numeric:tabular-nums;vertical-align:top}
+.gvg-table td.cl{color:var(--muted)}
+.arena-summary{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:0 0 9px;break-inside:avoid}
+.arena-score{font-size:23px;font-weight:800;color:var(--heading);letter-spacing:.04em}
 .arena-score-sub{font-size:11px;color:var(--faint)}
-.arena-teamstats{display:flex;flex-wrap:wrap;gap:6px 14px;margin-left:auto;font-size:11px;color:var(--muted)}
+.arena-teamstats{display:flex;flex-wrap:wrap;gap:5px 13px;margin-left:auto;font-size:11px;color:var(--muted)}
 .arena-teamstats b{color:var(--text)}
-.arena-parts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:10px}
-.arena-part{min-width:0;background:var(--tile);border:1px solid var(--border);border-radius:8px;overflow:hidden}
-.arena-part-hd{padding:6px 8px;font-size:12px;color:var(--heading);border-bottom:1px solid var(--border);background:var(--nav)}
+.arena-parts{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:10px;margin-bottom:8px;align-items:start}
+.arena-detail-parts{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+.arena-part{min-width:0;background:var(--tile);border:1px solid var(--border);border-radius:8px;overflow:hidden;break-inside:avoid}
+.arena-part-hd{padding:5px 8px;font-size:11.5px;color:var(--heading);border-bottom:1px solid var(--border);background:var(--nav)}
 .arena-scroll{overflow-x:auto}
 .arena-table{width:100%;font-size:11px}
 .arena-table th{background:var(--nav);color:var(--accent)}
-.arena-table td.cl{color:var(--muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.arena-table td.nm{white-space:nowrap;color:var(--heading);font-weight:600}
+.arena-table td,.arena-table th{white-space:normal;overflow-wrap:anywhere}
+.arena-table td.cl{color:var(--muted)}
+.arena-table td.nm{color:var(--heading);font-weight:600}
 .arena-table tr.arena-local td{background:rgba(106,160,240,.12)}
 .arena-table td.num{color:var(--text)}
 .arena-noFight{margin:0 0 8px}
-.arena-localnote{font-size:11px;color:var(--muted);margin:4px 0 8px}.arena-localnote b{color:var(--heading)}
+.arena-localnote{font-size:11px;color:var(--muted);margin:4px 0 7px;break-inside:avoid}
+.arena-localnote b{color:var(--heading)}
 .arena-note{font-size:11px;margin-top:6px}
 .arena-details{margin-top:8px;border-top:1px solid var(--border);padding-top:6px}
 .arena-details summary{cursor:pointer;font-size:12px;color:var(--muted)}
-.arena-matrix-wrap{overflow:auto;margin-top:8px;border:1px solid var(--border);border-radius:8px}
-.arena-matrix{border-collapse:separate;border-spacing:0;font-size:11px;width:max-content;min-width:100%}
-.arena-matrix th{background:var(--nav);color:var(--muted);font-weight:600;padding:5px 7px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);white-space:nowrap;text-align:right}
-.arena-matrix th:first-child{text-align:left}
-.arena-matrix td{padding:4px 7px;text-align:right;border-bottom:1px solid rgba(58,63,71,.45);border-right:1px solid rgba(58,63,71,.3);white-space:nowrap;font-variant-numeric:tabular-nums}
-.arena-matrix td.nm{text-align:left;color:var(--heading);font-weight:600}
+.arena-matrix-wrap{overflow-x:auto;margin-top:7px;border:1px solid var(--border);border-radius:8px}
+.arena-matrix{border-collapse:collapse;font-size:10px;width:100%;table-layout:fixed}
+.arena-matrix th{background:var(--nav);color:var(--muted);font-weight:600;padding:4px 5px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);text-align:right;vertical-align:bottom;white-space:normal;overflow-wrap:anywhere}
+.arena-matrix th:first-child{text-align:left;width:130px}
+.arena-matrix td{padding:3px 5px;text-align:right;border-bottom:1px solid rgba(58,63,71,.45);border-right:1px solid rgba(58,63,71,.3);font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere}
+.arena-matrix td.nm,.arena-matrix td:first-child{text-align:left;color:var(--heading);font-weight:600}
 .arena-matrix td.diag,.arena-matrix td.zero{color:var(--faint)}
 .arena-matrix td.has{color:var(--accent2);font-weight:600}
-.arena-matrix-note{font-size:11px;margin-top:6px}
+.arena-matrix-note{font-size:10.5px;margin-top:5px}
 .arena-export-extra{margin-top:10px;border-top:1px solid var(--border);padding-top:8px}
 .arena-export-extra details{margin:6px 0}
 .arena-export-extra summary{cursor:pointer;color:var(--muted);font-size:12px}
+.arena-export-section-title{font-size:13px;font-weight:700;color:var(--heading);margin:8px 0 6px;break-after:avoid}
+.arena-player-block{break-inside:avoid;margin:7px 0 10px}
+.arena-player-title{font-size:11px;color:var(--muted);margin-bottom:4px}
+.arena-player-title b{color:var(--heading)}
 .arena-match-title{font-weight:700;color:var(--heading);margin-bottom:6px}
-@media print{body{padding:12px}.arena-parts{grid-template-columns:1fr 1fr}}
+@media print{
+  body{padding:0}
+  .arena-match + .arena-match{break-before:page;page-break-before:always}
+  .arena-export-extra{break-before:page;page-break-before:always}
+  .card>.hd,.card>.bd{padding:6px 8px}
+  .arena-summary{margin-bottom:6px}
+  .arena-parts{grid-template-columns:1fr 1fr !important;gap:8px}
+  .arena-detail-parts{grid-template-columns:1fr 1fr !important}
+  .arena-part{break-inside:avoid;page-break-inside:avoid}
+  thead{display:table-header-group}
+  tr{break-inside:avoid;page-break-inside:avoid}
+  .arena-matrix-wrap,.arena-scroll,.arena-hit-wrap{overflow:visible !important;max-height:none !important}
+  .arena-matrix{font-size:8.5px}
+  .arena-matrix th,.arena-matrix td{padding:1px 2px}
+  .arena-matrix th:first-child,.arena-matrix td:first-child{width:104px}
+  .arena-table{font-size:9px}
+  .arena-table th,.arena-table td{padding:2px 3px}
+  .arena-localnote{margin:3px 0 5px}
+  .arena-matrix-note{font-size:9.5px;margin-top:4px}
+}
 `;
 
 function staticDamageTable(title: string, rows: DamageRow[]): string {
@@ -630,41 +657,52 @@ function exportTimelineHtml(m: ArenaMatch): string {
   </details>`;
 }
 
-function exportDetailsHtml(m: ArenaMatch): string {
+function exportDetailsHtml(m: ArenaMatch, forPdf: boolean): string {
   if (m.status !== "finished") return "";
-  const panels = m.participants
+  const blocks = m.participants
     .map((p, idx) => {
       const out = damageRows(m, idx, "out");
       const inc = damageRows(m, idx, "in");
-      return `<details><summary><b>${esc(p.name)}</b>${p.local ? " (вы)" : ""} — нанёс ${num(p.damage_out)}, получил ${num(p.damage_in)}</summary>
-        <div class="arena-parts">${staticDamageTable(`${p.name} бил по целям`, out)}${staticDamageTable(`По ${p.name} били`, inc)}</div>
-      </details>`;
+      const inner = `<div class="arena-parts arena-detail-parts">${staticDamageTable(`${p.name} бил по целям`, out)}${staticDamageTable(`По ${p.name} били`, inc)}</div>`;
+      if (forPdf) {
+        return `<div class="arena-player-block">
+          <div class="arena-player-title"><b>${esc(p.name)}</b>${p.local ? " (вы)" : ""} — нанёс ${num(p.damage_out)}, получил ${num(p.damage_in)}</div>
+          ${inner}
+        </div>`;
+      }
+      return `<details><summary><b>${esc(p.name)}</b>${p.local ? " (вы)" : ""} — нанёс ${num(p.damage_out)}, получил ${num(p.damage_in)}</summary>${inner}</details>`;
     })
     .join("");
+  if (forPdf) {
+    return `<div class="arena-export-extra">
+      <div class="arena-export-section-title">Детализация урона по игрокам (${m.participants.length})</div>
+      ${blocks}
+    </div>`;
+  }
   return `<div class="arena-export-extra">
     ${exportTimelineHtml(m)}
-    <details><summary>Детализация урона по игрокам (${m.participants.length})</summary>${panels}</details>
+    <details><summary>Детализация урона по игрокам (${m.participants.length})</summary>${blocks}</details>
   </div>`;
 }
 
-function exportMatchBlock(m: ArenaMatch, mi: number): string {
+function exportMatchBlock(m: ArenaMatch, mi: number, forPdf: boolean): string {
   const head = matchHead(m, mi, false);
   if (m.status !== "finished") {
     return `<div class="card arena-match">${head}<div class="bd"><div class="muted">${esc(m.note || "Бой начат, но итоговый пакет не записан.")}</div></div></div>`;
   }
   return `<div class="card arena-match">${head}<div class="bd">
-    ${matchCoreHtml(m).replace(/<div class="muted arena-pick-hint">[\s\S]*?<\/div>\s*<div class="arena-detail" data-arena-detail><\/div>/, "")}
-    ${exportDetailsHtml(m)}
+    ${matchCoreHtml(m, true)}
+    ${exportDetailsHtml(m, forPdf)}
   </div></div>`;
 }
 
-function exportArenaHtml(matches: ArenaMatch[], title: string): string {
+function exportArenaHtml(matches: ArenaMatch[], title: string, forPdf = false): string {
   const finished = matches.filter((m) => m.status === "finished");
   const totalDamage = finished.reduce((s, m) => s + (m.team_damage[0] ?? 0) + (m.team_damage[1] ?? 0), 0);
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title><style>${EXPORT_CSS}</style></head><body>
     <h1>${esc(title)}</h1>
     <div class="muted" style="font-size:12px">Сформировано ${esc(mskTime(Date.now() / 1000))} МСК · боёв: ${matches.length} (завершённых ${finished.length}) · суммарный урон по игрокам: ${num(totalDamage)}</div>
-    ${matches.map((m, mi) => exportMatchBlock(m, mi)).join("")}
+    ${matches.map((m, mi) => exportMatchBlock(m, mi, forPdf)).join("")}
   </body></html>`;
 }
 
@@ -952,20 +990,20 @@ export async function renderArena(): Promise<PageResult> {
         const htmlBtn = target.closest<HTMLElement>("[data-arena-export-html]");
         if (htmlBtn) {
           const m = matches[Number(htmlBtn.dataset.arenaExportHtml)];
-          if (m) void exportHtml(exportArenaHtml([m], matchExportTitle(m)), fileStem(matchExportTitle(m)));
+          if (m) void exportHtml(exportArenaHtml([m], matchExportTitle(m), false), fileStem(matchExportTitle(m)));
           return;
         }
         const pdfBtn = target.closest<HTMLElement>("[data-arena-export-pdf]");
         if (pdfBtn) {
           const m = matches[Number(pdfBtn.dataset.arenaExportPdf)];
-          if (m) void exportPdf(exportArenaHtml([m], matchExportTitle(m)), fileStem(matchExportTitle(m)));
+          if (m) void exportPdf(exportArenaHtml([m], matchExportTitle(m), true), fileStem(matchExportTitle(m)));
         }
       });
       root.querySelector("#arena-export-html")?.addEventListener("click", () => {
-        void exportHtml(exportArenaHtml(matches, "Арена — весь разбор"), "Арена — весь разбор");
+        void exportHtml(exportArenaHtml(matches, "Арена — весь разбор", false), "Арена — весь разбор");
       });
       root.querySelector("#arena-export-pdf")?.addEventListener("click", () => {
-        void exportPdf(exportArenaHtml(matches, "Арена — весь разбор"), "Арена — весь разбор");
+        void exportPdf(exportArenaHtml(matches, "Арена — весь разбор", true), "Арена — весь разбор");
       });
 
       if (!cfg.periods.some((p) => p.kind === state.period) && state.period !== "all") {
