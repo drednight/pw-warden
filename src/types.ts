@@ -189,6 +189,8 @@ export interface PlayerSummary {
   guild: string;
   damage_out: number;
   damage_in: number;
+  heal_out: number;
+  heal_in: number;
   kills: number;
   deaths: number;
   machine_seconds: number;
@@ -210,6 +212,10 @@ export interface GvgFocus {
   period?: string;
   total_in: number;
   total_out: number;
+  heal_out?: number;
+  heal_in?: number;
+  heal_hits_out?: number;
+  heal_hits_in?: number;
   kills?: number;
   deaths?: number;
   hits_in: number;

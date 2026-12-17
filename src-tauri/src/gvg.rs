@@ -2320,6 +2320,7 @@ pub fn players_many(
     let (aliases, class_fallback, _) = load_identity_fallbacks(db);
     let (session_maps, clan_map) = merged_clan_maps(db, &rows, &chars, &guilds);
     let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
+    let merged_heals = load_merged_heals(db, &rows)?;
     let info = |id: u32| -> (String, String, String) {
         let (mut nick, mut class, _) = chars.get(&id).cloned().unwrap_or_default();
         if nick.is_empty() {
@@ -2337,6 +2338,7 @@ pub fn players_many(
         .collect();
     let mut periods: BTreeSet<u32> = BTreeSet::new();
     let mut acc: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut heal_acc: HashMap<u32, (u64, u64)> = HashMap::new();
     for h in merged_hits {
         let Some(time) = h.time else { continue };
         let att = h.attacker;
@@ -2367,7 +2369,31 @@ pub fn players_many(
             acc.entry(tgt).or_default().1 += damage;
         }
     }
+    for h in merged_heals {
+        let Some(time) = h.time else { continue };
+        let healer = h.healer;
+        let tgt = h.target;
+        let amount = h.amount;
+        if !matches!(
+            clan_map.get(&healer).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) || !matches!(
+            clan_map.get(&tgt).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) {
+            continue;
+        }
+        if let Some(base) = period_base(time) {
+            periods.insert(base);
+        }
+        if !in_period(time, period) {
+            continue;
+        }
+        heal_acc.entry(healer).or_default().0 += amount;
+        heal_acc.entry(tgt).or_default().1 += amount;
+    }
     let mut ids: BTreeSet<u32> = acc.keys().copied().collect();
+    ids.extend(heal_acc.keys().copied());
     ids.extend(machines.keys().copied());
     let death_report = deaths(db, sessions, period).unwrap_or_default();
     let kills_by: HashMap<u32, u32> = death_report
@@ -2390,6 +2416,7 @@ pub fn players_many(
         }
         let (nick, class, guild) = info(id);
         let (out, inc) = acc.get(&id).copied().unwrap_or_default();
+        let (heal_out, heal_in) = heal_acc.get(&id).copied().unwrap_or_default();
         let (seconds, windows) = machines.get(&id).copied().unwrap_or_default();
         players.push(PlayerSummary {
             id,
@@ -2398,13 +2425,15 @@ pub fn players_many(
             guild,
             damage_out: out,
             damage_in: inc,
+            heal_out,
+            heal_in,
             kills: kills_by.get(&id).copied().unwrap_or(0),
             deaths: deaths_by.get(&id).copied().unwrap_or(0),
             machine_seconds: seconds,
             machine_windows: windows,
         });
     }
-    players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out));
+    players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out).then(b.heal_out.cmp(&a.heal_out)));
     Ok(PlayersReport {
         periods: periods
             .into_iter()
@@ -2412,7 +2441,7 @@ pub fn players_many(
             .collect(),
         players,
         note: format!(
-            "Объединено записей: {}. Дубли ударов из разных записей и потоков сведены; питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны.",
+            "Объединено записей: {}. Дубли ударов из разных записей и потоков сведены; питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Лечение — из команды 602, призывы-лекари привязаны к владельцу. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны.",
             sessions.len()
         ),
     })
@@ -2873,6 +2902,121 @@ struct Msg {
 /// Атакующий удара: для призыва/питомца с известным владельцем — владелец.
 fn resolved_attacker(raw: u32, owner: Option<i64>) -> u32 {
     owner.filter(|o| *o > 0).map(|o| o as u32).unwrap_or(raw)
+}
+
+/// Событие лечения из `heal_events`: источник и цель уже с учётом владельца.
+#[derive(Clone, Debug)]
+struct Heal {
+    healer: u32,
+    target: u32,
+    skill: u32,
+    amount: u64,
+    time: Option<f64>,
+    offset: i64,
+    stream: i64,
+}
+
+fn load_session_heals(conn: &rusqlite::Connection, sid: i64) -> Result<Vec<Heal>, String> {
+    let mut out = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT source,target,skill,amount,time,\"offset\",stream,source_owner,target_owner
+             FROM heal_events WHERE session_id=?1 ORDER BY time, \"offset\"",
+        )
+        .map_err(|e| e.to_string())?;
+    let it = stmt
+        .query_map(params![sid], |r| {
+            let raw_src = r.get::<_, i64>(0)? as u32;
+            let raw_tgt = r.get::<_, i64>(1)? as u32;
+            let src_owner = r.get::<_, Option<i64>>(7)?;
+            let tgt_owner = r.get::<_, Option<i64>>(8)?;
+            Ok(Heal {
+                healer: resolved_attacker(raw_src, src_owner),
+                target: resolved_attacker(raw_tgt, tgt_owner),
+                skill: r.get::<_, i64>(2)? as u32,
+                amount: r.get::<_, i64>(3)?.max(0) as u64,
+                time: r.get::<_, Option<f64>>(4)?,
+                offset: r.get::<_, i64>(5)?,
+                stream: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    for row in it.flatten() {
+        if row.healer != 0 && row.target != 0 && row.amount > 0 {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+fn dedup_stream_heals(mut heals: Vec<Heal>) -> Vec<Heal> {
+    const TOL: f64 = 2.0;
+    heals.sort_by(|a, b| {
+        a.time
+            .unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.time.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+    let mut recent: HashMap<(u32, u32, u32, u64), Vec<(f64, i64)>> = HashMap::new();
+    let mut out = Vec::with_capacity(heals.len());
+    for h in heals {
+        let Some(t) = h.time else {
+            out.push(h);
+            continue;
+        };
+        let key = (h.healer, h.target, h.skill, h.amount);
+        let entries = recent.entry(key).or_default();
+        entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+        let duplicate = entries
+            .iter()
+            .any(|(et, es)| *es != h.stream && (t - *et).abs() <= TOL);
+        if duplicate {
+            continue;
+        }
+        entries.push((t, h.stream));
+        out.push(h);
+    }
+    out
+}
+
+/// Лечение из нескольких записей без задвоений ударов/событий.
+fn load_merged_heals(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<Heal>, String> {
+    let conn = db.connection();
+    let mut seen: HashMap<(u32, u32, u32, u64), Vec<f64>> = HashMap::new();
+    let mut kept: Vec<Heal> = Vec::new();
+    for row in rows {
+        let raw = load_session_heals(&conn, row.sid)?;
+        let heals = dedup_stream_heals(raw);
+        let mut keep_this: Vec<Heal> = Vec::new();
+        for h in heals {
+            if let Some(t) = h.time {
+                let key = (h.healer, h.target, h.skill, h.amount);
+                if let Some(times) = seen.get(&key) {
+                    if times.iter().any(|et| (et - t).abs() <= 2.5) {
+                        continue;
+                    }
+                }
+            }
+            keep_this.push(h);
+        }
+        for h in &keep_this {
+            if let Some(t) = h.time {
+                seen.entry((h.healer, h.target, h.skill, h.amount))
+                    .or_default()
+                    .push(t);
+            }
+        }
+        kept.extend(keep_this);
+    }
+    kept.sort_by(|a, b| {
+        a.time
+            .unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.time.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+    Ok(kept)
 }
 
 /// ID мобов/питомцев/призывов: семейство `?7f0xxxxx` и внутрисессионные
@@ -5939,6 +6083,8 @@ pub struct PlayerSummary {
     pub guild: String,
     pub damage_out: u64,
     pub damage_in: u64,
+    pub heal_out: u64,
+    pub heal_in: u64,
     pub kills: u32,
     pub deaths: u32,
     pub machine_seconds: f64,
@@ -6018,6 +6164,7 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
         .collect();
     let mut periods: BTreeSet<u32> = BTreeSet::new();
     let mut acc: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut heal_acc: HashMap<u32, (u64, u64)> = HashMap::new();
     let mut raw_hits: Vec<Hit> = Vec::new();
     let mut stmt = conn
         .prepare(
@@ -6074,7 +6221,31 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
             acc.entry(tgt).or_default().1 += damage;
         }
     }
+    for h in dedup_stream_heals(load_session_heals(&conn, sid)?) {
+        let Some(time) = h.time else { continue };
+        let healer = h.healer;
+        let tgt = h.target;
+        let amount = h.amount;
+        if !matches!(
+            clan_map.get(&healer).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) || !matches!(
+            clan_map.get(&tgt).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) {
+            continue;
+        }
+        if let Some(base) = period_base(time) {
+            periods.insert(base);
+        }
+        if !in_period(time, period) {
+            continue;
+        }
+        heal_acc.entry(healer).or_default().0 += amount;
+        heal_acc.entry(tgt).or_default().1 += amount;
+    }
     let mut ids: BTreeSet<u32> = acc.keys().copied().collect();
+    ids.extend(heal_acc.keys().copied());
     ids.extend(machines.keys().copied());
     let death_report = deaths(db, &[session_path.to_string()], period).unwrap_or_default();
     let kills_by: HashMap<u32, u32> = death_report
@@ -6097,6 +6268,7 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
         }
         let (nick, class, guild) = info(id);
         let (out, inc) = acc.get(&id).copied().unwrap_or_default();
+        let (heal_out, heal_in) = heal_acc.get(&id).copied().unwrap_or_default();
         let (seconds, windows) = machines.get(&id).copied().unwrap_or_default();
         players.push(PlayerSummary {
             id,
@@ -6105,20 +6277,22 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
             guild,
             damage_out: out,
             damage_in: inc,
+            heal_out,
+            heal_in,
             kills: kills_by.get(&id).copied().unwrap_or(0),
             deaths: deaths_by.get(&id).copied().unwrap_or(0),
             machine_seconds: seconds,
             machine_windows: windows,
         });
     }
-    players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out));
+    players.sort_by(|a, b| b.damage_out.cmp(&a.damage_out).then(b.heal_out.cmp(&a.heal_out)));
     Ok(PlayersReport {
         periods: periods
             .into_iter()
             .map(|h| format!("{h:02}:00"))
             .collect(),
         players,
-        note: "Убийства и смерти — по PLAYER_DEAD (S2C::CMD 27); своя смерть (BE_KILLED) в лог не входит. Питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны. Время в машине — по привязке к осадной машине.".to_string(),
+        note: "Убийства и смерти — по PLAYER_DEAD (S2C::CMD 27); своя смерть (BE_KILLED) в лог не входит. Питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Лечение — из команды 602, призывы-лекари привязаны к владельцу. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны. Время в машине — по привязке к осадной машине.".to_string(),
     })
 }
 
@@ -6133,6 +6307,11 @@ pub struct GvgFocus {
     pub period: String,
     pub total_in: u64,
     pub total_out: u64,
+    /// Вылечил / получил лечения за период (команда 602).
+    pub heal_out: u64,
+    pub heal_in: u64,
+    pub heal_hits_out: u64,
+    pub heal_hits_in: u64,
     /// Сколько раз герой убил / погиб за период (по PLAYER_DEAD).
     pub kills: u32,
     pub deaths: u32,
@@ -6547,9 +6726,9 @@ pub fn focus_many(
     let mut out = GvgFocus {
         id,
         period: period.to_string(),
-        note: "Питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
+        note: "Питомцы и призывы с известным владельцем учтены в уроне и лечении владельца, без владельца исключены. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
                остальные показаны номером. Урон наблюдателя по игрокам и по нему (команды 142/144) входит в обе стороны. \
-               Время — от начала записи."
+               Лечение — из команды 602. Время — от начала записи."
             .to_string(),
         ..Default::default()
     };
@@ -6590,6 +6769,7 @@ pub fn focus_many(
         (nick, class, guild)
     };
     let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
+    let merged_heals = load_merged_heals(db, &rows)?;
     let started = gvg_base_time(&rows, &merged_hits);
     {
         let mut periods: BTreeSet<u32> = BTreeSet::new();
@@ -6686,6 +6866,35 @@ pub fn focus_many(
                     }
                 }
             }
+        }
+    }
+
+    for h in merged_heals {
+        let Some(time) = h.time else {
+            if !period.trim().is_empty() {
+                continue;
+            }
+            continue;
+        };
+        if !in_period(time, period) {
+            continue;
+        }
+        if !matches!(
+            clan_map.get(&h.healer).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) || !matches!(
+            clan_map.get(&h.target).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) {
+            continue;
+        }
+        if h.healer == id {
+            out.heal_out += h.amount;
+            out.heal_hits_out += 1;
+        }
+        if h.target == id {
+            out.heal_in += h.amount;
+            out.heal_hits_in += 1;
         }
     }
 
@@ -6959,11 +7168,13 @@ pub fn export_focus_many(
     );
     let _ = writeln!(
         md,
-        "| Урон по нему | Урон от него | Удары по нему | Удары от него | В машине |\n|---:|---:|---:|---:|---:|\n| {} | {} | {} | {} | {} |\n",
+        "| Урон по нему | Урон от него | Удары по нему | Удары от него | Вылечил | Получено лечения | В машине |\n|---:|---:|---:|---:|---:|---:|---:|\n| {} | {} | {} | {} | {} | {} | {} |\n",
         num(f.total_in),
         num(f.total_out),
         f.hits_in,
         f.hits_out,
+        num(f.heal_out),
+        num(f.heal_in),
         fmt_secs(f.machine_seconds)
     );
     let _ = writeln!(md, "## Игроки\n");
@@ -7670,6 +7881,62 @@ mod tests {
         // Без владельца удар призыва не приписывается игроку и отбрасывается.
         assert_eq!(resolved_attacker(0x27f00001, Some(20)), 20);
         assert_eq!(resolved_attacker(0x27f00001, None), 0x27f00001);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heals_are_summed_and_attributed() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-heal-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1796577430)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guilds(id,name) VALUES(5,'Eternals'),(6,'Aura')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+             (10,'Цель','Маг',5),(20,'Лекарь','Жрец',6)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
+             (10,5,'',1,''),(20,6,'',1,'')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO heal_events(session_id,\"offset\",time,source,target,skill,amount,source_owner,target_owner,stream) VALUES
+             (1,1,1796577440.0,20,10,4054,1000,NULL,NULL,0),
+             (1,2,1796577440.0,20,10,4054,1000,NULL,NULL,1),
+             (1,3,1796577450.0,670040065,10,3363,300,20,NULL,0),
+             (1,4,1796577460.0,10,20,4054,500,NULL,NULL,0)",
+            [],
+        )
+        .unwrap();
+        let p = players(&db, "/rec", "").unwrap();
+        let healer = p.players.iter().find(|x| x.id == 20).unwrap();
+        let target = p.players.iter().find(|x| x.id == 10).unwrap();
+        assert_eq!((healer.heal_out, healer.heal_in), (1300, 500));
+        assert_eq!((target.heal_out, target.heal_in), (500, 1300));
+        let f = focus(&db, "/rec", 20, "").unwrap();
+        assert_eq!((f.heal_out, f.heal_hits_out), (1300, 2));
+        assert_eq!((f.heal_in, f.heal_hits_in), (500, 1));
+        let pm = players_many(&db, &["/rec".to_string()], "").unwrap();
+        let healer_m = pm.players.iter().find(|x| x.id == 20).unwrap();
+        assert_eq!((healer_m.heal_out, healer_m.heal_in), (1300, 500));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

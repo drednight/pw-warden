@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -252,6 +252,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
             "ALTER TABLE damage_hits ADD COLUMN owner INTEGER;",
         )?;
         version = 16;
+    }
+    if version < 17 {
+        // Таблица heal_events создаётся идемпотентно в основной схеме.
+        version = 17;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -622,6 +626,20 @@ impl Db {
                  );
                  CREATE INDEX IF NOT EXISTS deaths_session ON deaths(session_id, time);
                  CREATE INDEX IF NOT EXISTS damage_session ON damage_hits(session_id, time);
+                 CREATE TABLE IF NOT EXISTS heal_events (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL DEFAULT 0,
+                    time REAL,
+                    source INTEGER NOT NULL DEFAULT 0,
+                    target INTEGER NOT NULL DEFAULT 0,
+                    skill INTEGER NOT NULL DEFAULT 0,
+                    amount INTEGER NOT NULL DEFAULT 0,
+                    source_owner INTEGER,
+                    target_owner INTEGER,
+                    stream INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS heal_events_session ON heal_events(session_id, time);
                  CREATE TABLE IF NOT EXISTS positions (
                     id INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -897,6 +915,7 @@ impl Db {
                  DELETE FROM guild_events;
                  DELETE FROM diplomacy;
                  DELETE FROM damage_hits;
+                 DELETE FROM heal_events;
                  DELETE FROM deaths;
                  DELETE FROM positions;
                  DELETE FROM structures;
@@ -1293,6 +1312,7 @@ impl Db {
             "guild_events",
             "diplomacy",
             "damage_hits",
+            "heal_events",
             "deaths",
             "positions",
             "structures",
@@ -1593,6 +1613,39 @@ impl Db {
                     cell(r, c_packet).parse::<i64>().unwrap_or(0),
                     cell(r, c_stream).parse::<i64>().unwrap_or(0),
                     cell(r, c_owner).parse::<i64>().ok()
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("heal_events.csv")) {
+            let c_off = col(&h, "смещение");
+            let c_time = col(&h, "время");
+            let c_src = col(&h, "источник");
+            let c_tgt = col(&h, "цель");
+            let c_skill = col(&h, "навык");
+            let c_amount = col(&h, "лечение");
+            let c_sown = col(&h, "источник_владелец");
+            let c_town = col(&h, "цель_владелец");
+            let c_stream = col(&h, "поток");
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO heal_events(session_id,offset,time,source,target,skill,amount,source_owner,target_owner,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                stmt.execute(params![
+                    sid,
+                    cell(r, c_off).parse::<i64>().unwrap_or(0),
+                    cell(r, c_time).parse::<f64>().ok(),
+                    cell(r, c_src).parse::<i64>().unwrap_or(0),
+                    cell(r, c_tgt).parse::<i64>().unwrap_or(0),
+                    cell(r, c_skill).parse::<i64>().unwrap_or(0),
+                    cell(r, c_amount).parse::<i64>().unwrap_or(0),
+                    cell(r, c_sown).parse::<i64>().ok(),
+                    cell(r, c_town).parse::<i64>().ok(),
+                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
                 ])
                 .map_err(|e| e.to_string())?;
             }

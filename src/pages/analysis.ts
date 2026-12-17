@@ -2507,6 +2507,8 @@ async function drawGvgFocus(
              <div class="tile t"><div class="k">Убил</div><div class="v">${f.kills ?? 0}</div><div class="s">убийств (PLAYER_DEAD)</div></div>
              <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
              <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
+             <div class="tile t"><div class="k">Вылечил</div><div class="v">${num(f.heal_out ?? 0)}</div><div class="s">${f.heal_hits_out ?? 0} срабатываний</div></div>
+             <div class="tile w"><div class="k">Получено лечения</div><div class="v">${num(f.heal_in ?? 0)}</div><div class="s">${f.heal_hits_in ?? 0} срабатываний</div></div>
              <div class="tile"><div class="k">Осадная машина</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">окон владения: ${f.machine_count ?? 0} · время</div></div>
              <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">—</div><div class="s">пока не разбираются</div></div>
            </div>
@@ -3402,6 +3404,8 @@ async function drawPlayers(
       p.guild,
       num(p.damage_out),
       num(p.damage_in),
+      num(p.heal_out),
+      num(p.heal_in),
       String(p.kills),
       String(p.deaths),
       kdFmt(p.kills, p.deaths),
@@ -3419,15 +3423,17 @@ async function drawPlayers(
   mountGrid(
     pane,
     "players-grid",
-    ["Персонаж", "Класс", "Клан", "Итоговый урон", "Полученный урон", "Убил", "Умер", "K/D", "Машина, с", "Подхватов (окон)"],
+    ["Персонаж", "Класс", "Клан", "Итоговый урон", "Полученный урон", "Вылечил", "Получено лечения", "Убил", "Умер", "K/D", "Машина, с", "Подхватов (окон)"],
     rows,
     {
       sortColumns: {
         3: (x) => Number((x[3] || "").replace(/\s/g, "")) || 0,
         4: (x) => Number((x[4] || "").replace(/\s/g, "")) || 0,
-        7: (x) => Number(x[7]) || 0,
-        8: (x) => Number((x[8] || "").replace(/\s/g, "")) || 0,
-        9: (x) => Number((x[9] || "").replace(/\s/g, "")) || 0,
+        5: (x) => Number((x[5] || "").replace(/\s/g, "")) || 0,
+        6: (x) => Number((x[6] || "").replace(/\s/g, "")) || 0,
+        9: (x) => Number(x[9]) || 0,
+        10: (x) => Number((x[10] || "").replace(/\s/g, "")) || 0,
+        11: (x) => Number((x[11] || "").replace(/\s/g, "")) || 0,
       },
     },
   );
