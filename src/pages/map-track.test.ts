@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { GvgDeath } from "../types";
-import { deathStateAt, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import type { GvgDeath, GvgMapTrack } from "../types";
+import { deathStateAt, fmtRemain, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 
 describe("map-track: стоянка", () => {
   it("фиксирует дрожание стоящего и не трогает ходьбу", () => {
@@ -75,6 +75,62 @@ describe("map-track: стоянка", () => {
     expect(stillSeconds(prepareTrack(pts), 300)).toBe(Infinity);
     // Мгновенный скачок на километр - тоже разрыв.
     expect(pointAt([[0, 0, 0], [10, 1000, 0]], 5)).toBeUndefined();
+  });
+});
+
+describe("map-track: осадная машина", () => {
+  const machine = (hp: [number, number][], binds: [number, number][] = []): GvgMapTrack => ({
+    id: 1,
+    nick: "Водитель",
+    class: "",
+    guild: "Eternals",
+    kind: "machine",
+    stream: 0,
+    owner: 10,
+    points: [[0, 0, 0], [100, 10, 10]],
+    hp,
+    binds,
+  });
+
+  it("считает остаток жизни по обычному и ускоренному расходу HP", () => {
+    const normal = machine([
+      [0, 1_000_000],
+      [5, 937_500],
+      [10, 875_000],
+    ]);
+    const st = machineStatus(normal, 10);
+    expect(st.alive).toBe(true);
+    expect(st.withering).toBe(false);
+    expect(st.rate).toBeCloseTo(12500, 0);
+    expect(st.remaining).toBeCloseTo(70, 0);
+    expect(fmtRemain(st.remaining ?? 0)).toBe("1:10");
+
+    const wither = machine([
+      [0, 2_000_000],
+      [5, 1_812_500],
+      [10, 1_625_000],
+    ]);
+    const ws = machineStatus(wither, 10);
+    expect(ws.withering).toBe(true);
+    expect(ws.rate).toBeCloseTo(37500, 0);
+    expect(ws.remaining).toBeCloseTo(1625000 / 37500, 0);
+  });
+
+  it("берёт водителя только пока свежая привязка, а после конца HP машина мертва", () => {
+    const m = machine(
+      [
+        [0, 500_000],
+        [10, 375_000],
+      ],
+      [
+        [0, 10],
+        [8, 20],
+      ],
+    );
+    expect(machineStatus(m, 12).driver).toBe(20);
+    expect(machineStatus(m, 25).driver).toBe(0);
+    // HP кончилось примерно на 40-й секунде: дальше машины нет.
+    expect(machineStatus(m, 45).alive).toBe(false);
   });
 });
 

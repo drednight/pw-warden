@@ -1,5 +1,5 @@
 /** Чистые расчёты для карты ГВГ: стоянка, позиция на треке, смерть игрока. */
-import type { GvgDeath } from "../types";
+import type { GvgDeath, GvgMapTrack } from "../types";
 
 export type MapPoint = [number, number, number];
 
@@ -113,6 +113,78 @@ export function stillSeconds(prep: PreparedTrack, cutoff: number): number {
     }
   }
   return 0;
+}
+
+export interface MachineStatus {
+  alive: boolean;
+  hp?: number;
+  rate: number;
+  withering: boolean;
+  remaining?: number;
+  driver: number;
+}
+
+/** Состояние осадной машины на выбранное время: HP, скорость увядания и водитель. */
+export function machineStatus(track: GvgMapTrack, cutoff: number): MachineStatus {
+  let driver = 0;
+  let lastBind = -Infinity;
+  for (const [bt, pid] of track.binds ?? []) {
+    if (bt > cutoff) break;
+    if (bt >= lastBind) {
+      lastBind = bt;
+      driver = pid;
+    }
+  }
+  if (driver && cutoff - lastBind > 10) driver = 0;
+  const hpPts = track.hp ?? [];
+  if (!hpPts.length) return { alive: true, rate: 12500, withering: false, driver };
+  let idx = -1;
+  for (let i = 0; i < hpPts.length; i++) {
+    if (hpPts[i][0] <= cutoff) idx = i;
+    else break;
+  }
+  if (idx < 0) return { alive: true, rate: 12500, withering: false, driver };
+  let hp = hpPts[idx][1];
+  let lo = idx;
+  while (lo > 0 && hpPts[idx][0] - hpPts[lo - 1][0] <= 12) lo--;
+  let rate = 0;
+  if (idx > lo) {
+    const dt = hpPts[idx][0] - hpPts[lo][0];
+    const dh = hpPts[lo][1] - hpPts[idx][1];
+    if (dt > 1 && dh > 0) rate = dh / dt;
+  }
+  if (!(rate > 1000)) rate = 12500;
+  const last = hpPts[hpPts.length - 1];
+  let alive = hp > 0;
+  if (cutoff > last[0]) {
+    let l = hpPts.length - 1;
+    while (l > 0 && last[0] - hpPts[l - 1][0] <= 12) l--;
+    let endRate = 12500;
+    if (l < hpPts.length - 1) {
+      const dt = last[0] - hpPts[l][0];
+      const dh = hpPts[l][1] - last[1];
+      if (dt > 1 && dh > 0) endRate = dh / dt;
+    }
+    if (!(endRate > 1000)) endRate = 12500;
+    rate = endRate;
+    hp = Math.max(0, last[1] - endRate * (cutoff - last[0]));
+    alive = cutoff <= last[0] + Math.max(0, last[1]) / endRate + 1.5;
+  }
+  const withering = alive && rate > 20000;
+  return {
+    alive,
+    hp,
+    rate,
+    withering,
+    remaining: alive ? Math.max(0, hp / rate) : 0,
+    driver: alive ? driver : 0,
+  };
+}
+
+/** Секунды -> `М:СС`. */
+export function fmtRemain(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 export interface DeadState {

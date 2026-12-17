@@ -534,6 +534,10 @@ export interface GvgMapTrack {
   owner?: number;
   /** [время Unix, X, Z] */
   points: [number, number, number][];
+  /** HP осадной машины: [время Unix, HP]. */
+  hp?: [number, number][];
+  /** Привязки водителей машины: [время Unix, ID игрока]. */
+  binds?: [number, number][];
 }
 
 /** Наблюдатель (своё соединение) внутри объединённой записи. */

@@ -4,7 +4,8 @@ import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
-import { deathStateAt, isGap, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
 
@@ -3863,7 +3864,7 @@ async function drawMap(
     <div class="card" style="margin:0 0 10px">
       <div class="hd"><span class="t">Как читать карту</span></div>
       <div class="bd" style="font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:3px">
-        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, золотой пунктир с иконкой танка — осадная машина (всегда поверх остальных).</div>
+        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, пунктир цветом стороны с золотой иконкой танка — осадная машина. Рядом — остаток времени жизни; при увядании (после смерти/без водителя) ХП тает в 3 раза быстрее, подпись краснеет и появляется ⚠.</div>
         <div><b>Тепло</b> — где чаще стояли и проходили: чем ярче участок, тем больше там времени.</div>
         <div><b>Выбери игрока</b> — останется только его трек: цвет участка покажет скорость (белый → красный = быстрее), а под картой появится график расстояния до дракона.</div>
         <div><b>Ползунок</b> — срез карты на выбранную секунду; кнопка ▶ проигрывает бой, рядом выбирается скорость. Время считается от входа в зону ГВГ (00:00), время МСК — в подсказках.</div>
@@ -4026,7 +4027,7 @@ async function drawMap(
       <span><b style="color:#f05a60">━</b> Aura</span>
       <span><b style="color:#8a93a0">━</b> другие</span>
       <span><b style="color:#f0ba62">━</b> дракон</span>
-      <span><b style="color:#ffd24a">▰</b> осадная машина</span>
+      <span><b style="color:#ffd24a">▰</b> осадная машина · остаток жизни · ⚠ увядание</span>
       <span><b>☠</b> смерть игрока (${visibleDeaths.length})</span>
       <span>${esc(m.note)}</span>
     </div>
@@ -5325,8 +5326,8 @@ function drawMapCanvas(
   }
   const trackById = new Map<number, GvgMapTrack>();
   for (const t of opts.allTracks ?? m.tracks) trackById.set(t.id, t);
-  const machineOwners = new Set<number>();
-  for (const mt of m.machines) if (mt.owner) machineOwners.add(mt.owner);
+  const playerNicks = new Map<number, string>();
+  for (const t of opts.allTracks ?? m.tracks) playerNicks.set(t.id, t.nick);
   const deadStates = new Map<number, DeadState>();
   if (cutoff != null) {
     for (const [victim, list] of deathsByVictim) {
@@ -5335,6 +5336,38 @@ function drawMapCanvas(
       const state = deathStateAt(prep?.points ?? [], list, cutoff);
       if (state) deadStates.set(victim, state);
     }
+  }
+  const machineViews: {
+    t: GvgMapTrack;
+    status: MachineStatus;
+    pts: [number, number, number][];
+    x: number;
+    z: number;
+  }[] = [];
+  if (!deathsOnly) {
+    for (const t of m.machines) {
+      const prep = prepareTrack(t.points);
+      const first = prep.points[0];
+      const last0 = prep.points[prep.points.length - 1];
+      if (!first || !last0) continue;
+      const refT = cutoff ?? last0[0];
+      const status = machineStatus(t, refT);
+      if (!status.alive) continue;
+      const still = cutoff == null ? 0 : stillSeconds(prep, cutoff);
+      if (status.hp == null && cutoff != null && still >= standSec) continue;
+      if (cutoff != null && cutoff < first[0]) continue;
+      const pos = cutoff == null ? undefined : pointAt(prep.points, cutoff);
+      const pts = upto(prep.points);
+      if (pos) pts.push([cutoff!, pos.x, pos.z]);
+      const last = pts[pts.length - 1] ?? last0;
+      const x = px(last[1]);
+      const z = pz(last[2]);
+      machineViews.push({ t, status, pts, x, z });
+    }
+  }
+  const machineOwners = new Set<number>();
+  for (const mv of machineViews) {
+    if (mv.status.driver && !deadStates.get(mv.status.driver)) machineOwners.add(mv.status.driver);
   }
   // Треки игроков: фоном. Сначала активные — им и достанутся подписи.
   if (!deathsOnly)
@@ -5499,7 +5532,7 @@ function drawMapCanvas(
   }
   const gold = "#ffd24a";
   const ownerShown = new Set<number>();
-  // Игроки с осадной машиной: золотой след, иконка танка и подпись поверх всех.
+  // Активные водители машин: золотой след и подпись поверх всех (без второй иконки танка).
   if (!deathsOnly) {
     for (const t of m.tracks) {
       if (!machineOwners.has(t.id)) continue;
@@ -5518,16 +5551,22 @@ function drawMapCanvas(
       if (pos) pts.push([cutoff!, pos.x, pos.z]);
       if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
       ctx.save();
-      ctx.strokeStyle = "rgba(255,210,74,.5)";
+      ctx.strokeStyle = "rgba(255,210,74,.55)";
       ctx.lineWidth = Math.min(4, 1.4 + zoom * 0.4);
       strokeTrack(pts);
-      ctx.fillStyle = "rgba(255,210,74,.2)";
+      ctx.fillStyle = "rgba(255,210,74,.22)";
       ctx.beginPath();
-      ctx.arc(lx, lz, Math.max(10, dot + 7), 0, Math.PI * 2);
+      ctx.arc(lx, lz, Math.max(9, dot + 6), 0, Math.PI * 2);
       ctx.fill();
       ctx.shadowColor = "rgba(255,196,40,.95)";
       ctx.shadowBlur = 10;
-      drawTankIcon(ctx, lx, lz, Math.max(6.5, Math.min(10, 6.5 * Math.sqrt(zoom))), gold);
+      ctx.fillStyle = gold;
+      ctx.beginPath();
+      ctx.arc(lx, lz, dot + 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(20,16,6,.9)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
       ctx.restore();
       const fs = (opts.labelFont ?? 11) + 1;
       ctx.save();
@@ -5545,47 +5584,64 @@ function drawMapCanvas(
       opts.hitboxes?.push({ x: lx, y: lz, id: t.id, nick: t.nick });
     }
   }
-  // Осадные машины: золотой пунктир и иконка танка поверх игроков.
+  // Осадные машины: сторона цветом, золотая иконка танка, остаток жизни и увядание.
   if (!deathsOnly) {
-    for (const t of m.machines) {
-      const prep = prepareTrack(t.points);
-      const still = cutoff == null ? 0 : stillSeconds(prep, cutoff);
-      if (cutoff != null && still >= standSec) continue;
-      const pts = upto(prep.points);
-      if (!pts.length) continue;
-      const cur = cutoff == null ? undefined : pointAt(prep.points, cutoff);
-      if (cur) pts.push([cutoff!, cur.x, cur.z]);
+    for (const mv of machineViews) {
+      const { t, status, pts, x, z } = mv;
+      if (x < -20 || x > W + 20 || z < -20 || z > H + 20) continue;
       if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
-      const color = still >= 15 ? "#c9b06a" : gold;
+      const sideColor = guildColor(t.guild);
       ctx.save();
       ctx.setLineDash([7, 4]);
-      ctx.strokeStyle = color;
+      ctx.strokeStyle = sideColor;
       ctx.lineWidth = 2.6;
-      ctx.shadowColor = "rgba(255,196,40,.55)";
+      ctx.shadowColor = status.withering ? "rgba(255,90,70,.6)" : "rgba(255,196,40,.55)";
       ctx.shadowBlur = 6;
       strokeTrack(pts);
       ctx.restore();
-      const last = pts[pts.length - 1];
-      if (!last) continue;
-      const x = px(last[1]);
-      const z = pz(last[2]);
-      if (x < -20 || x > W + 20 || z < -20 || z > H + 20) continue;
+      const tankSize = Math.max(7, Math.min(11, 7 * Math.sqrt(zoom)));
       ctx.save();
-      ctx.shadowColor = "rgba(255,196,40,.95)";
+      ctx.fillStyle = status.withering ? "rgba(255,90,70,.28)" : "rgba(255,210,74,.20)";
+      ctx.beginPath();
+      ctx.arc(x, z, Math.max(11, dot + 8), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowColor = status.withering ? "rgba(255,90,70,.95)" : "rgba(255,196,40,.95)";
       ctx.shadowBlur = 10;
-      drawTankIcon(ctx, x, z, Math.max(7, Math.min(11, 7 * Math.sqrt(zoom))), color);
+      drawTankIcon(ctx, x, z, tankSize, status.withering ? "#ff9b5c" : gold);
       ctx.restore();
-      if (!t.owner || !ownerShown.has(t.owner)) {
+      ctx.save();
+      ctx.strokeStyle = sideColor;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(x, z, Math.max(10, dot + 7), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      const nick = status.driver ? playerNicks.get(status.driver) ?? t.nick : t.nick;
+      const remain = status.remaining != null ? fmtRemain(status.remaining) : "";
+      const warn = status.withering ? " ⚠" : "";
+      const shownOwner = !!status.driver && ownerShown.has(status.driver);
+      const text = shownOwner
+        ? remain
+          ? `${remain}${warn}`
+          : ""
+        : `${nick}${remain ? ` · ${remain}` : ""}${warn}`;
+      if (text) {
+        const fs = opts.labelFont ?? 11;
+        const color = status.withering ? "#ff8a6f" : gold;
         ctx.save();
-        ctx.font = `bold ${opts.labelFont ?? 11}px Segoe UI`;
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = "rgba(10,12,16,.85)";
-        ctx.strokeText(t.nick, x + 11, z + 4);
+        ctx.font = `bold ${fs}px Segoe UI`;
+        const tw = ctx.measureText(text).width;
+        ctx.fillStyle = "rgba(12,10,6,.82)";
+        ctx.fillRect(x + 11, z - fs - 1, tw + 8, fs + 5);
+        ctx.strokeStyle = status.withering ? "rgba(255,90,70,.65)" : "rgba(255,210,74,.45)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 11, z - fs - 1, tw + 8, fs + 5);
         ctx.fillStyle = color;
-        ctx.fillText(t.nick, x + 11, z + 4);
+        ctx.fillText(text, x + 15, z + 3);
         ctx.restore();
       }
-      if (t.owner) opts.hitboxes?.push({ x, y: z, id: t.owner, nick: t.nick });
+      const hitId = status.driver || t.owner;
+      if (hitId) opts.hitboxes?.push({ x, y: z, id: hitId, nick });
     }
   }
   // Смерти: черепок с ником поверх треков; мёртвый игрок не рисуется как живой.

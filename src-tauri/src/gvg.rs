@@ -213,6 +213,12 @@ pub struct MapTrack {
     pub owner: u32,
     /// [время Unix, X, Z]
     pub points: Vec<[f64; 3]>,
+    /// HP осадной машины: [время Unix, HP].
+    #[serde(default)]
+    pub hp: Vec<[f64; 2]>,
+    /// Привязки водителей машины: [время Unix, ID игрока].
+    #[serde(default)]
+    pub binds: Vec<(f64, u32)>,
 }
 
 /// Наблюдатель (своё соединение) внутри объединённой записи.
@@ -899,16 +905,19 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         .map(|v| v as u32)
     };
     let recorder_nick = my_nick.trim().to_string();
-    // Машины: набор WID и основной водитель (по числу записей привязки).
+    // Машины: набор WID, основной водитель (по числу записей привязки)
+    // и история водителей/HP для показа только реальных машин в момент времени.
     let mut machine_ids: HashSet<u32> = HashSet::new();
     let mut machine_votes: HashMap<u32, HashMap<u32, (String, String, usize)>> = HashMap::new();
+    let mut machine_bind_series: BTreeMap<u32, Vec<(f64, u32)>> = BTreeMap::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT b.machine,b.player,COALESCE(c.nickname,'')
+                "SELECT b.machine,b.player,COALESCE(c.nickname,''),b.time
                  FROM machine_binds b
                  LEFT JOIN characters c ON c.id=b.player
-                 WHERE b.session_id=?1 AND b.player<>0",
+                 WHERE b.session_id=?1 AND b.player<>0
+                 ORDER BY b.time",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -917,19 +926,48 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                     r.get::<_, i64>(0)? as u32,
                     r.get::<_, i64>(1)? as u32,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         for row in rows.flatten() {
-            let (machine, player, nick) = row;
+            let (machine, player, nick, time) = row;
             let guild = clan_map.get(&player).cloned().unwrap_or_default();
             machine_ids.insert(machine);
+            if let Some(t) = time {
+                let series = machine_bind_series.entry(machine).or_default();
+                if series.last().map_or(true, |(lt, lp)| *lp != player || *lt < t) {
+                    series.push((t, player));
+                }
+            }
             let e = machine_votes
                 .entry(machine)
                 .or_default()
                 .entry(player)
                 .or_insert((nick, guild, 0));
             e.2 += 1;
+        }
+    }
+    let mut machine_hp_series: BTreeMap<u32, Vec<[f64; 2]>> = BTreeMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT structure,time,hp FROM structure_hp
+         WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![sid], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u32,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        }) {
+            for (machine, time, hp) in rows.flatten() {
+                if machine_ids.contains(&machine) {
+                    machine_hp_series
+                        .entry(machine)
+                        .or_default()
+                        .push([time, hp]);
+                }
+            }
         }
     }
     let machine_label = |machine: u32| -> (String, String, u32) {
@@ -1154,6 +1192,8 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 stream: 0,
                 owner: 0,
                 points: downsample(pts),
+                hp: Vec::new(),
+                binds: Vec::new(),
             });
         }
     }
@@ -1172,6 +1212,8 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             stream: 0,
             owner: 0,
             points: downsample(&pts),
+            hp: Vec::new(),
+            binds: Vec::new(),
         });
     }
     // Сводка по соединениям: урон берём из уже размеченных потоков урона.
@@ -1240,6 +1282,8 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             stream: *stream,
             owner: 0,
             points: downsample(&pts),
+            hp: Vec::new(),
+            binds: Vec::new(),
         });
     }
     let players = tracks.len();
@@ -1258,6 +1302,8 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 stream: 0,
                 owner,
                 points: downsample(&pts),
+                hp: machine_hp_series.remove(&id).unwrap_or_default(),
+                binds: machine_bind_series.remove(&id).unwrap_or_default(),
             }
         })
         .collect::<Vec<_>>();
@@ -1975,6 +2021,32 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
         }
         if dst.owner == 0 {
             dst.owner = src.owner;
+        }
+        if !src.hp.is_empty() {
+            let mut hp: BTreeMap<i64, [f64; 2]> = dst
+                .hp
+                .iter()
+                .map(|p| ((p[0] * 2.0).round() as i64, *p))
+                .collect();
+            for p in src.hp {
+                hp.entry((p[0] * 2.0).round() as i64).or_insert(p);
+            }
+            dst.hp = hp.into_values().collect();
+        }
+        if !src.binds.is_empty() {
+            let mut binds: BTreeMap<(i64, u32), (f64, u32)> = dst
+                .binds
+                .iter()
+                .map(|b| (((b.0 * 2.0).round() as i64, b.1), *b))
+                .collect();
+            for b in src.binds {
+                binds
+                    .entry(((b.0 * 2.0).round() as i64, b.1))
+                    .or_insert(b);
+            }
+            dst.binds = binds.into_values().collect();
+            dst.binds
+                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         }
     };
     for m in maps {
