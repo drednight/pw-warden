@@ -295,6 +295,14 @@ export interface ArenaHit {
   damage: number;
 }
 
+export interface ArenaDeath {
+  t: number | null;
+  killer_name: string;
+  victim_name: string;
+  killer_side: number;
+  victim_side: number;
+}
+
 export interface ArenaDamage {
   attacker: number;
   target: number;
@@ -331,6 +339,7 @@ export interface ArenaMatch {
   local_team: number;
   score: number[];
   deaths: number[];
+  death_events: ArenaDeath[];
   team_rating: number[];
   team_rating_delta: number[];
   team_games: number[];

@@ -1,16 +1,18 @@
 /** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы, урон и разбивка. */
 import { arenaPdf, arenaReport, saveTextFile } from "../api";
-import type { ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaObserverDamage, PageResult } from "../types";
+import type { ArenaDeath, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaObserverDamage, PageResult } from "../types";
 import { esc, mskTime, num } from "../util";
 import {
   DEFAULT_ARENA_CONFIG,
   PERIOD_KINDS,
   PERIOD_LABELS,
+  characterTeams,
   filterArenaMatches,
   gearKind,
   gearLabel,
   periodBreakdown,
   teamSummary,
+  uniqueCharacters,
   uniqueTeams,
   weekSummary,
   type ArenaConfig,
@@ -35,6 +37,7 @@ function loadConfig(): ArenaConfig {
     if (!teams) teams = team.trim() ? [team.trim()] : [];
     return {
       team,
+      character: typeof parsed.character === "string" ? parsed.character : "",
       teams,
       periods: Array.isArray(parsed.periods) ? parsed.periods : [],
       rewardFights: Number(parsed.rewardFights) || 0,
@@ -64,6 +67,34 @@ function fmtClock(t: number | null | undefined): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function timelineHtml(m: ArenaMatch): string {
+  if (m.status !== "finished") return "";
+  const deaths: ArenaDeath[] = m.death_events ?? [];
+  const dur = m.duration > 0 ? m.duration : 0;
+  const marks = deaths
+    .map((d) => {
+      const pct = dur > 0 && d.t != null ? Math.max(0, Math.min(100, (d.t / dur) * 100)) : 0;
+      const title = `${fmtClock(d.t)} — ${d.killer_name} убил ${d.victim_name}`;
+      return `<span class="arena-death-mark side-${d.victim_side || 0}" style="left:${pct.toFixed(2)}%" title="${esc(title)}"></span>`;
+    })
+    .join("");
+  const list = deaths.length
+    ? `<div class="arena-timeline-list">${deaths
+        .map(
+          (d) => `<span class="arena-death-item"><b class="arena-death-time">${fmtClock(d.t)}</b> <span class="side-${d.killer_side || 0}">${esc(d.killer_name)}</span> <span class="muted">→</span> <span class="side-${d.victim_side || 0}">${esc(d.victim_name)}</span></span>`,
+        )
+        .join("")}</div>`
+    : `<div class="muted arena-timeline-empty">Смертей в записи не найдено.</div>`;
+  return `<div class="arena-timeline">
+    <div class="arena-timeline-hd"><b>Таймлайн боя</b> <span class="muted">00:00 – ${fmtClock(dur)} · смертей: ${deaths.length}</span></div>
+    <div class="arena-timeline-track">
+      <div class="arena-timeline-bar">${marks}</div>
+      <div class="arena-timeline-ticks"><span>00:00</span><span>${fmtClock(dur)}</span></div>
+    </div>
+    ${list}
+  </div>`;
 }
 
 function resultChip(m: ArenaMatch): string {
@@ -294,6 +325,7 @@ function matchCoreHtml(m: ArenaMatch, forExport = false): string {
   const note = m.note ? `<div class="muted arena-note">${esc(m.note)}</div>` : "";
   return `${summary}
     ${noFight ? `<div class="chip warn arena-noFight">бой без урона — соперник не появился / вышел</div>` : ""}
+    ${timelineHtml(m)}
     <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
     ${localNote}
     ${forExport
@@ -537,22 +569,50 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
 .arena-scroll{overflow-x:auto}
 .arena-table{width:100%;font-size:11px}
 .arena-table th{background:var(--nav);color:var(--accent)}
-.arena-table td,.arena-table th{white-space:normal;overflow-wrap:anywhere}
+.arena-table td,.arena-table th{white-space:normal}
+.arena-table td.num{white-space:nowrap}
+.arena-table td.nm,.arena-table td.cl{overflow-wrap:break-word}
 .arena-table td.cl{color:var(--muted)}
 .arena-table td.nm{color:var(--heading);font-weight:600}
 .arena-table tr.arena-local td{background:rgba(106,160,240,.12)}
 .arena-table td.num{color:var(--text)}
+.arena-parts:not(.arena-detail-parts) .arena-table{table-layout:fixed}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(1),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(1){width:20%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(2),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(2){width:16%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(3),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(3){width:11%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(4),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(4){width:8%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(5),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(5){width:10%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(6),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(6){width:11%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(7),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(7){width:12%}
+.arena-parts:not(.arena-detail-parts) .arena-table th:nth-child(8),.arena-parts:not(.arena-detail-parts) .arena-table td:nth-child(8){width:12%}
+.arena-detail-parts .arena-table{table-layout:fixed}
+.arena-detail-parts .arena-table th:nth-child(1),.arena-detail-parts .arena-table td:nth-child(1){width:24%}
+.arena-detail-parts .arena-table th:nth-child(2),.arena-detail-parts .arena-table td:nth-child(2){width:12%}
+.arena-detail-parts .arena-table th:nth-child(3),.arena-detail-parts .arena-table td:nth-child(3){width:9%}
 .arena-noFight{margin:0 0 8px}
 .arena-localnote{font-size:11px;color:var(--muted);margin:4px 0 7px;break-inside:avoid}
 .arena-localnote b{color:var(--heading)}
+.arena-timeline{margin:0 0 8px;padding:6px 9px;background:var(--tile);border:1px solid var(--border);border-radius:8px;break-inside:avoid}
+.arena-timeline-hd{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:11.5px;color:var(--heading);margin-bottom:5px}
+.arena-timeline-track{position:relative;padding-bottom:13px}
+.arena-timeline-bar{position:relative;height:12px;background:var(--nav);border:1px solid var(--border);border-radius:7px}
+.arena-death-mark{position:absolute;top:50%;width:9px;height:9px;margin:-4.5px 0 0 -4.5px;border-radius:50%;border:1px solid var(--bg);box-sizing:border-box}
+.arena-death-mark.side-1{background:var(--accent)}.arena-death-mark.side-2{background:var(--warn)}.arena-death-mark.side-0{background:var(--muted)}
+.arena-timeline-ticks{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-between;font-size:9px;color:var(--faint)}
+.arena-timeline-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:2px 10px;font-size:10.5px}
+.arena-death-item{white-space:normal;overflow-wrap:break-word}
+.arena-death-time{color:var(--heading);font-variant-numeric:tabular-nums}
+.arena-timeline-list .side-1{color:var(--accent)}.arena-timeline-list .side-2{color:var(--warn)}.arena-timeline-list .side-0{color:var(--muted)}
+.arena-timeline-empty{font-size:10px;color:var(--muted)}
 .arena-note{font-size:11px;margin-top:6px}
 .arena-details{margin-top:8px;border-top:1px solid var(--border);padding-top:6px}
 .arena-details summary{cursor:pointer;font-size:12px;color:var(--muted)}
 .arena-matrix-wrap{overflow-x:auto;margin-top:7px;border:1px solid var(--border);border-radius:8px}
 .arena-matrix{border-collapse:collapse;font-size:10px;width:100%;table-layout:fixed}
-.arena-matrix th{background:var(--nav);color:var(--muted);font-weight:600;padding:4px 5px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);text-align:right;vertical-align:bottom;white-space:normal;overflow-wrap:anywhere}
+.arena-matrix th{background:var(--nav);color:var(--muted);font-weight:600;padding:4px 5px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);text-align:right;vertical-align:bottom;white-space:normal;overflow-wrap:break-word}
 .arena-matrix th:first-child{text-align:left;width:130px}
-.arena-matrix td{padding:3px 5px;text-align:right;border-bottom:1px solid rgba(58,63,71,.45);border-right:1px solid rgba(58,63,71,.3);font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere}
+.arena-matrix td{padding:3px 5px;text-align:right;border-bottom:1px solid rgba(58,63,71,.45);border-right:1px solid rgba(58,63,71,.3);font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:break-word}
+.arena-matrix td.has,.arena-matrix td.zero,.arena-matrix td.diag{white-space:nowrap}
 .arena-matrix td.nm,.arena-matrix td:first-child{text-align:left;color:var(--heading);font-weight:600}
 .arena-matrix td.diag,.arena-matrix td.zero{color:var(--faint)}
 .arena-matrix td.has{color:var(--accent2);font-weight:600}
@@ -571,6 +631,11 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
   .arena-export-extra{break-before:page;page-break-before:always}
   .card>.hd,.card>.bd{padding:6px 8px}
   .arena-summary{margin-bottom:6px}
+  .arena-timeline{margin-bottom:6px;padding:4px 7px}
+  .arena-timeline-hd{font-size:10px;margin-bottom:3px}
+  .arena-timeline-track{padding-bottom:11px}
+  .arena-timeline-list{grid-template-columns:repeat(3,1fr);font-size:8.5px;gap:1px 8px}
+  .arena-timeline-empty{font-size:9px}
   .arena-parts{grid-template-columns:1fr 1fr !important;gap:8px}
   .arena-detail-parts{grid-template-columns:1fr 1fr !important}
   .arena-part{break-inside:avoid;page-break-inside:avoid}
@@ -739,6 +804,7 @@ export async function renderArena(): Promise<PageResult> {
   const report: ArenaReport = await arenaReport();
   const matches = report.matches ?? [];
   const teams = uniqueTeams(matches);
+  const characters = uniqueCharacters(matches);
   const cfg = loadConfig();
   const state = {
     period: "all" as PeriodKind | "all",
@@ -760,6 +826,10 @@ export async function renderArena(): Promise<PageResult> {
             </span>
           </label>
           <datalist id="arena-teams">${teams.map((t) => `<option value="${esc(t)}"></option>`).join("")}</datalist>
+          <label class="arena-field">Персонаж
+            <input id="arena-character" list="arena-chars" placeholder="ник персонажа" value="${esc(cfg.character)}" style="width:170px" />
+          </label>
+          <datalist id="arena-chars">${characters.map((n) => `<option value="${esc(n)}"></option>`).join("")}</datalist>
           <label class="arena-field">Период
             <select id="arena-period">
               <option value="all">Все бои</option>
@@ -783,6 +853,7 @@ export async function renderArena(): Promise<PageResult> {
     mount: (root) => {
       const content = root.querySelector<HTMLElement>("#arena-content")!;
       const teamInput = root.querySelector<HTMLInputElement>("#arena-team")!;
+      const charInput = root.querySelector<HTMLInputElement>("#arena-character")!;
       const teamBar = root.querySelector<HTMLElement>("#arena-team-bar")!;
       const periodSelect = root.querySelector<HTMLSelectElement>("#arena-period")!;
       const gearSelect = root.querySelector<HTMLSelectElement>("#arena-gear")!;
@@ -813,10 +884,10 @@ export async function renderArena(): Promise<PageResult> {
       };
 
       const draw = () => {
-        const teamBase = filterArenaMatches(matches, cfg, { team: cfg.team, period: "all", gear: state.gear });
+        const teamBase = filterArenaMatches(matches, cfg, { team: cfg.team, character: cfg.character, period: "all", gear: state.gear });
         const filtered = state.period === "all"
           ? teamBase
-          : filterArenaMatches(matches, cfg, { team: cfg.team, period: state.period, gear: state.gear });
+          : filterArenaMatches(matches, cfg, { team: cfg.team, character: cfg.character, period: state.period, gear: state.gear });
 
         teamBar.innerHTML = `<span class="muted">Мои команды:</span>${cfg.teams.length
           ? cfg.teams.map((t) => `<span class="arena-team-chip${sameTeam(cfg.team, t) ? " on" : ""}"><button data-team-pick="${esc(t)}" title="Открыть статистику команды">${esc(t)}</button><button data-team-del="${esc(t)}" title="Убрать команду из списка">×</button></span>`).join("")
@@ -841,7 +912,7 @@ export async function renderArena(): Promise<PageResult> {
               <div class="arena-scroll"><table class="gvg-table arena-table">
                 <thead><tr><th>Команда</th><th>Боёв</th><th>Победы</th><th>Поражения</th><th>Игроков</th><th>Лидер по боям</th><th></th></tr></thead>
                 <tbody>${cfg.teams.map((t) => {
-                  const ms = filterArenaMatches(matches, cfg, { team: t, period: state.period, gear: state.gear });
+                  const ms = filterArenaMatches(matches, cfg, { team: t, character: cfg.character, period: state.period, gear: state.gear });
                   const s = teamSummary(ms, t);
                   if (!s) return "";
                   const best = s.players[0];
@@ -858,6 +929,20 @@ export async function renderArena(): Promise<PageResult> {
                 }).join("")}</tbody>
               </table></div>
               <div class="muted arena-matrix-note">Сводка по сохранённым командам за выбранные период и тип шмота. Нажмите на команду, чтобы открыть её полную статистику и бои.</div>
+            </div></div>`
+          : "";
+
+        const charQuery = cfg.character.trim();
+        const charScope = charQuery
+          ? filterArenaMatches(matches, cfg, { team: "", character: charQuery, period: state.period, gear: state.gear })
+          : [];
+        const charStats = charQuery ? characterTeams(charScope, charQuery) : [];
+        const charHtml = charQuery
+          ? `<div class="card"><div class="hd"><span class="t">Персонаж «${esc(charQuery)}»</span><span class="right"><span class="chip">боёв: <b>${charScope.filter((m) => m.status === "finished").length}</b></span><span class="chip">команд: <b>${charStats.length}</b></span></span></div><div class="bd">
+              ${charStats.length
+                ? `<div class="arena-char-teams">${charStats.map((t) => `<button class="chip arena-char-team" data-team-pick="${esc(t.team)}" title="Выбрать команду (поиск по персонажу останется)"><b>${esc(t.team)}</b> — ${t.matches} б. · ${t.wins} поб. / ${t.losses} пор.${t.lastTs ? ` · последний бой ${esc(mskTime(t.lastTs))}` : ""}</button>`).join("")}</div>`
+                : `<div class="muted">В выбранных боях персонаж не найден.</div>`}
+              <div class="muted arena-matrix-note">Команды, в которых встречался персонаж (по всем записям, с учётом выбранных периода и шмота). Нажмите на команду, чтобы выбрать её; поиск по персонажу остаётся, его можно очистить в поле «Персонаж».</div>
             </div></div>`
           : "";
 
@@ -920,13 +1005,18 @@ export async function renderArena(): Promise<PageResult> {
           ? visible.map(({ m, mi }) => matchCard(m, mi)).join("")
           : `<div class="card"><div class="hd"><span class="t">${matches.length ? "По фильтру боёв нет" : "Боёв Арены Авроры пока нет"}</span></div><div class="bd muted">${matches.length ? "Измените команду, период или тип шмота." : "В расшифрованных записях не найдено пакетов старта/итогов арены. Запишите бой и переразберите запись."}</div></div>`;
 
-        content.innerHTML = `${tiles}${savedTeamsHtml}${teamHtml}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
+        content.innerHTML = `${tiles}${charHtml}${savedTeamsHtml}${teamHtml}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
       };
 
       bindArenaClicks(content, matches);
 
       teamInput.addEventListener("input", () => {
         cfg.team = teamInput.value;
+        saveConfig(cfg);
+        draw();
+      });
+      charInput.addEventListener("input", () => {
+        cfg.character = charInput.value;
         saveConfig(cfg);
         draw();
       });

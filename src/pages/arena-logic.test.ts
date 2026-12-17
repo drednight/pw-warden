@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ArenaMatch, ArenaPlayer } from "../types";
 import {
+  characterTeams,
   filterArenaMatches,
   gearKind,
   matchPeriodKind,
@@ -27,7 +28,7 @@ function match(over: Partial<ArenaMatch> = {}): ArenaMatch {
   return {
     session: "s", session_path: "p", stream: 1, status: "finished",
     teams: ["Моя", "Чужая"], winner: 1, local_team: 1,
-    score: [0, 0], deaths: [0, 0], team_rating: [0, 0], team_rating_delta: [0, 0],
+    score: [0, 0], deaths: [0, 0], death_events: [], team_rating: [0, 0], team_rating_delta: [0, 0],
     team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], hits: 0,
     local_out: null, local_in: null, observer_out: [], observer_in: [],
     started_at: msk(2026, 12, 16, 20), duration: 300, note: "", ...over,
@@ -81,6 +82,36 @@ describe("arena-logic: шмот и недели", () => {
     expect(filterArenaMatches(list, cfg, { team: "другая", period: "all", gear: "all" }).length).toBe(1);
     expect(teamSide(list[1], "моя")).toBe(2);
     expect(teamSide(list[0], "моя")).toBe(1);
+  });
+
+  it("ищет персонажа и его команды, даже если он их менял", () => {
+    const cfg = DEFAULT_ARENA_CONFIG;
+    const first = match({
+      started_at: msk(2026, 12, 16),
+      teams: ["Команда А", "Соперник"],
+      winner: 1,
+      participants: [player(1, "Герой"), player(2, "Враг")],
+    });
+    const second = match({
+      started_at: msk(2026, 12, 17),
+      teams: ["Соперник", "Команда Б"],
+      winner: 2,
+      participants: [player(1, "Другой"), player(2, "Герой")],
+    });
+    const third = match({
+      started_at: msk(2026, 12, 19),
+      teams: ["Команда В", "Соперник"],
+      winner: 1,
+      participants: [player(1, "Никто"), player(2, "Враг")],
+    });
+    const all = [first, second, third];
+    expect(filterArenaMatches(all, cfg, { team: "", character: "герой", period: "all", gear: "all" })).toHaveLength(2);
+    expect(filterArenaMatches(all, cfg, { team: "", character: "герой", period: "all", gear: "own" })).toHaveLength(1);
+    const teams = characterTeams(all, "герой");
+    expect(teams.map((t) => [t.team, t.matches, t.wins, t.losses])).toEqual([
+      ["Команда А", 1, 1, 0],
+      ["Команда Б", 1, 1, 0],
+    ]);
   });
 
   it("сводит статистику игроков выбранной команды", () => {

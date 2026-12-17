@@ -435,3 +435,23 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .arena-team-link { color: var(--accent); font-weight: 600; font-size: 11px; padding: 0; text-align: left; }
 .arena-team-link:hover { text-decoration: underline; }
 .arena-team-active td { background: rgba(106, 160, 240, .12); }
+.arena-timeline { margin: 0 0 10px; padding: 8px 10px; background: var(--tile); border: 1px solid var(--border); border-radius: 8px; }
+.arena-timeline-hd { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; color: var(--heading); margin-bottom: 6px; }
+.arena-timeline-track { position: relative; padding-bottom: 15px; }
+.arena-timeline-bar { position: relative; height: 14px; background: var(--nav); border: 1px solid var(--border); border-radius: 8px; }
+.arena-death-mark { position: absolute; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; border: 1px solid var(--bg); box-sizing: border-box; }
+.arena-death-mark.side-1 { background: var(--accent); }
+.arena-death-mark.side-2 { background: var(--warn); }
+.arena-death-mark.side-0 { background: var(--muted); }
+.arena-timeline-ticks { position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between; font-size: 10px; color: var(--faint); }
+.arena-timeline-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 3px 12px; font-size: 11px; }
+.arena-death-item { white-space: normal; overflow-wrap: break-word; }
+.arena-death-time { color: var(--heading); font-variant-numeric: tabular-nums; }
+.arena-timeline-list .side-1 { color: var(--accent); }
+.arena-timeline-list .side-2 { color: var(--warn); }
+.arena-timeline-list .side-0 { color: var(--muted); }
+.arena-timeline-empty { font-size: 11px; color: var(--muted); }
+.arena-char-teams { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.arena-char-team { cursor: pointer; text-align: left; }
+.arena-char-team:hover { border-color: var(--accent); color: var(--heading); }
+.arena-char-team b { color: var(--accent); }

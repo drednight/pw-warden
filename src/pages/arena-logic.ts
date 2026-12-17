@@ -14,6 +14,8 @@ export interface PeriodRange {
 export interface ArenaConfig {
   /** Активная команда (или поиск по названию). */
   team: string;
+  /** Поиск по нику персонажа (в том числе по прежним командам). */
+  character: string;
   /** Сохранённые команды, по которым ведётся статистика. */
   teams: string[];
   periods: PeriodRange[];
@@ -23,6 +25,7 @@ export interface ArenaConfig {
 
 export const DEFAULT_ARENA_CONFIG: ArenaConfig = {
   team: "",
+  character: "",
   teams: [],
   periods: [],
   rewardFights: 0,
@@ -112,14 +115,17 @@ export function teamSide(m: ArenaMatch, query: string): 1 | 2 | 0 {
 
 export interface MatchFilter {
   team: string;
+  character?: string;
   period: PeriodKind | "all";
   gear: GearKind | "all";
 }
 
 export function filterArenaMatches(matches: ArenaMatch[], cfg: ArenaConfig, f: MatchFilter): ArenaMatch[] {
   const q = f.team.trim().toLowerCase();
+  const nick = (f.character ?? "").trim().toLowerCase();
   return matches.filter((m) => {
     if (q && !m.teams.some((t) => t.toLowerCase().includes(q))) return false;
+    if (nick && !m.participants.some((p) => p.name.toLowerCase().includes(nick))) return false;
     if (f.gear !== "all" && gearKind(m.started_at) !== f.gear) return false;
     if (f.period !== "all" && matchPeriodKind(m, cfg.periods) !== f.period) return false;
     return true;
@@ -130,6 +136,49 @@ export function uniqueTeams(matches: ArenaMatch[]): string[] {
   const set = new Set<string>();
   for (const m of matches) for (const t of m.teams) if (t.trim()) set.add(t.trim());
   return [...set].sort((a, b) => a.localeCompare(b, "ru"));
+}
+
+export function uniqueCharacters(matches: ArenaMatch[]): string[] {
+  const set = new Set<string>();
+  for (const m of matches) for (const p of m.participants) if (p.name.trim()) set.add(p.name.trim());
+  return [...set].sort((a, b) => a.localeCompare(b, "ru"));
+}
+
+export interface CharacterTeamStat {
+  team: string;
+  matches: number;
+  wins: number;
+  losses: number;
+  lastTs: number;
+}
+
+/** Команды, в которых встречался персонаж (по всем выбранным боям). */
+export function characterTeams(matches: ArenaMatch[], query: string): CharacterTeamStat[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const byTeam = new Map<string, CharacterTeamStat>();
+  for (const m of matches) {
+    if (m.status !== "finished") continue;
+    const sides = new Set<number>();
+    for (const p of m.participants) {
+      if (p.name.toLowerCase().includes(q)) sides.add(p.side);
+    }
+    if (!sides.size) continue;
+    for (const side of sides) {
+      const team = (m.teams[side - 1] ?? "").trim();
+      if (!team) continue;
+      let e = byTeam.get(team);
+      if (!e) {
+        e = { team, matches: 0, wins: 0, losses: 0, lastTs: 0 };
+        byTeam.set(team, e);
+      }
+      e.matches += 1;
+      if (m.winner === side) e.wins += 1;
+      else if (m.winner) e.losses += 1;
+      if ((m.started_at ?? 0) > e.lastTs) e.lastTs = m.started_at ?? 0;
+    }
+  }
+  return [...byTeam.values()].sort((a, b) => b.matches - a.matches || a.team.localeCompare(b.team, "ru"));
 }
 
 export interface TeamPlayerStat {

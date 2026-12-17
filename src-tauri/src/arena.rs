@@ -44,6 +44,8 @@ pub struct ArenaMatch {
     pub local_team: u8,
     pub score: Vec<u32>,
     pub deaths: Vec<u32>,
+    /// Смерти игроков по ходу боя (из пакетов PLAYER_DEAD).
+    pub death_events: Vec<ArenaDeath>,
     pub team_rating: Vec<i64>,
     pub team_rating_delta: Vec<i32>,
     pub team_games: Vec<u32>,
@@ -76,6 +78,16 @@ pub struct ArenaHit {
     pub skill: u32,
     pub name: String,
     pub damage: u32,
+}
+
+/// Отметка смерти на таймлайне боя.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaDeath {
+    pub t: Option<f64>,
+    pub killer_name: String,
+    pub victim_name: String,
+    pub killer_side: u8,
+    pub victim_side: u8,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -436,6 +448,7 @@ fn analyze_stream(
     let mut result: Option<RawResult> = None;
     let mut obs_out_raw: Vec<(u32, u32, u32, Option<f64>)> = Vec::new();
     let mut obs_in_raw: Vec<(u32, u32, u32, Option<f64>)> = Vec::new();
+    let mut be_killed: Vec<(u32, Option<f64>)> = Vec::new();
     let mut start_ts: Option<f64> = None;
     let mut end_ts: Option<f64> = None;
     let mut first_ts: Option<f64> = None;
@@ -508,6 +521,14 @@ fn analyze_stream(
                         }
                     }
                 }
+                // 28: своя смерть наблюдателя — killer (+ позиция); жертва — сам наблюдатель.
+                28 if data.len() >= 4 => {
+                    if let Some(killer) = le32(data, 0) {
+                        if killer > 0 {
+                            be_killed.push((killer, p.ts));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -559,6 +580,7 @@ fn analyze_stream(
             local_team: 0,
             score: vec![0, 0],
             deaths: vec![0, 0],
+            death_events: Vec::new(),
             team_rating: vec![0, 0],
             team_rating_delta: vec![0, 0],
             team_games: vec![0, 0],
@@ -651,6 +673,62 @@ fn analyze_stream(
         .enumerate()
         .filter_map(|(i, e)| e.map(|id| (id, i)))
         .collect();
+
+    let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)
+        .into_iter()
+        .filter_map(|d| {
+            let victim_idx = eid2part.get(&d.victim).copied()?;
+            let killer_idx = eid2part.get(&d.killer).copied();
+            let killer_name = killer_idx
+                .map(|i| res.records[i].name.clone())
+                .unwrap_or_else(|| format!("#{}", d.killer));
+            Some(ArenaDeath {
+                t: relative_time(d.time, started_abs),
+                killer_name,
+                victim_name: res.records[victim_idx].name.clone(),
+                killer_side: killer_idx.map(|i| res.records[i].side).unwrap_or(0),
+                victim_side: res.records[victim_idx].side,
+            })
+        })
+        .collect();
+    // Своя смерть наблюдателя приходит только ему командой 28 (BE_KILLED).
+    if let Some(lid) = local_id {
+        if let Some(&victim_idx) = eid2part.get(&lid) {
+            for (killer, ts) in be_killed {
+                let t = relative_time(ts, started_abs);
+                let duplicate = death_events.iter().any(|d| {
+                    d.victim_name == res.records[victim_idx].name
+                        && d.killer_name
+                            == eid2part
+                                .get(&killer)
+                                .map(|i| res.records[*i].name.clone())
+                                .unwrap_or_else(|| format!("#{killer}"))
+                        && match (d.t, t) {
+                            (Some(a), Some(b)) => (a - b).abs() <= 2.0,
+                            _ => true,
+                        }
+                });
+                if duplicate {
+                    continue;
+                }
+                let killer_idx = eid2part.get(&killer).copied();
+                death_events.push(ArenaDeath {
+                    t,
+                    killer_name: killer_idx
+                        .map(|i| res.records[i].name.clone())
+                        .unwrap_or_else(|| format!("#{killer}")),
+                    victim_name: res.records[victim_idx].name.clone(),
+                    killer_side: killer_idx.map(|i| res.records[i].side).unwrap_or(0),
+                    victim_side: res.records[victim_idx].side,
+                });
+            }
+        }
+    }
+    death_events.sort_by(|a, b| {
+        a.t.unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     // Урон из маркеров этого потока.
     let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
@@ -857,6 +935,7 @@ fn analyze_stream(
         local_team,
         score: score.to_vec(),
         deaths: deaths.to_vec(),
+        death_events,
         team_rating: team_rating.to_vec(),
         team_rating_delta: team_rating_delta.to_vec(),
         team_games: team_games.to_vec(),
