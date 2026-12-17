@@ -35,7 +35,7 @@ function match(over: Partial<ArenaMatch> = {}): ArenaMatch {
     session: "s", session_path: "p", stream: 1, status: "finished",
     teams: ["Моя", "Чужая"], winner: 1, local_team: 1,
     score: [0, 0], deaths: [0, 0], death_events: [], team_rating: [0, 0], team_rating_delta: [0, 0],
-    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], summon_damage: [], hits: 0,
+    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], summon_damage: [], heal_casts: [], summon_casts: [], hits: 0,
     local_out: null, local_in: null, observer_out: [], observer_in: [],
     started_at: msk(2026, 12, 16, 20), duration: 300, merged_sessions: [], note: "", ...over,
   };
@@ -214,6 +214,12 @@ describe("arena-logic: шмот и недели", () => {
         events: [],
       },
     ];
+    m1.heal_casts = [
+      { t: 10, caster: 0, caster_name: "Герой", target: 1, target_name: "Враг", skill: 113, name: "Молитва о ясности" },
+    ];
+    m1.summon_casts = [
+      { t: 20, caster: 0, caster_name: "Герой", skill: 1870, name: "Зов меча", kind: "Дух меча (Страж)" },
+    ];
     const csv = arenaSummaryCsv([m1, m2], { ...DEFAULT_ARENA_CONFIG, team: "Альфа" }, "Тестовая выборка");
     expect(csv).toContain("Тестовая выборка");
     expect(csv).toContain("КОМАНДЫ");
@@ -221,9 +227,13 @@ describe("arena-logic: шмот и недели", () => {
     expect(csv).toContain("НЕДЕЛИ");
     expect(csv).toContain("БОИ");
     expect(csv).toContain("ПРИЗЫВЫ");
+    expect(csv).toContain("ЛЕЧЕНИЕ");
+    expect(csv).toContain("ПРИЗЫВЫ (ПРИМЕНЕНИЯ)");
     expect(csv).toContain("Альфа;2;1;1;1;3;3;1300;1990;2");
     expect(csv).toContain("Свой шмот;Равный шмот");
     expect(csv).toContain("Дух меча (Страж);500;3");
+    expect(csv).toContain("Молитва о ясности;1;1");
+    expect(csv).toContain("Дух меча (Страж);Зов меча;1");
   });
 
   it("ставит бейджи типов навыков", () => {

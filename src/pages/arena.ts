@@ -356,6 +356,52 @@ function summonDetailsHtml(m: ArenaMatch): string {
   </details>`;
 }
 
+function castSummaryHtml(m: ArenaMatch, open = false): string {
+  const heals = m.heal_casts ?? [];
+  const summons = m.summon_casts ?? [];
+  if (!heals.length && !summons.length) return "";
+  const healMap = new Map<string, { caster: string; skill: string; count: number; targets: Set<string> }>();
+  for (const h of heals) {
+    const key = `${h.caster_name}\u0001${h.skill}`;
+    const e = healMap.get(key) ?? { caster: h.caster_name, skill: h.name, count: 0, targets: new Set<string>() };
+    e.count += 1;
+    e.targets.add(h.target_name || `#${h.target ?? 0}`);
+    healMap.set(key, e);
+  }
+  const healRows = [...healMap.values()].sort(
+    (a, b) => b.count - a.count || a.caster.localeCompare(b.caster, "ru") || a.skill.localeCompare(b.skill, "ru"),
+  );
+  const summonMap = new Map<string, { caster: string; kind: string; skill: string; count: number }>();
+  for (const s of summons) {
+    const key = `${s.caster_name}\u0001${s.skill}`;
+    const e = summonMap.get(key) ?? { caster: s.caster_name, kind: s.kind, skill: s.name, count: 0 };
+    e.count += 1;
+    summonMap.set(key, e);
+  }
+  const summonRows = [...summonMap.values()].sort(
+    (a, b) => b.count - a.count || a.caster.localeCompare(b.caster, "ru"),
+  );
+  const healHtml = healRows.length
+    ? `<div class="arena-part-hd"><b>Лечение</b> <span class="muted">— сумма лечения в записи не передаётся, только применения</span></div>
+      <div class="arena-scroll"><table class="gvg-table arena-table">
+        <thead><tr><th>Игрок</th><th>Навык</th><th>Применений</th><th>Целей</th></tr></thead>
+        <tbody>${healRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.count}</td><td class="num">${r.targets.size}</td></tr>`).join("")}</tbody>
+      </table></div>`
+    : "";
+  const summonHtml = summonRows.length
+    ? `<div class="arena-part-hd"><b>Призывы</b></div>
+      <div class="arena-scroll"><table class="gvg-table arena-table">
+        <thead><tr><th>Игрок</th><th>Призыв</th><th>Навык</th><th>Применений</th></tr></thead>
+        <tbody>${summonRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.kind)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.count}</td></tr>`).join("")}</tbody>
+      </table></div>`
+    : "";
+  return `<details class="arena-details"${open ? " open" : ""}><summary>Лечение и призывы (применения)${heals.length ? ` · лечение ${heals.length}` : ""}${summons.length ? ` · призывы ${summons.length}` : ""}</summary>
+    ${healHtml}
+    ${summonHtml}
+    <div class="muted arena-matrix-note">Применения взяты из маркера навыка 22 12 11 55 00. Для лечения величина не передаётся в записи; сумма лечения появится только после разбора отдельного пакета.</div>
+  </details>`;
+}
+
 function matchCoreHtml(m: ArenaMatch, forExport = false): string {
   const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}`;
   if (m.status !== "finished") {
@@ -392,6 +438,7 @@ function matchCoreHtml(m: ArenaMatch, forExport = false): string {
          <div class="arena-detail" data-arena-detail></div>`}
     ${matrixHtml(m, forExport)}
     ${forExport ? "" : summonDetailsHtml(m)}
+    ${forExport ? "" : castSummaryHtml(m)}
     ${note}`;
 }
 
@@ -830,15 +877,18 @@ function exportDetailsHtml(m: ArenaMatch, forPdf: boolean): string {
       return `<details><summary><b>${esc(p.name)}</b>${p.local ? " (вы)" : ""} — нанёс ${num(p.damage_out)}, получил ${num(p.damage_in)}</summary>${inner}</details>`;
     })
     .join("");
+  const casts = castSummaryHtml(m, true);
   if (forPdf) {
     return `<div class="arena-export-extra">
       ${exportSummonHtml(m)}
+      ${casts}
       <div class="arena-export-section-title">Детализация урона по игрокам (${m.participants.length})</div>
       ${blocks}
     </div>`;
   }
   return `<div class="arena-export-extra">
     ${exportTimelineHtml(m)}
+    ${casts}
     <details><summary>Детализация урона по игрокам (${m.participants.length})</summary>${blocks}</details>
     ${exportSummonHtml(m)}
   </div>`;

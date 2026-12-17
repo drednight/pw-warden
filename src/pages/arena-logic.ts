@@ -572,5 +572,45 @@ export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: 
     lines.push(csvLine(["Дата и время МСК", "Команда", "Призыв", "Урон", "Удары", "Навыки"]));
     for (const row of summons) lines.push(csvLine(row));
   }
+
+  const heals: (string | number)[][] = [];
+  const summonCasts: (string | number)[][] = [];
+  for (const m of matches) {
+    if (m.status !== "finished") continue;
+    const date = m.started_at ? mskTime(m.started_at) : "";
+    const healBy = new Map<string, { caster: string; skill: string; count: number; targets: Set<string> }>();
+    for (const h of m.heal_casts ?? []) {
+      const key = `${h.caster_name}\u0001${h.skill}`;
+      const e = healBy.get(key) ?? { caster: h.caster_name, skill: h.name, count: 0, targets: new Set<string>() };
+      e.count += 1;
+      e.targets.add(h.target_name || `#${h.target ?? 0}`);
+      healBy.set(key, e);
+    }
+    for (const h of healBy.values()) {
+      heals.push([date, h.caster, h.skill, h.count, h.targets.size]);
+    }
+    const sumBy = new Map<string, { caster: string; kind: string; skill: string; count: number }>();
+    for (const s of m.summon_casts ?? []) {
+      const key = `${s.caster_name}\u0001${s.skill}`;
+      const e = sumBy.get(key) ?? { caster: s.caster_name, kind: s.kind, skill: s.name, count: 0 };
+      e.count += 1;
+      sumBy.set(key, e);
+    }
+    for (const s of sumBy.values()) {
+      summonCasts.push([date, s.caster, s.kind, s.skill, s.count]);
+    }
+  }
+  if (heals.length) {
+    lines.push("");
+    lines.push("ЛЕЧЕНИЕ");
+    lines.push(csvLine(["Дата и время МСК", "Игрок", "Навык", "Применений", "Целей"]));
+    for (const row of heals) lines.push(csvLine(row));
+  }
+  if (summonCasts.length) {
+    lines.push("");
+    lines.push("ПРИЗЫВЫ (ПРИМЕНЕНИЯ)");
+    lines.push(csvLine(["Дата и время МСК", "Игрок", "Призыв", "Навык", "Применений"]));
+    for (const row of summonCasts) lines.push(csvLine(row));
+  }
   return lines.join("\r\n") + "\r\n";
 }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::parse::damage;
+use crate::parse::{casts, damage};
 use crate::parse::frame::{PacketTimes, Pkt};
 
 const CLASSES: [&str; 17] = [
@@ -56,6 +56,10 @@ pub struct ArenaMatch {
     pub damage: Vec<ArenaDamage>,
     /// Урон призывов и питомцев (не входящих в состав участников).
     pub summon_damage: Vec<ArenaSummonDamage>,
+    /// Применения навыков лечения (без суммы лечения).
+    pub heal_casts: Vec<ArenaHealCast>,
+    /// Применения навыков призыва.
+    pub summon_casts: Vec<ArenaSummonCast>,
     /// Всего записанных ударов по игрокам (без нулевого урона).
     pub hits: u32,
     /// Урон наблюдателя по игрокам (восстановлен из итога команды).
@@ -112,6 +116,27 @@ pub struct ArenaObserverDamage {
     pub hits: u32,
     pub skills: Vec<ArenaSkillDamage>,
     pub events: Vec<ArenaHit>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaHealCast {
+    pub t: Option<f64>,
+    pub caster: Option<usize>,
+    pub caster_name: String,
+    pub target: Option<usize>,
+    pub target_name: String,
+    pub skill: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaSummonCast {
+    pub t: Option<f64>,
+    pub caster: Option<usize>,
+    pub caster_name: String,
+    pub skill: u32,
+    pub name: String,
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -426,6 +451,38 @@ fn relative_time(ts: Option<f64>, start: Option<f64>) -> Option<f64> {
     Some((ts? - start?).max(0.0))
 }
 
+/// Навыки лечения из справочника `skillstr` (сетевые ID).
+fn is_heal_skill(skill: u32) -> bool {
+    matches!(
+        skill,
+        15 | 16 | 44 | 113 | 114 | 115 | 116 | 122 | 192 | 307 | 329 | 330 | 462 | 542 | 543
+            | 544 | 545 | 546 | 547 | 552 | 553 | 554 | 555 | 568 | 569 | 650 | 651 | 664
+            | 1027 | 1087 | 1094 | 1135 | 1248 | 1249 | 1276 | 1277 | 1381 | 1393 | 1394
+            | 1498 | 1632 | 1633 | 1766 | 1920 | 2223 | 3213 | 3261 | 3356 | 3357 | 3358
+            | 3359 | 3546 | 3552 | 4052 | 4053 | 4054 | 4055 | 4056 | 4057 | 4076 | 4077
+            | 4078 | 4079 | 4080 | 4081 | 6292 | 7453 | 7875 | 7876
+    )
+}
+
+/// Тип призыва по навыку применения (сетевые ID).
+fn summon_cast_kind(skill: u32) -> Option<&'static str> {
+    Some(match skill {
+        1850 | 1870 => "Дух меча (Страж)",
+        1385 | 1653 | 1657 | 2440 | 2441 => "Дух-воин (Мистик)",
+        1386 | 1658 | 1659 | 5660 | 5661 => "Демон (Мистик)",
+        1387 | 1660 | 1661 | 6285 | 6286 => "Заступница (Мистик)",
+        1388 | 1662 | 1663 | 6287 | 6288 => "Бог огня (Мистик)",
+        3269 => "Бог пустоты",
+        1384 | 1651 | 1652 | 3267 | 3268 | 4071..=4075 | 8640..=8645 => "Заросли (Мистик)",
+        1391 | 3264 => "Вьюнок/цветы (Мистик)",
+        1393 | 3356 | 3357 | 7875 | 7876 => "Целебная трава (Мистик)",
+        1394 | 3358 | 3359 | 4076..=4081 => "Трава жизни (Мистик)",
+        5111 | 5352 => "Призыв кавалерии (Паладин)",
+        3198 => "Дух воина",
+        _ => return None,
+    })
+}
+
 fn sort_hits(events: &mut [ArenaHit]) {
     events.sort_by(|a, b| {
         a.t.unwrap_or(f64::INFINITY)
@@ -603,6 +660,8 @@ fn analyze_stream(
             participants: Vec::new(),
             damage: Vec::new(),
             summon_damage: Vec::new(),
+            heal_casts: Vec::new(),
+            summon_casts: Vec::new(),
             hits: 0,
             local_out: None,
             local_in: None,
@@ -690,6 +749,42 @@ fn analyze_stream(
         .enumerate()
         .filter_map(|(i, e)| e.map(|id| (id, i)))
         .collect();
+
+    let mut heal_casts: Vec<ArenaHealCast> = Vec::new();
+    let mut summon_casts: Vec<ArenaSummonCast> = Vec::new();
+    for c in casts::extract(&buf, &packets) {
+        let caster = eid2part.get(&c.caster).copied();
+        let target = eid2part.get(&c.target).copied();
+        let caster_name = caster
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", c.caster));
+        let target_name = target
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", c.target));
+        let name = skill_label(c.skill, skill_names);
+        let t = relative_time(c.time, started_abs);
+        if let Some(kind) = summon_cast_kind(c.skill) {
+            summon_casts.push(ArenaSummonCast {
+                t,
+                caster,
+                caster_name: caster_name.clone(),
+                skill: c.skill,
+                name: name.clone(),
+                kind: kind.to_string(),
+            });
+        }
+        if is_heal_skill(c.skill) {
+            heal_casts.push(ArenaHealCast {
+                t,
+                caster,
+                caster_name,
+                target,
+                target_name,
+                skill: c.skill,
+                name,
+            });
+        }
+    }
 
     let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)
         .into_iter()
@@ -1013,6 +1108,8 @@ fn analyze_stream(
         participants,
         damage: damage_vec,
         summon_damage,
+        heal_casts,
+        summon_casts,
         hits: hits_total,
         local_out,
         local_in,
@@ -1433,6 +1530,8 @@ mod tests {
             participants: vec![player(1, "П1"), player(2, "П2")],
             damage,
             summon_damage: Vec::new(),
+            heal_casts: Vec::new(),
+            summon_casts: Vec::new(),
             hits: hits as u32,
             local_out: Some(0),
             local_in: Some(0),

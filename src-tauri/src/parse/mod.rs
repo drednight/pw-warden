@@ -3,6 +3,7 @@
 //! Parser version хранится в отчёте и в базе: после изменения вёрсток старые
 //! записи можно переразобрать и сравнить.
 
+pub mod casts;
 pub mod chat;
 pub mod damage;
 pub mod deaths;

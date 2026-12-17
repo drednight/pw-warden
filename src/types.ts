@@ -339,6 +339,25 @@ export interface ArenaSummonDamage {
   events: ArenaHit[];
 }
 
+export interface ArenaHealCast {
+  t: number | null;
+  caster: number | null;
+  caster_name: string;
+  target: number | null;
+  target_name: string;
+  skill: number;
+  name: string;
+}
+
+export interface ArenaSummonCast {
+  t: number | null;
+  caster: number | null;
+  caster_name: string;
+  skill: number;
+  name: string;
+  kind: string;
+}
+
 export interface ArenaMatch {
   session: string;
   session_path: string;
@@ -357,6 +376,8 @@ export interface ArenaMatch {
   participants: ArenaPlayer[];
   damage: ArenaDamage[];
   summon_damage: ArenaSummonDamage[];
+  heal_casts: ArenaHealCast[];
+  summon_casts: ArenaSummonCast[];
   hits: number;
   local_out: number | null;
   local_in: number | null;
