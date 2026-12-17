@@ -2868,9 +2868,10 @@ struct Msg {
     time: Option<f64>,
 }
 
-/// Семейство ID мобов/питомцев/призывов вида ?7f0xxxxx.
-fn is_nonplayer(pid: u32) -> bool {
-    ((pid & 0x1FFF_FFFF) >> 20) == 0x7F
+/// ID мобов/питомцев/призывов: семейство `?7f0xxxxx` и внутрисессионные
+/// призывы `0x2000xxxx` (мечи/призраки стража, фантомы, растения, питомцы).
+pub(crate) fn is_nonplayer(pid: u32) -> bool {
+    ((pid & 0x1FFF_FFFF) >> 20) == 0x7F || (pid & 0xFFFF_0000) == 0x2000_0000
 }
 
 fn msk_parts(ts: f64) -> (i64, u32, u32, u32, u32, u32) {
@@ -7434,6 +7435,15 @@ pub fn assist_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonplayer_ids_include_arena_summons() {
+        assert!(is_nonplayer(0x27f0_6154));
+        assert!(is_nonplayer(0x2000_00bb));
+        assert!(is_nonplayer(0x2000_386f));
+        assert!(!is_nonplayer(0x7b60_e130));
+        assert!(!is_nonplayer(0x0000_1fe2));
+    }
 
     #[test]
     fn stream_positions_from_csv_groups_by_stream_and_self_wid() {

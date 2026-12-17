@@ -54,6 +54,8 @@ pub struct ArenaMatch {
     pub participants: Vec<ArenaPlayer>,
     /// Записанный в логе урон «атакующий → жертва» между игроками.
     pub damage: Vec<ArenaDamage>,
+    /// Урон призывов и питомцев (не входящих в состав участников).
+    pub summon_damage: Vec<ArenaSummonDamage>,
     /// Всего записанных ударов по игрокам (без нулевого урона).
     pub hits: u32,
     /// Урон наблюдателя по игрокам (восстановлен из итога команды).
@@ -106,6 +108,17 @@ pub struct ArenaObserverDamage {
     pub id: u32,
     pub name: String,
     pub idx: Option<usize>,
+    pub damage: u64,
+    pub hits: u32,
+    pub skills: Vec<ArenaSkillDamage>,
+    pub events: Vec<ArenaHit>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaSummonDamage {
+    pub id: u32,
+    /// Сторона владельца призыва (определена по цели удара).
+    pub side: u8,
     pub damage: u64,
     pub hits: u32,
     pub skills: Vec<ArenaSkillDamage>,
@@ -589,6 +602,7 @@ fn analyze_stream(
             team_damage: vec![0, 0],
             participants: Vec::new(),
             damage: Vec::new(),
+            summon_damage: Vec::new(),
             hits: 0,
             local_out: None,
             local_in: None,
@@ -737,13 +751,40 @@ fn analyze_stream(
     let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
     let mut pair_skills: HashMap<(usize, usize), HashMap<u32, (u64, u32)>> = HashMap::new();
     let mut pair_events: HashMap<(usize, usize), Vec<ArenaHit>> = HashMap::new();
+    let mut summon_agg: HashMap<u32, (u8, u64, u32, HashMap<u32, (u64, u32)>, Vec<ArenaHit>)> =
+        HashMap::new();
     let mut rec_out = vec![0u64; res.records.len()];
     let mut rec_in = vec![0u64; res.records.len()];
     let mut hits_total = 0u32;
     for h in damage::extract(&buf, &packets) {
         let Some(a) = h.attacker else { continue };
-        let Some(&ai) = eid2part.get(&a) else { continue };
         let Some(&ti) = eid2part.get(&h.target) else { continue };
+        let Some(&ai) = eid2part.get(&a) else {
+            // Атакующий не игрок, а призыв/питомец: сохраняем его урон отдельно,
+            // чтобы не терять удары мечей стража, фантомов и растений.
+            if !crate::gvg::is_nonplayer(a) {
+                continue;
+            }
+            let target_side = res.records[ti].side;
+            let summon_side = if target_side == 1 { 2 } else { 1 };
+            let dmg = h.damage as u64;
+            let e = summon_agg
+                .entry(a)
+                .or_insert_with(|| (summon_side, 0, 0, HashMap::new(), Vec::new()));
+            e.0 = summon_side;
+            e.1 = e.1.saturating_add(dmg);
+            e.2 = e.2.saturating_add(1);
+            let se = e.3.entry(h.skill).or_insert((0, 0));
+            se.0 = se.0.saturating_add(dmg);
+            se.1 = se.1.saturating_add(1);
+            e.4.push(ArenaHit {
+                t: relative_time(h.time, started_abs),
+                skill: h.skill,
+                name: skill_label(h.skill, skill_names),
+                damage: h.damage,
+            });
+            continue;
+        };
         if res.records[ai].side == res.records[ti].side {
             continue;
         }
@@ -764,6 +805,32 @@ fn analyze_stream(
         rec_in[ti] = rec_in[ti].saturating_add(dmg);
         hits_total = hits_total.saturating_add(1);
     }
+
+    let mut summon_damage: Vec<ArenaSummonDamage> = summon_agg
+        .into_iter()
+        .map(|(id, (side, damage, hits, skills, mut events))| {
+            let mut sk: Vec<ArenaSkillDamage> = skills
+                .into_iter()
+                .map(|(skill, (damage, n))| ArenaSkillDamage {
+                    skill,
+                    name: skill_label(skill, skill_names),
+                    damage,
+                    hits: n,
+                })
+                .collect();
+            sk.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
+            sort_hits(&mut events);
+            ArenaSummonDamage {
+                id,
+                side,
+                damage,
+                hits,
+                skills: sk,
+                events,
+            }
+        })
+        .collect();
+    summon_damage.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.id.cmp(&b.id)));
 
     let mut side_out = [0u64; 3];
     for (i, rec) in res.records.iter().enumerate() {
@@ -945,6 +1012,7 @@ fn analyze_stream(
         team_damage: team_damage.to_vec(),
         participants,
         damage: damage_vec,
+        summon_damage,
         hits: hits_total,
         local_out,
         local_in,
@@ -1364,6 +1432,7 @@ mod tests {
             team_damage: vec![500, 300],
             participants: vec![player(1, "П1"), player(2, "П2")],
             damage,
+            summon_damage: Vec::new(),
             hits: hits as u32,
             local_out: Some(0),
             local_in: Some(0),

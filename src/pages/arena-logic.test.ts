@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ArenaMatch, ArenaPlayer } from "../types";
+import type { ArenaMatch, ArenaPlayer, ArenaSummonDamage } from "../types";
 import {
   allPlayerStats,
   allTeamStats,
@@ -9,6 +9,7 @@ import {
   gearKind,
   matchPeriodKind,
   outsideArenaWindow,
+  summonKindName,
   teamSide,
   teamSummary,
   weekStartWed,
@@ -33,7 +34,7 @@ function match(over: Partial<ArenaMatch> = {}): ArenaMatch {
     session: "s", session_path: "p", stream: 1, status: "finished",
     teams: ["Моя", "Чужая"], winner: 1, local_team: 1,
     score: [0, 0], deaths: [0, 0], death_events: [], team_rating: [0, 0], team_rating_delta: [0, 0],
-    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], hits: 0,
+    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], summon_damage: [], hits: 0,
     local_out: null, local_in: null, observer_out: [], observer_in: [],
     started_at: msk(2026, 12, 16, 20), duration: 300, merged_sessions: [], note: "", ...over,
   };
@@ -57,6 +58,15 @@ describe("arena-logic: шмот и недели", () => {
     expect(outsideArenaWindow(msk(2026, 12, 16, 23, 30))).toBe(false);
     expect(outsideArenaWindow(msk(2026, 12, 16, 23, 31))).toBe(true);
     expect(outsideArenaWindow(null)).toBe(false);
+  });
+
+  it("определяет тип призыва по навыкам", () => {
+    const base: ArenaSummonDamage = { id: 1, side: 1, damage: 100, hits: 2, skills: [], events: [] };
+    expect(summonKindName({ ...base, skills: [{ skill: 1879, name: "Удар демона", damage: 50, hits: 1 }] })).toContain("Дух меча");
+    expect(summonKindName({ ...base, skills: [{ skill: 1524, name: "Стремительная птица", damage: 50, hits: 1 }] })).toContain("Фантом");
+    expect(summonKindName({ ...base, skills: [{ skill: 3278, name: "Бог пустоты", damage: 50, hits: 1 }] })).toContain("Бог пустоты");
+    expect(summonKindName({ ...base, skills: [{ skill: 8645, name: "Пань Гу·Заросли", damage: 50, hits: 1 }] })).toContain("Растения");
+    expect(summonKindName({ ...base, skills: [{ skill: 0, name: "авто", damage: 50, hits: 1 }] })).toBe("Призыв #1");
   });
 
   it("неделя наград считается со среды", () => {

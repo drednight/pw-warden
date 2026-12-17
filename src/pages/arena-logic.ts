@@ -1,5 +1,5 @@
 /** Чистая логика страницы «Арена»: шмот по дню недели, недели с среды, команда и периоды. */
-import type { ArenaMatch } from "../types";
+import type { ArenaMatch, ArenaSummonDamage } from "../types";
 import { mskTime } from "../util";
 
 export type GearKind = "own" | "equal";
@@ -71,6 +71,26 @@ export function gearLabel(kind: GearKind | null): string {
   if (kind === "own") return "Свой шмот";
   if (kind === "equal") return "Равный шмот";
   return "";
+}
+
+const SUMMON_KINDS: [string, number[]][] = [
+  ["Дух меча (Страж)", [1878, 1879, 1880]],
+  ["Фантом Мистика", [1524, 1525, 1526, 1527, 1528, 1529]],
+  ["Бог пустоты", [3278, 3317, 3279, 3280, 6360]],
+  ["Растения Мистика", [3274, 3264, 3267, 3268, 4087, 6334, 8641, 8645]],
+  ["Питомец", [796, 798, 2079]],
+];
+
+/** Человекочитаемый тип призыва по его боевым навыкам. */
+export function summonKindName(s: ArenaSummonDamage): string {
+  const ids = new Set((s.skills ?? []).map((k) => k.skill));
+  for (const [name, list] of SUMMON_KINDS) {
+    if (list.some((id) => ids.has(id))) return name;
+  }
+  if ((s.skills ?? []).some((k) => /заросл|вьюнок|анемон|трав|растен|шип/i.test(k.name))) {
+    return "Растение Мистика";
+  }
+  return `Призыв #${s.id}`;
 }
 
 /** Бой начался вне обычного окна Арены 19:00–23:30 МСК. */

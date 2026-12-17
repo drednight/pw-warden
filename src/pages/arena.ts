@@ -13,6 +13,7 @@ import {
   gearLabel,
   outsideArenaWindow,
   periodBreakdown,
+  summonKindName,
   teamSummary,
   uniqueCharacters,
   uniqueTeams,
@@ -307,6 +308,49 @@ function selectedDamagePanel(m: ArenaMatch, idx: number): string {
   </div>`;
 }
 
+function summonTotal(m: ArenaMatch, side: number): number {
+  return (m.summon_damage ?? [])
+    .filter((s) => s.side === side)
+    .reduce((sum, s) => sum + s.damage, 0);
+}
+
+function summonSummaryHtml(m: ArenaMatch): string {
+  const list = m.summon_damage ?? [];
+  if (!list.length) return "";
+  const part = (side: number) => {
+    const items = list.filter((s) => s.side === side);
+    if (!items.length) return "—";
+    const details = items
+      .map((s) => `${esc(summonKindName(s))}: ${num(s.damage)} / ${s.hits} уд.`)
+      .join(", ");
+    return `${num(summonTotal(m, side))} <span class="muted">(${details})</span>`;
+  };
+  return `<div class="arena-localnote arena-summonnote">Урон призывов и питомцев: <b>${esc(m.teams[0] || "Команда 1")}</b> — ${part(1)}; <b>${esc(m.teams[1] || "Команда 2")}</b> — ${part(2)}.</div>`;
+}
+
+function summonDetailsHtml(m: ArenaMatch): string {
+  const list = m.summon_damage ?? [];
+  if (!list.length) return "";
+  const rows = list
+    .map(
+      (s) => `<tr>
+        <td class="nm">${esc(m.teams[s.side - 1] || `Команда ${s.side}`)}</td>
+        <td class="nm">${esc(summonKindName(s))} <span class="muted">#${s.id}</span></td>
+        <td class="num">${num(s.damage)}</td>
+        <td>${s.hits}</td>
+        <td class="cl">${skillText(s.skills) || "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<details class="arena-details"><summary>Урон призывов по существам · ${list.length}</summary>
+    <div class="arena-scroll"><table class="gvg-table arena-table">
+      <thead><tr><th>Сторона</th><th>Призыв</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    <div class="muted arena-matrix-note">Урон существ вне состава игроков (мечи/призраки стража, фантомы, растения, питомцы). Сторона определена по цели удара.</div>
+  </details>`;
+}
+
 function matchCoreHtml(m: ArenaMatch, forExport = false): string {
   const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}`;
   if (m.status !== "finished") {
@@ -336,11 +380,13 @@ function matchCoreHtml(m: ArenaMatch, forExport = false): string {
     ${timelineHtml(m)}
     <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
     ${localNote}
+    ${summonSummaryHtml(m)}
     ${forExport
       ? ""
       : `<div class="muted arena-pick-hint">Нажмите на игрока в таблице выше — появится его урон по целям и навыкам; внутри детализации нажмите на цель/атакующего для времени ударов.</div>
          <div class="arena-detail" data-arena-detail></div>`}
     ${matrixHtml(m, forExport)}
+    ${forExport ? "" : summonDetailsHtml(m)}
     ${note}`;
 }
 

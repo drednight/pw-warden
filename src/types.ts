@@ -329,6 +329,16 @@ export interface ArenaObserverDamage {
   events: ArenaHit[];
 }
 
+export interface ArenaSummonDamage {
+  id: number;
+  /** Сторона владельца призыва (определена по цели удара). */
+  side: number;
+  damage: number;
+  hits: number;
+  skills: ArenaSkillDamage[];
+  events: ArenaHit[];
+}
+
 export interface ArenaMatch {
   session: string;
   session_path: string;
@@ -346,6 +356,7 @@ export interface ArenaMatch {
   team_damage: number[];
   participants: ArenaPlayer[];
   damage: ArenaDamage[];
+  summon_damage: ArenaSummonDamage[];
   hits: number;
   local_out: number | null;
   local_in: number | null;
