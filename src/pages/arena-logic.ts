@@ -12,7 +12,10 @@ export interface PeriodRange {
 }
 
 export interface ArenaConfig {
+  /** Активная команда (или поиск по названию). */
   team: string;
+  /** Сохранённые команды, по которым ведётся статистика. */
+  teams: string[];
   periods: PeriodRange[];
   rewardFights: number;
   rewardWins: number;
@@ -20,6 +23,7 @@ export interface ArenaConfig {
 
 export const DEFAULT_ARENA_CONFIG: ArenaConfig = {
   team: "",
+  teams: [],
   periods: [],
   rewardFights: 0,
   rewardWins: 0,

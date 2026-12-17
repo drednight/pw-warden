@@ -425,3 +425,13 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .arena-hit-wrap { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
 .arena-hit-table th { position: sticky; top: 0; z-index: 1; }
 .arena-hit-empty { font-size: 11px; padding: 2px 0; }
+.arena-team-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 11px; }
+.arena-team-chip { display: inline-flex; align-items: center; border: 1px solid var(--border); background: var(--tile); border-radius: 20px; overflow: hidden; }
+.arena-team-chip.on { border-color: var(--accent); background: rgba(106, 160, 240, .18); }
+.arena-team-chip button { padding: 3px 8px; font-size: 11px; color: var(--text); }
+.arena-team-chip button[data-team-del] { padding: 3px 6px; color: var(--faint); border-left: 1px solid var(--border); }
+.arena-team-chip button:hover { color: var(--heading); }
+.arena-team-chip.on > button:first-child { color: var(--accent); font-weight: 600; }
+.arena-team-link { color: var(--accent); font-weight: 600; font-size: 11px; padding: 0; text-align: left; }
+.arena-team-link:hover { text-decoration: underline; }
+.arena-team-active td { background: rgba(106, 160, 240, .12); }

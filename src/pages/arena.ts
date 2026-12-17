@@ -26,14 +26,22 @@ function loadConfig(): ArenaConfig {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (!raw) return { ...DEFAULT_ARENA_CONFIG, periods: [] };
     const parsed = JSON.parse(raw) as Partial<ArenaConfig>;
+    const team = typeof parsed.team === "string" ? parsed.team : "";
+    let teams: string[] | undefined;
+    if (Array.isArray(parsed.teams)) {
+      teams = parsed.teams.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean);
+    }
+    // Старые настройки хранили одну команду: переносим её в список.
+    if (!teams) teams = team.trim() ? [team.trim()] : [];
     return {
-      team: typeof parsed.team === "string" ? parsed.team : "",
+      team,
+      teams,
       periods: Array.isArray(parsed.periods) ? parsed.periods : [],
       rewardFights: Number(parsed.rewardFights) || 0,
       rewardWins: Number(parsed.rewardWins) || 0,
     };
   } catch {
-    return { ...DEFAULT_ARENA_CONFIG, periods: [] };
+    return { ...DEFAULT_ARENA_CONFIG, teams: [], periods: [] };
   }
 }
 
@@ -707,8 +715,11 @@ export async function renderArena(): Promise<PageResult> {
       </div>
       <div class="card arena-controls"><div class="bd">
         <div class="arena-filter-row">
-          <label class="arena-field">Моя команда / поиск
-            <input id="arena-team" list="arena-teams" placeholder="название команды" value="${esc(cfg.team)}" style="width:210px" />
+          <label class="arena-field">Команда / поиск
+            <span style="display:flex;gap:4px">
+              <input id="arena-team" list="arena-teams" placeholder="название команды" value="${esc(cfg.team)}" style="width:210px" />
+              <button class="btn sm" id="arena-team-add" title="Сохранить команду в список моих команд (или Enter)">＋ В команды</button>
+            </span>
           </label>
           <datalist id="arena-teams">${teams.map((t) => `<option value="${esc(t)}"></option>`).join("")}</datalist>
           <label class="arena-field">Период
@@ -726,21 +737,52 @@ export async function renderArena(): Promise<PageResult> {
           </label>
           <button class="btn sm" id="arena-periods-btn" title="Настроить интервалы Сезон/Активность/Межсезонье и пороги наград">Периоды и награды…</button>
         </div>
-        <div class="muted" style="font-size:11px;margin-top:6px">Бои Арены идут 19:00–23:30 МСК. Свой шмот: Среда, Пятница, Воскресенье, Понедельник. Равный шмот: Четверг, Суббота, Вторник. Неделя наград считается со среды.</div>
+        <div class="arena-team-bar" id="arena-team-bar"></div>
+        <div class="muted" style="font-size:11px;margin-top:6px">Бои Арены идут 19:00–23:30 МСК. Свой шмот: Среда, Пятница, Воскресенье, Понедельник. Равный шмот: Четверг, Суббота, Вторник. Неделя наград считается со среды. Можно сохранить несколько своих команд и переключаться между ними.</div>
       </div></div>
       <div id="arena-content"></div>
       <div class="muted arena-foot">${esc(report.note ?? "")}</div>`,
     mount: (root) => {
       const content = root.querySelector<HTMLElement>("#arena-content")!;
       const teamInput = root.querySelector<HTMLInputElement>("#arena-team")!;
+      const teamBar = root.querySelector<HTMLElement>("#arena-team-bar")!;
       const periodSelect = root.querySelector<HTMLSelectElement>("#arena-period")!;
       const gearSelect = root.querySelector<HTMLSelectElement>("#arena-gear")!;
 
+      const sameTeam = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+      const pickTeam = (name: string) => {
+        cfg.team = name;
+        teamInput.value = name;
+        saveConfig(cfg);
+        draw();
+      };
+      const addTeam = () => {
+        const v = teamInput.value.trim();
+        if (!v) return;
+        if (!cfg.teams.some((t) => sameTeam(t, v))) cfg.teams.push(v);
+        cfg.team = v;
+        saveConfig(cfg);
+        draw();
+      };
+      const removeTeam = (name: string) => {
+        cfg.teams = cfg.teams.filter((t) => !sameTeam(t, name));
+        if (sameTeam(cfg.team, name)) {
+          cfg.team = "";
+          teamInput.value = "";
+        }
+        saveConfig(cfg);
+        draw();
+      };
+
       const draw = () => {
-        const base = filterArenaMatches(matches, cfg, { team: cfg.team, period: "all", gear: state.gear });
+        const teamBase = filterArenaMatches(matches, cfg, { team: cfg.team, period: "all", gear: state.gear });
         const filtered = state.period === "all"
-          ? base
+          ? teamBase
           : filterArenaMatches(matches, cfg, { team: cfg.team, period: state.period, gear: state.gear });
+
+        teamBar.innerHTML = `<span class="muted">Мои команды:</span>${cfg.teams.length
+          ? cfg.teams.map((t) => `<span class="arena-team-chip${sameTeam(cfg.team, t) ? " on" : ""}"><button data-team-pick="${esc(t)}" title="Открыть статистику команды">${esc(t)}</button><button data-team-del="${esc(t)}" title="Убрать команду из списка">×</button></span>`).join("")
+          : `<span class="muted">пока нет — введите название и нажмите «＋ В команды»</span>`}`;
         const visibleSet = new Set(filtered);
         const visible = matches.map((m, mi) => ({ m, mi })).filter((x) => visibleSet.has(x.m));
         const finished = filtered.filter((m) => m.status === "finished");
@@ -755,6 +797,31 @@ export async function renderArena(): Promise<PageResult> {
           <div class="tile t"><div class="k">Урон по игрокам</div><div class="v">${num(totalDamage)}</div><div class="s">суммарно в завершённых боях</div></div>
           <div class="tile"><div class="k">Записей с ареной</div><div class="v">${sessions}</div><div class="s">расшифрованные потоки</div></div>
         </div>`;
+
+        const savedTeamsHtml = cfg.teams.length
+          ? `<div class="card"><div class="hd"><span class="t">Мои команды</span><span class="right"><span class="chip">команд: ${cfg.teams.length}</span></span></div><div class="bd">
+              <div class="arena-scroll"><table class="gvg-table arena-table">
+                <thead><tr><th>Команда</th><th>Боёв</th><th>Победы</th><th>Поражения</th><th>Игроков</th><th>Лидер по боям</th><th></th></tr></thead>
+                <tbody>${cfg.teams.map((t) => {
+                  const ms = filterArenaMatches(matches, cfg, { team: t, period: state.period, gear: state.gear });
+                  const s = teamSummary(ms, t);
+                  if (!s) return "";
+                  const best = s.players[0];
+                  const active = sameTeam(cfg.team, t);
+                  return `<tr class="${active ? "arena-team-active" : ""}">
+                    <td class="nm"><button class="arena-team-link" data-team-pick="${esc(t)}" title="Показать статистику команды">${esc(t)}</button></td>
+                    <td class="num">${s.matches}</td>
+                    <td class="num" style="color:var(--good)">${s.wins}</td>
+                    <td class="num" style="color:var(--bad)">${s.losses}</td>
+                    <td class="num">${s.players.length}</td>
+                    <td class="cl">${best ? `${esc(best.name)} — ${best.games} б.` : "—"}</td>
+                    <td style="white-space:nowrap"><button class="btn sm" data-team-pick="${esc(t)}">${active ? "Выбрана" : "Выбрать"}</button> <button class="btn sm" data-team-del="${esc(t)}" title="Убрать из моих команд">×</button></td>
+                  </tr>`;
+                }).join("")}</tbody>
+              </table></div>
+              <div class="muted arena-matrix-note">Сводка по сохранённым командам за выбранные период и тип шмота. Нажмите на команду, чтобы открыть её полную статистику и бои.</div>
+            </div></div>`
+          : "";
 
         const ts = teamSummary(filtered, cfg.team);
         const teamHtml = ts
@@ -780,9 +847,9 @@ export async function renderArena(): Promise<PageResult> {
               <div class="muted arena-matrix-note">Статистика по всем выбранным боям с участием команды (с учётом фильтра периода и шмота). Если название команды не указано — введите его в поле выше или выберите из списка.</div>
             </div>
           </div>`
-          : `<div class="card"><div class="hd"><span class="t">Моя команда</span></div><div class="bd muted">Укажите название своей команды в поле «Моя команда / поиск» — появится подсчёт боёв и полная статистика по каждому игроку команды, а также поиск всех боёв с этой командой.</div></div>`;
+          : `<div class="card"><div class="hd"><span class="t">Моя команда</span></div><div class="bd muted">Укажите название команды в поле «Команда / поиск» — появится подсчёт боёв и полная статистика по каждому игроку команды, а также поиск всех боёв с этой командой. Нажмите «＋ В команды» или Enter, чтобы сохранить команду и потом переключаться между несколькими командами.</div></div>`;
 
-        const pb = periodBreakdown(base, cfg.team, cfg.periods);
+        const pb = periodBreakdown(teamBase, cfg.team, cfg.periods);
         const hasPeriods = cfg.periods.length > 0;
         const periodHtml = hasPeriods
           ? `<div class="card"><div class="hd"><span class="t">Разбивка по периодам</span><span class="right"><button class="btn sm" data-open-periods>Изменить периоды…</button></span></div><div class="bd">
@@ -815,7 +882,7 @@ export async function renderArena(): Promise<PageResult> {
           ? visible.map(({ m, mi }) => matchCard(m, mi)).join("")
           : `<div class="card"><div class="hd"><span class="t">${matches.length ? "По фильтру боёв нет" : "Боёв Арены Авроры пока нет"}</span></div><div class="bd muted">${matches.length ? "Измените команду, период или тип шмота." : "В расшифрованных записях не найдено пакетов старта/итогов арены. Запишите бой и переразберите запись."}</div></div>`;
 
-        content.innerHTML = `${tiles}${teamHtml}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
+        content.innerHTML = `${tiles}${savedTeamsHtml}${teamHtml}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
       };
 
       bindArenaClicks(content, matches);
@@ -824,6 +891,23 @@ export async function renderArena(): Promise<PageResult> {
         cfg.team = teamInput.value;
         saveConfig(cfg);
         draw();
+      });
+      teamInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addTeam();
+        }
+      });
+      root.querySelector("#arena-team-add")?.addEventListener("click", addTeam);
+      teamBar.addEventListener("click", (e) => {
+        const target = e.target as HTMLElement;
+        const pick = target.closest<HTMLElement>("[data-team-pick]");
+        if (pick) {
+          pickTeam(pick.dataset.teamPick || "");
+          return;
+        }
+        const del = target.closest<HTMLElement>("[data-team-del]");
+        if (del) removeTeam(del.dataset.teamDel || "");
       });
       periodSelect.addEventListener("change", () => {
         state.period = periodSelect.value as PeriodKind | "all";
@@ -846,6 +930,16 @@ export async function renderArena(): Promise<PageResult> {
         const target = e.target as HTMLElement;
         if (target.closest("[data-open-periods]")) {
           openConfig();
+          return;
+        }
+        const pick = target.closest<HTMLElement>("[data-team-pick]");
+        if (pick) {
+          pickTeam(pick.dataset.teamPick || "");
+          return;
+        }
+        const del = target.closest<HTMLElement>("[data-team-del]");
+        if (del) {
+          removeTeam(del.dataset.teamDel || "");
           return;
         }
         const openBtn = target.closest<HTMLElement>("[data-arena-open]");
