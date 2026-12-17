@@ -296,6 +296,7 @@ export interface ArenaDamage {
 
 export interface ArenaSkillDamage {
   skill: number;
+  name: string;
   damage: number;
   hits: number;
 }

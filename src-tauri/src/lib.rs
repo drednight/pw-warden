@@ -4511,8 +4511,22 @@ fn gvg_report_many_period(
 }
 
 #[tauri::command]
-fn arena_report() -> Result<arena::ArenaReport, String> {
-    Ok(arena::build_report())
+fn arena_report(state: tauri::State<DbState>) -> Result<arena::ArenaReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    let mut skill_names: HashMap<u32, String> = HashMap::new();
+    if let Ok(mut stmt) = db.connection().prepare("SELECT id,name FROM skill_names") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))
+        }) {
+            for (id, name) in rows.flatten() {
+                if !name.trim().is_empty() {
+                    skill_names.insert(id, name);
+                }
+            }
+        }
+    }
+    Ok(arena::build_report(&skill_names))
 }
 
 /// Список ГВГ-событий (дата + окно) со всеми источниками.

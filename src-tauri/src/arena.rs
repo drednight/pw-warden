@@ -68,6 +68,7 @@ pub struct ArenaMatch {
 #[derive(Clone, Debug, Serialize)]
 pub struct ArenaSkillDamage {
     pub skill: u32,
+    pub name: String,
     pub damage: u64,
     pub hits: u32,
 }
@@ -382,6 +383,7 @@ fn analyze_stream(
     session_path: &str,
     stream: u32,
     my_nick: &str,
+    skill_names: &HashMap<u32, String>,
 ) -> Option<ArenaMatch> {
     let buf = std::fs::read(path).ok()?;
     let mut packets = Vec::new();
@@ -665,8 +667,28 @@ fn analyze_stream(
         })
         .collect();
 
-    let observer_out = build_observer_details(&obs_out_raw, &eid2part, &participants);
-    let observer_in = build_observer_details(&obs_in_raw, &eid2part, &participants);
+    let observer_out = build_observer_details(&obs_out_raw, &eid2part, &participants, skill_names);
+    let observer_in = build_observer_details(&obs_in_raw, &eid2part, &participants, skill_names);
+    if let Some(li) = local_idx {
+        for r in &observer_out {
+            if let Some(ti) = r.idx {
+                if ti != li && r.damage > 0 {
+                    let e = matrix.entry((li, ti)).or_insert((0, 0));
+                    e.0 = e.0.saturating_add(r.damage);
+                    e.1 = e.1.saturating_add(r.hits);
+                }
+            }
+        }
+        for r in &observer_in {
+            if let Some(ai) = r.idx {
+                if ai != li && r.damage > 0 {
+                    let e = matrix.entry((ai, li)).or_insert((0, 0));
+                    e.0 = e.0.saturating_add(r.damage);
+                    e.1 = e.1.saturating_add(r.hits);
+                }
+            }
+        }
+    }
 
     let mut damage_vec: Vec<ArenaDamage> = matrix
         .into_iter()
@@ -695,7 +717,7 @@ fn analyze_stream(
         note.push_str("Бой без урона: соперник не появился/вышел, засчитана техническая победа. ");
     }
     if local_idx.is_some() && !no_fight {
-        note.push_str("Сервер не присылает наблюдателю его собственные удары: урон наблюдателя и урон по нему показаны итогом из пакета 446, в матрице — только удары между остальными игроками.");
+        note.push_str("Сервер не присылает наблюдателю его собственные удары: итог урона наблюдателя и по нему — из пакета 446, а в матрице его строка/столбец — детализация из команд 142/144 (часть автоатак может не входить).");
     } else if local_idx.is_none() && !no_fight {
         note.push_str("Наблюдатель не сопоставлен с записью итога: в матрице только записанные удары между остальными игроками.");
     }
@@ -729,6 +751,7 @@ fn build_observer_details(
     rows: &[(u32, u32, u32)],
     eid2part: &HashMap<u32, usize>,
     participants: &[ArenaPlayer],
+    skill_names: &HashMap<u32, String>,
 ) -> Vec<ArenaObserverDamage> {
     let mut by: HashMap<u32, (u64, u64, HashMap<u32, (u64, u32)>)> = HashMap::new();
     for &(id, skill, dmg) in rows {
@@ -750,6 +773,14 @@ fn build_observer_details(
                 .into_iter()
                 .map(|(skill, (damage, hits))| ArenaSkillDamage {
                     skill,
+                    name: if skill == 0 {
+                        "авто".to_string()
+                    } else {
+                        skill_names
+                            .get(&skill)
+                            .cloned()
+                            .unwrap_or_else(|| format!("навык {skill}"))
+                    },
                     damage,
                     hits: hits as u32,
                 })
@@ -803,7 +834,7 @@ fn session_dirs() -> Vec<PathBuf> {
 }
 
 /// Все бои Арены Авроры из расшифрованных записей.
-pub fn build_report() -> ArenaReport {
+pub fn build_report(skill_names: &HashMap<u32, String>) -> ArenaReport {
     let my_nick = crate::settings::Settings::load().my_nick;
     let mut dirs = session_dirs();
     // Свежие записи сверху (по времени изменения папки).
@@ -843,7 +874,7 @@ pub fn build_report() -> ArenaReport {
         for stream in streams {
             let path = streams_dir.join(format!("s2c_{stream}.bin"));
             if let Some(m) =
-                analyze_stream(&path, &session, &session_path, stream, &local_hint)
+                analyze_stream(&path, &session, &session_path, stream, &local_hint, skill_names)
             {
                 matches.push(m);
                 found_in_session = true;
@@ -863,6 +894,32 @@ pub fn build_report() -> ArenaReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_skills_use_names_from_catalog() {
+        let mut names = HashMap::new();
+        names.insert(7933, "Пань Гу·Беглый огонь".to_string());
+        let parts = vec![ArenaPlayer {
+            side: 1,
+            name: "Цель".into(),
+            class: String::new(),
+            clan: String::new(),
+            kills: 0,
+            deaths: 0,
+            rating: 0,
+            wins: 0,
+            games: 0,
+            damage_out: 0,
+            damage_in: 0,
+            local: false,
+        }];
+        let map = HashMap::from([(100u32, 0usize)]);
+        let rows = vec![(100, 7933, 500), (100, 0, 50)];
+        let out = build_observer_details(&rows, &map, &parts, &names);
+        assert_eq!(out[0].skills[0].name, "Пань Гу·Беглый огонь");
+        let auto = out[0].skills.iter().find(|s| s.skill == 0).unwrap();
+        assert_eq!(auto.name, "авто");
+    }
 
     #[test]
     fn strips_team_suffix() {

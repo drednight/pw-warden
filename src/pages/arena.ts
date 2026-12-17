@@ -76,7 +76,7 @@ function matrixHtml(m: ArenaMatch): string {
       <thead><tr><th>Атакующий ↓ / цель →</th>${head}</tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    <div class="muted arena-matrix-note">Только записанные в этом потоке удары между остальными игроками (маркеры урона). Урон наблюдателя и по наблюдателю — в блоках 142/144 выше и итогом из пакета 446.</div>
+    <div class="muted arena-matrix-note">Удары между остальными игроками — из маркеров урона этого потока; строка и столбец наблюдателя — детализация из команд 142/144 (часть автоатак может не входить). Итог урона наблюдателя и по нему — в таблицах участников из пакета 446.</div>
   </details>`;
 }
 
@@ -86,7 +86,7 @@ function observerPanel(title: string, rows: ArenaObserverDamage[]): string {
   if (!rows.length) return "";
   const tr = rows.map((r) => {
     const skills = r.skills
-      .map((s) => `#${s.skill} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`)
+      .map((s) => `${esc(s.name || `#${s.skill}`)} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`)
       .join(", ");
     return `<tr>
       <td class="nm">${esc(r.name)}${r.idx == null ? ` <span class="tag">юнит</span>` : ""}</td>
