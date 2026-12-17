@@ -108,6 +108,8 @@ pub struct ArenaDamage {
     pub target: usize,
     pub damage: u64,
     pub hits: u32,
+    /// Разбивка урона пары по навыкам (включая 142/144 для наблюдателя).
+    pub skills: Vec<ArenaSkillDamage>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -590,6 +592,7 @@ fn analyze_stream(
 
     // Урон из маркеров этого потока.
     let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
+    let mut pair_skills: HashMap<(usize, usize), HashMap<u32, (u64, u32)>> = HashMap::new();
     let mut rec_out = vec![0u64; res.records.len()];
     let mut rec_in = vec![0u64; res.records.len()];
     let mut hits_total = 0u32;
@@ -604,6 +607,9 @@ fn analyze_stream(
         let e = matrix.entry((ai, ti)).or_insert((0, 0));
         e.0 = e.0.saturating_add(dmg);
         e.1 = e.1.saturating_add(1);
+        let se = pair_skills.entry((ai, ti)).or_default().entry(h.skill).or_insert((0, 0));
+        se.0 = se.0.saturating_add(dmg);
+        se.1 = se.1.saturating_add(1);
         rec_out[ai] = rec_out[ai].saturating_add(dmg);
         rec_in[ti] = rec_in[ti].saturating_add(dmg);
         hits_total = hits_total.saturating_add(1);
@@ -670,34 +676,57 @@ fn analyze_stream(
     let observer_out = build_observer_details(&obs_out_raw, &eid2part, &participants, skill_names);
     let observer_in = build_observer_details(&obs_in_raw, &eid2part, &participants, skill_names);
     if let Some(li) = local_idx {
-        for r in &observer_out {
-            if let Some(ti) = r.idx {
-                if ti != li && r.damage > 0 {
-                    let e = matrix.entry((li, ti)).or_insert((0, 0));
-                    e.0 = e.0.saturating_add(r.damage);
-                    e.1 = e.1.saturating_add(r.hits);
-                }
+        for &(id, skill, dmg) in &obs_out_raw {
+            let Some(&ti) = eid2part.get(&id) else { continue };
+            if ti == li || dmg == 0 {
+                continue;
             }
+            let dmg = dmg as u64;
+            let e = matrix.entry((li, ti)).or_insert((0, 0));
+            e.0 = e.0.saturating_add(dmg);
+            e.1 = e.1.saturating_add(1);
+            let se = pair_skills.entry((li, ti)).or_default().entry(skill).or_insert((0, 0));
+            se.0 = se.0.saturating_add(dmg);
+            se.1 = se.1.saturating_add(1);
         }
-        for r in &observer_in {
-            if let Some(ai) = r.idx {
-                if ai != li && r.damage > 0 {
-                    let e = matrix.entry((ai, li)).or_insert((0, 0));
-                    e.0 = e.0.saturating_add(r.damage);
-                    e.1 = e.1.saturating_add(r.hits);
-                }
+        for &(id, skill, dmg) in &obs_in_raw {
+            let Some(&ai) = eid2part.get(&id) else { continue };
+            if ai == li || dmg == 0 {
+                continue;
             }
+            let dmg = dmg as u64;
+            let e = matrix.entry((ai, li)).or_insert((0, 0));
+            e.0 = e.0.saturating_add(dmg);
+            e.1 = e.1.saturating_add(1);
+            let se = pair_skills.entry((ai, li)).or_default().entry(skill).or_insert((0, 0));
+            se.0 = se.0.saturating_add(dmg);
+            se.1 = se.1.saturating_add(1);
         }
     }
 
     let mut damage_vec: Vec<ArenaDamage> = matrix
         .into_iter()
         .filter(|(_, (d, _))| *d > 0)
-        .map(|((attacker, target), (dmg, hits))| ArenaDamage {
-            attacker,
-            target,
-            damage: dmg,
-            hits,
+        .map(|((attacker, target), (dmg, hits))| {
+            let mut skills: Vec<ArenaSkillDamage> = pair_skills
+                .remove(&(attacker, target))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(skill, (damage, n))| ArenaSkillDamage {
+                    skill,
+                    name: skill_label(skill, skill_names),
+                    damage,
+                    hits: n,
+                })
+                .collect();
+            skills.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
+            ArenaDamage {
+                attacker,
+                target,
+                damage: dmg,
+                hits,
+                skills,
+            }
         })
         .collect();
     damage_vec.sort_by(|a, b| {
@@ -747,6 +776,17 @@ fn analyze_stream(
     })
 }
 
+fn skill_label(skill: u32, skill_names: &HashMap<u32, String>) -> String {
+    if skill == 0 {
+        "авто".to_string()
+    } else {
+        skill_names
+            .get(&skill)
+            .cloned()
+            .unwrap_or_else(|| format!("навык {skill}"))
+    }
+}
+
 fn build_observer_details(
     rows: &[(u32, u32, u32)],
     eid2part: &HashMap<u32, usize>,
@@ -773,14 +813,7 @@ fn build_observer_details(
                 .into_iter()
                 .map(|(skill, (damage, hits))| ArenaSkillDamage {
                     skill,
-                    name: if skill == 0 {
-                        "авто".to_string()
-                    } else {
-                        skill_names
-                            .get(&skill)
-                            .cloned()
-                            .unwrap_or_else(|| format!("навык {skill}"))
-                    },
+                    name: skill_label(skill, skill_names),
                     damage,
                     hits: hits as u32,
                 })
