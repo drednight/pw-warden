@@ -19,6 +19,9 @@ export interface ArenaConfig {
   /** Сохранённые команды, по которым ведётся статистика. */
   teams: string[];
   periods: PeriodRange[];
+  /** Выбранные фильтры страницы (переживают переход по разделам). */
+  period: PeriodKind | "all";
+  gear: GearKind | "all";
   rewardFights: number;
   rewardWins: number;
 }
@@ -28,6 +31,8 @@ export const DEFAULT_ARENA_CONFIG: ArenaConfig = {
   character: "",
   teams: [],
   periods: [],
+  period: "all",
+  gear: "all",
   rewardFights: 0,
   rewardWins: 0,
 };

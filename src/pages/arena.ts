@@ -35,11 +35,17 @@ function loadConfig(): ArenaConfig {
     }
     // Старые настройки хранили одну команду: переносим её в список.
     if (!teams) teams = team.trim() ? [team.trim()] : [];
+    const period = PERIOD_KINDS.includes(parsed.period as PeriodKind)
+      ? (parsed.period as PeriodKind)
+      : "all";
+    const gear = parsed.gear === "own" || parsed.gear === "equal" ? parsed.gear : "all";
     return {
       team,
       character: typeof parsed.character === "string" ? parsed.character : "",
       teams,
       periods: Array.isArray(parsed.periods) ? parsed.periods : [],
+      period,
+      gear,
       rewardFights: Number(parsed.rewardFights) || 0,
       rewardWins: Number(parsed.rewardWins) || 0,
     };
@@ -627,16 +633,19 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
 .arena-match-title{font-weight:700;color:var(--heading);margin-bottom:6px}
 @media print{
   body{padding:0}
+  h1{font-size:19px;margin-bottom:2px}
+  .card{margin:8px 0}
   .arena-match + .arena-match{break-before:page;page-break-before:always}
   .arena-export-extra{break-before:page;page-break-before:always}
-  .card>.hd,.card>.bd{padding:6px 8px}
-  .arena-summary{margin-bottom:6px}
-  .arena-timeline{margin-bottom:6px;padding:4px 7px}
-  .arena-timeline-hd{font-size:10px;margin-bottom:3px}
-  .arena-timeline-track{padding-bottom:11px}
-  .arena-timeline-list{grid-template-columns:repeat(3,1fr);font-size:8.5px;gap:1px 8px}
+  .card>.hd,.card>.bd{padding:5px 7px}
+  .arena-summary{margin-bottom:4px}
+  .arena-score{font-size:20px}
+  .arena-timeline{margin-bottom:5px;padding:3px 6px}
+  .arena-timeline-hd{font-size:9.5px;margin-bottom:2px}
+  .arena-timeline-track{padding-bottom:10px}
+  .arena-timeline-list{grid-template-columns:repeat(4,1fr);font-size:8px;line-height:1.25;gap:0 7px}
   .arena-timeline-empty{font-size:9px}
-  .arena-parts{grid-template-columns:1fr 1fr !important;gap:8px}
+  .arena-parts{grid-template-columns:1fr 1fr !important;gap:6px;margin-bottom:6px}
   .arena-detail-parts{grid-template-columns:1fr 1fr !important}
   .arena-part{break-inside:avoid;page-break-inside:avoid}
   thead{display:table-header-group}
@@ -646,9 +655,9 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
   .arena-matrix th,.arena-matrix td{padding:1px 2px}
   .arena-matrix th:first-child,.arena-matrix td:first-child{width:104px}
   .arena-table{font-size:9px}
-  .arena-table th,.arena-table td{padding:2px 3px}
-  .arena-localnote{margin:3px 0 5px}
-  .arena-matrix-note{font-size:9.5px;margin-top:4px}
+  .arena-table th,.arena-table td{padding:1px 3px}
+  .arena-localnote{margin:2px 0 4px}
+  .arena-matrix-note{font-size:9px;margin-top:3px}
 }
 `;
 
@@ -807,8 +816,8 @@ export async function renderArena(): Promise<PageResult> {
   const characters = uniqueCharacters(matches);
   const cfg = loadConfig();
   const state = {
-    period: "all" as PeriodKind | "all",
-    gear: "all" as GearKind | "all",
+    period: cfg.period,
+    gear: cfg.gear,
   };
 
   return {
@@ -844,6 +853,10 @@ export async function renderArena(): Promise<PageResult> {
             </select>
           </label>
           <button class="btn sm" id="arena-periods-btn" title="Настроить интервалы Сезон/Активность/Межсезонье и пороги наград">Периоды и награды…</button>
+          <button class="btn sm" id="arena-reset-filters" title="Сбросить команду, персонажа, период и шмот (сохранённые команды и периоды останутся)">Сбросить фильтры</button>
+          <span style="flex:1"></span>
+          <button class="btn sm" id="arena-export-filter-html" title="Выгрузить только бои, попавшие под текущие фильтры">⇩ Выборка HTML</button>
+          <button class="btn sm" id="arena-export-filter-pdf" title="Сохранить только бои, попавшие под текущие фильтры, в PDF">⇩ Выборка PDF</button>
         </div>
         <div class="arena-team-bar" id="arena-team-bar"></div>
         <div class="muted" style="font-size:11px;margin-top:6px">Бои Арены идут 19:00–23:30 МСК. Свой шмот: Среда, Пятница, Воскресенье, Понедельник. Равный шмот: Четверг, Суббота, Вторник. Неделя наград считается со среды. Можно сохранить несколько своих команд и переключаться между ними.</div>
@@ -857,6 +870,13 @@ export async function renderArena(): Promise<PageResult> {
       const teamBar = root.querySelector<HTMLElement>("#arena-team-bar")!;
       const periodSelect = root.querySelector<HTMLSelectElement>("#arena-period")!;
       const gearSelect = root.querySelector<HTMLSelectElement>("#arena-gear")!;
+      if (periodSelect && state.period !== "all" && !cfg.periods.some((p) => p.kind === state.period)) {
+        state.period = "all";
+        cfg.period = "all";
+        saveConfig(cfg);
+      }
+      if (periodSelect) periodSelect.value = state.period;
+      if (gearSelect) gearSelect.value = state.gear;
 
       const sameTeam = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
       const pickTeam = (name: string) => {
@@ -882,6 +902,15 @@ export async function renderArena(): Promise<PageResult> {
         saveConfig(cfg);
         draw();
       };
+      let currentVisible: ArenaMatch[] = [];
+      const selectionTitle = () => {
+        const parts: string[] = [];
+        if (cfg.team.trim()) parts.push(`команда «${cfg.team.trim()}»`);
+        if (cfg.character.trim()) parts.push(`персонаж «${cfg.character.trim()}»`);
+        if (state.period !== "all") parts.push(PERIOD_LABELS[state.period]);
+        if (state.gear !== "all") parts.push(gearLabel(state.gear));
+        return `Арена — выборка${parts.length ? " · " + parts.join(" · ") : ""}`;
+      };
 
       const draw = () => {
         const teamBase = filterArenaMatches(matches, cfg, { team: cfg.team, character: cfg.character, period: "all", gear: state.gear });
@@ -894,6 +923,7 @@ export async function renderArena(): Promise<PageResult> {
           : `<span class="muted">пока нет — введите название и нажмите «＋ В команды»</span>`}`;
         const visibleSet = new Set(filtered);
         const visible = matches.map((m, mi) => ({ m, mi })).filter((x) => visibleSet.has(x.m));
+        currentVisible = visible.map((x) => x.m);
         const finished = filtered.filter((m) => m.status === "finished");
         const withFight = finished.filter((m) => m.damage.length > 0 || m.team_damage.some((x) => x > 0));
         const wins = finished.filter((m) => m.local_team && m.winner && m.local_team === m.winner).length;
@@ -1039,18 +1069,38 @@ export async function renderArena(): Promise<PageResult> {
       });
       periodSelect.addEventListener("change", () => {
         state.period = periodSelect.value as PeriodKind | "all";
+        cfg.period = state.period;
+        saveConfig(cfg);
         draw();
       });
       gearSelect.addEventListener("change", () => {
         state.gear = gearSelect.value as GearKind | "all";
+        cfg.gear = state.gear;
+        saveConfig(cfg);
         draw();
       });
       const openConfig = () => openArenaConfigDialog(cfg, () => {
         teamInput.value = cfg.team;
         if (state.period !== "all" && !cfg.periods.some((p) => p.kind === state.period)) {
           state.period = "all";
+          cfg.period = "all";
+          saveConfig(cfg);
           periodSelect.value = "all";
         }
+        draw();
+      });
+      root.querySelector("#arena-reset-filters")?.addEventListener("click", () => {
+        cfg.team = "";
+        cfg.character = "";
+        cfg.period = "all";
+        cfg.gear = "all";
+        state.period = "all";
+        state.gear = "all";
+        teamInput.value = "";
+        charInput.value = "";
+        periodSelect.value = "all";
+        gearSelect.value = "all";
+        saveConfig(cfg);
         draw();
       });
       root.querySelector("#arena-periods-btn")?.addEventListener("click", openConfig);
@@ -1095,11 +1145,18 @@ export async function renderArena(): Promise<PageResult> {
       root.querySelector("#arena-export-pdf")?.addEventListener("click", () => {
         void exportPdf(exportArenaHtml(matches, "Арена — весь разбор", true), "Арена — весь разбор");
       });
+      const exportSelection = (pdf: boolean) => {
+        if (!currentVisible.length) {
+          alert("По текущим фильтрам нет боёв для выгрузки.");
+          return;
+        }
+        const title = selectionTitle();
+        if (pdf) void exportPdf(exportArenaHtml(currentVisible, title, true), fileStem(title));
+        else void exportHtml(exportArenaHtml(currentVisible, title, false), fileStem(title));
+      };
+      root.querySelector("#arena-export-filter-html")?.addEventListener("click", () => exportSelection(false));
+      root.querySelector("#arena-export-filter-pdf")?.addEventListener("click", () => exportSelection(true));
 
-      if (!cfg.periods.some((p) => p.kind === state.period) && state.period !== "all") {
-        state.period = "all";
-        periodSelect.value = "all";
-      }
       draw();
     },
   };
