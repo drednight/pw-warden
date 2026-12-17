@@ -6,6 +6,7 @@ import {
   DEFAULT_ARENA_CONFIG,
   PERIOD_KINDS,
   PERIOD_LABELS,
+  arenaSummaryCsv,
   characterTeams,
   filterArenaMatches,
   gearKind,
@@ -809,6 +810,15 @@ async function exportPdf(html: string, name: string): Promise<void> {
   }
 }
 
+async function exportCsv(text: string, name: string): Promise<void> {
+  try {
+    const path = await saveTextFile("\uFEFF" + text, name, "csv");
+    if (path) alert("Сохранено:\n" + path);
+  } catch (e) {
+    alert(String(e));
+  }
+}
+
 // ---------- страница ----------
 
 export async function renderArena(): Promise<PageResult> {
@@ -859,6 +869,7 @@ export async function renderArena(): Promise<PageResult> {
           <span style="flex:1"></span>
           <button class="btn sm" id="arena-export-filter-html" title="Выгрузить только бои, попавшие под текущие фильтры">⇩ Выборка HTML</button>
           <button class="btn sm" id="arena-export-filter-pdf" title="Сохранить только бои, попавшие под текущие фильтры, в PDF">⇩ Выборка PDF</button>
+          <button class="btn sm" id="arena-export-filter-csv" title="Выгрузить сводку выборки (команды, игроки, недели, бои) в CSV для Excel">⇩ Выборка CSV</button>
         </div>
         <div class="arena-team-bar" id="arena-team-bar"></div>
         <div class="muted" style="font-size:11px;margin-top:6px">Бои Арены идут 19:00–23:30 МСК. Свой шмот: Среда, Пятница, Воскресенье, Понедельник. Равный шмот: Четверг, Суббота, Вторник. Неделя наград считается со среды. Можно сохранить несколько своих команд и переключаться между ними.</div>
@@ -1158,6 +1169,14 @@ export async function renderArena(): Promise<PageResult> {
       };
       root.querySelector("#arena-export-filter-html")?.addEventListener("click", () => exportSelection(false));
       root.querySelector("#arena-export-filter-pdf")?.addEventListener("click", () => exportSelection(true));
+      root.querySelector("#arena-export-filter-csv")?.addEventListener("click", () => {
+        if (!currentVisible.length) {
+          alert("По текущим фильтрам нет боёв для выгрузки.");
+          return;
+        }
+        const title = selectionTitle();
+        void exportCsv(arenaSummaryCsv(currentVisible, cfg, title), fileStem(title));
+      });
 
       draw();
     },

@@ -1,5 +1,6 @@
 /** Чистая логика страницы «Арена»: шмот по дню недели, недели с среды, команда и периоды. */
 import type { ArenaMatch } from "../types";
+import { mskTime } from "../util";
 
 export type GearKind = "own" | "equal";
 export type PeriodKind = "season" | "activity" | "offseason";
@@ -322,4 +323,187 @@ export function periodBreakdown(matches: ArenaMatch[], team: string, ranges: Per
     }
   }
   return PERIOD_KINDS.map((kind) => out.get(kind)!);
+}
+
+export interface TeamOverviewRow {
+  team: string;
+  matches: number;
+  wins: number;
+  losses: number;
+  players: number;
+  kills: number;
+  deaths: number;
+  damage: number;
+  rating: number;
+  ratingDelta: number;
+}
+
+/** Сводка по всем командам из выборки (для карточки и CSV). */
+export function allTeamStats(matches: ArenaMatch[]): TeamOverviewRow[] {
+  interface Acc extends TeamOverviewRow {
+    lastTs: number;
+    names: Set<string>;
+  }
+  const by = new Map<string, Acc>();
+  for (const m of matches) {
+    if (m.status !== "finished") continue;
+    const ts = m.started_at ?? 0;
+    for (const side of [1, 2] as const) {
+      const name = (m.teams[side - 1] ?? "").trim() || `Команда ${side}`;
+      let e = by.get(name);
+      if (!e) {
+        e = {
+          team: name, matches: 0, wins: 0, losses: 0, players: 0,
+          kills: 0, deaths: 0, damage: 0, rating: 0, ratingDelta: 0, lastTs: 0, names: new Set(),
+        };
+        by.set(name, e);
+      }
+      e.matches += 1;
+      if (m.winner === side) e.wins += 1;
+      else if (m.winner) e.losses += 1;
+      e.kills += m.score[side - 1] ?? 0;
+      e.deaths += m.deaths[side - 1] ?? 0;
+      e.damage += m.team_damage[side - 1] ?? 0;
+      e.ratingDelta += m.team_rating_delta[side - 1] ?? 0;
+      if (ts >= e.lastTs) {
+        e.lastTs = ts;
+        e.rating = m.team_rating[side - 1] ?? 0;
+      }
+      for (const p of m.participants) if (p.side === side) e.names.add(p.name);
+    }
+  }
+  return [...by.values()]
+    .map(({ lastTs: _lastTs, names, ...row }) => ({ ...row, players: names.size }))
+    .sort((a, b) => b.matches - a.matches || b.wins - a.wins || a.team.localeCompare(b.team, "ru"));
+}
+
+export interface PlayerSummaryRow {
+  team: string;
+  name: string;
+  clan: string;
+  cls: string;
+  games: number;
+  wins: number;
+  losses: number;
+  kills: number;
+  deaths: number;
+  damageOut: number;
+  damageIn: number;
+  rating: number;
+}
+
+/** Сводка по всем игрокам выборки с привязкой к команде боя. */
+export function allPlayerStats(matches: ArenaMatch[]): PlayerSummaryRow[] {
+  interface Acc extends PlayerSummaryRow {
+    lastTs: number;
+  }
+  const by = new Map<string, Acc>();
+  for (const m of matches) {
+    if (m.status !== "finished") continue;
+    const ts = m.started_at ?? 0;
+    for (const p of m.participants) {
+      const team = (m.teams[p.side - 1] ?? "").trim() || `Команда ${p.side}`;
+      const key = `${team}\u0001${p.name}`;
+      let e = by.get(key);
+      if (!e) {
+        e = {
+          team, name: p.name, clan: "", cls: "", games: 0, wins: 0, losses: 0,
+          kills: 0, deaths: 0, damageOut: 0, damageIn: 0, rating: 0, lastTs: 0,
+        };
+        by.set(key, e);
+      }
+      e.games += 1;
+      if (m.winner === p.side) e.wins += 1;
+      else if (m.winner) e.losses += 1;
+      e.kills += p.kills;
+      e.deaths += p.deaths;
+      e.damageOut += p.damage_out;
+      e.damageIn += p.damage_in;
+      if (ts >= e.lastTs) {
+        e.lastTs = ts;
+        e.rating = p.rating;
+        e.clan = p.clan;
+        e.cls = p.class;
+      }
+    }
+  }
+  return [...by.values()]
+    .map(({ lastTs: _lastTs, ...row }) => row)
+    .sort(
+      (a, b) =>
+        a.team.localeCompare(b.team, "ru") ||
+        b.games - a.games ||
+        b.damageOut - a.damageOut ||
+        a.name.localeCompare(b.name, "ru"),
+    );
+}
+
+function csvCell(v: unknown): string {
+  const s = String(v ?? "");
+  return /[";\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function csvLine(cells: unknown[]): string {
+  return cells.map(csvCell).join(";");
+}
+
+function csvClock(t: number): string {
+  const total = Math.max(0, Math.floor(t));
+  return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`;
+}
+
+/** CSV сводки выборки: команды, игроки, недели и список боёв. */
+export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: string): string {
+  const lines: string[] = [];
+  const finished = matches.filter((m) => m.status === "finished");
+  lines.push(csvLine([title]));
+  lines.push(csvLine(["Сформировано", `${mskTime(Date.now() / 1000)} МСК`, "Боёв", matches.length, "Завершённых", finished.length]));
+  lines.push("");
+
+  lines.push("КОМАНДЫ");
+  lines.push(csvLine(["Команда", "Боёв", "Побед", "Поражений", "Игроков", "Убийств", "Смертей", "Урон", "Рейтинг", "Δ рейтинга"]));
+  for (const t of allTeamStats(matches)) {
+    lines.push(csvLine([t.team, t.matches, t.wins, t.losses, t.players, t.kills, t.deaths, t.damage, t.rating, t.ratingDelta]));
+  }
+  lines.push("");
+
+  lines.push("ИГРОКИ");
+  lines.push(csvLine(["Команда", "Игрок", "Клан", "Класс", "Боёв", "Побед", "Поражений", "Убийств", "Смертей", "Урон", "Получено", "Рейтинг"]));
+  for (const p of allPlayerStats(matches)) {
+    lines.push(csvLine([p.team, p.name, p.clan, p.cls, p.games, p.wins, p.losses, p.kills, p.deaths, p.damageOut, p.damageIn, p.rating]));
+  }
+  lines.push("");
+
+  lines.push("НЕДЕЛИ");
+  lines.push(csvLine(["Неделя", "Боёв", "Свой шмот", "Равный шмот", "Побед", "Поражений"]));
+  for (const w of weekSummary(matches, cfg.team)) {
+    lines.push(csvLine([w.label, w.matches, w.own, w.equal, w.wins, w.losses]));
+  }
+  lines.push("");
+
+  lines.push("БОИ");
+  lines.push(csvLine(["Дата и время МСК", "Команда 1", "Команда 2", "Победитель", "Счёт", "Длительность", "Шмот", "Период", "Урон 1", "Урон 2"]));
+  for (const m of matches) {
+    if (m.status !== "finished") {
+      lines.push(csvLine([m.started_at ? mskTime(m.started_at) : "", m.teams[0] ?? "", m.teams[1] ?? "", "", "", "", "", "", "", ""]));
+      continue;
+    }
+    const kind = gearKind(m.started_at);
+    const period = matchPeriodKind(m, cfg.periods);
+    lines.push(
+      csvLine([
+        m.started_at ? mskTime(m.started_at) : "",
+        m.teams[0] ?? "",
+        m.teams[1] ?? "",
+        m.winner ? (m.teams[m.winner - 1] ?? "") : "",
+        `${m.score[0] ?? 0}:${m.score[1] ?? 0}`,
+        csvClock(m.duration || 0),
+        kind ? gearLabel(kind) : "",
+        period ? PERIOD_LABELS[period] : "",
+        m.team_damage[0] ?? 0,
+        m.team_damage[1] ?? 0,
+      ]),
+    );
+  }
+  return lines.join("\r\n") + "\r\n";
 }

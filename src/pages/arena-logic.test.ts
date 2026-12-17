@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { ArenaMatch, ArenaPlayer } from "../types";
 import {
+  allPlayerStats,
+  allTeamStats,
+  arenaSummaryCsv,
   characterTeams,
   filterArenaMatches,
   gearKind,
@@ -149,5 +152,54 @@ describe("arena-logic: шмот и недели", () => {
       games: 2, wins: 1, losses: 1, kills: 3, deaths: 4,
       damageOut: 1500, damageIn: 1300, rating: 2050, bestRating: 2100, clan: "",
     });
+  });
+
+  it("собирает сводку команд/игроков и CSV выборки", () => {
+    const m1 = match({
+      started_at: msk(2026, 12, 16),
+      teams: ["Альфа", "Бета"],
+      winner: 1,
+      score: [3, 1],
+      deaths: [1, 3],
+      team_damage: [1000, 500],
+      team_rating: [2000, 1900],
+      team_rating_delta: [12, -12],
+      participants: [
+        player(1, "Герой", { kills: 2, deaths: 1, damage_out: 800, damage_in: 200 }),
+        player(2, "Враг", { kills: 1, deaths: 2, damage_out: 400, damage_in: 600 }),
+      ],
+    });
+    const m2 = match({
+      started_at: msk(2026, 12, 17),
+      teams: ["Альфа", "Гамма"],
+      winner: 2,
+      score: [0, 2],
+      deaths: [2, 0],
+      team_damage: [300, 900],
+      team_rating: [1990, 1800],
+      team_rating_delta: [-10, 15],
+      participants: [
+        player(1, "Герой", { kills: 0, deaths: 2, damage_out: 300, damage_in: 900 }),
+        player(2, "Новый", { kills: 2, deaths: 0, damage_out: 900, damage_in: 300 }),
+      ],
+    });
+    const teams = allTeamStats([m1, m2]);
+    expect(teams.map((t) => [t.team, t.matches, t.wins, t.losses, t.players])).toEqual([
+      ["Альфа", 2, 1, 1, 1],
+      ["Гамма", 1, 1, 0, 1],
+      ["Бета", 1, 0, 1, 1],
+    ]);
+    const players = allPlayerStats([m1, m2]);
+    expect(players.find((p) => p.team === "Альфа" && p.name === "Герой")).toMatchObject({
+      games: 2, wins: 1, losses: 1, damageOut: 1100, damageIn: 1100, rating: 2000,
+    });
+    const csv = arenaSummaryCsv([m1, m2], { ...DEFAULT_ARENA_CONFIG, team: "Альфа" }, "Тестовая выборка");
+    expect(csv).toContain("Тестовая выборка");
+    expect(csv).toContain("КОМАНДЫ");
+    expect(csv).toContain("ИГРОКИ");
+    expect(csv).toContain("НЕДЕЛИ");
+    expect(csv).toContain("БОИ");
+    expect(csv).toContain("Альфа;2;1;1;1;3;3;1300;1990;2");
+    expect(csv).toContain("Свой шмот;Равный шмот");
   });
 });
