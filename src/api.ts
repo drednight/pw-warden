@@ -604,6 +604,12 @@ export async function arenaReport(): Promise<ArenaReport> {
   return invoke<ArenaReport>("arena_report");
 }
 
+/** Сохранить HTML-отчёт Арены как PDF в `Данные\отчёты\Арена`. */
+export async function arenaPdf(html: string, name: string): Promise<string> {
+  if (!inTauri()) return "";
+  return invoke<string>("arena_pdf", { html, name });
+}
+
 /** Монитор зоны: кто был в локации и что о нём известно. */
 export async function zoneReport(session: string): Promise<ZoneReport> {
   if (!inTauri()) return { session, zones: [], note: "монитор зоны доступен только в приложении PW Warden" };

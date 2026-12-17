@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::parse::damage;
-use crate::parse::frame::Pkt;
+use crate::parse::frame::{PacketTimes, Pkt};
 
 const CLASSES: [&str; 17] = [
     "Воин", "Маг", "Шаман", "Друид", "Оборотень", "Убийца", "Лучник", "Жрец", "Страж", "Мистик",
@@ -62,7 +62,20 @@ pub struct ArenaMatch {
     pub observer_out: Vec<ArenaObserverDamage>,
     /// Урон по наблюдателю от атакующих и навыков из команды 144.
     pub observer_in: Vec<ArenaObserverDamage>,
+    /// Время начала боя (Unix-секунды), если удалось взять времена пакетов.
+    pub started_at: Option<f64>,
+    /// Длительность боя от старта 442/первого пакета до итога 446, секунды.
+    pub duration: f64,
     pub note: String,
+}
+
+/// Один удар в таймлайне пары: время от начала боя, навык и урон.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaHit {
+    pub t: Option<f64>,
+    pub skill: u32,
+    pub name: String,
+    pub damage: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -82,6 +95,7 @@ pub struct ArenaObserverDamage {
     pub damage: u64,
     pub hits: u32,
     pub skills: Vec<ArenaSkillDamage>,
+    pub events: Vec<ArenaHit>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -110,6 +124,8 @@ pub struct ArenaDamage {
     pub hits: u32,
     /// Разбивка урона пары по навыкам (включая 142/144 для наблюдателя).
     pub skills: Vec<ArenaSkillDamage>,
+    /// Удары пары по порядку: время от начала боя, навык, урон.
+    pub events: Vec<ArenaHit>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -379,6 +395,18 @@ fn class_name(id: u32) -> String {
         .to_string()
 }
 
+fn relative_time(ts: Option<f64>, start: Option<f64>) -> Option<f64> {
+    Some((ts? - start?).max(0.0))
+}
+
+fn sort_hits(events: &mut [ArenaHit]) {
+    events.sort_by(|a, b| {
+        a.t.unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
 fn analyze_stream(
     path: &Path,
     session: &str,
@@ -386,10 +414,17 @@ fn analyze_stream(
     stream: u32,
     my_nick: &str,
     skill_names: &HashMap<u32, String>,
+    times: Option<&PacketTimes>,
 ) -> Option<ArenaMatch> {
     let buf = std::fs::read(path).ok()?;
     let mut packets = Vec::new();
-    parse_packets(&buf, 0, 0, &mut packets);
+    if let Some(t) = times {
+        let mut cur = t.cursor("s2c");
+        let (_scan, list) = crate::parse::frame::expand(&buf, &mut cur);
+        packets = list;
+    } else {
+        parse_packets(&buf, 0, 0, &mut packets);
+    }
     if packets.is_empty() {
         return None;
     }
@@ -399,10 +434,22 @@ fn analyze_stream(
     let mut guilds: HashMap<u32, String> = HashMap::new();
     let mut start_teams: Option<(String, String)> = None;
     let mut result: Option<RawResult> = None;
-    let mut obs_out_raw: Vec<(u32, u32, u32)> = Vec::new();
-    let mut obs_in_raw: Vec<(u32, u32, u32)> = Vec::new();
+    let mut obs_out_raw: Vec<(u32, u32, u32, Option<f64>)> = Vec::new();
+    let mut obs_in_raw: Vec<(u32, u32, u32, Option<f64>)> = Vec::new();
+    let mut start_ts: Option<f64> = None;
+    let mut end_ts: Option<f64> = None;
+    let mut first_ts: Option<f64> = None;
+    let mut last_ts: Option<f64> = None;
 
     for p in &packets {
+        if let Some(ts) = p.ts {
+            if first_ts.map(|x| ts < x).unwrap_or(true) {
+                first_ts = Some(ts);
+            }
+            if last_ts.map(|x| ts > x).unwrap_or(true) {
+                last_ts = Some(ts);
+            }
+        }
         if p.opcode == 92 && p.depth == 0 && p.len >= 18 {
             let bb = &buf[p.body..p.body + p.len];
             let Some(eid) = be32(bb, 13) else { continue };
@@ -427,11 +474,17 @@ fn analyze_stream(
             match cmd {
                 442 => {
                     if let Some((a, b)) = parse_442(data) {
+                        if start_ts.is_none() {
+                            start_ts = p.ts;
+                        }
                         start_teams = Some((a, b));
                     }
                 }
                 446 => {
                     if let Some(r) = parse_446(data) {
+                        if let Some(ts) = p.ts {
+                            end_ts = Some(ts);
+                        }
                         result = Some(r);
                     }
                 }
@@ -441,7 +494,7 @@ fn analyze_stream(
                         (le32(data, 0), le32(data, 4), le32(data, 8))
                     {
                         if dmg > 0 {
-                            obs_out_raw.push((id, skill, dmg));
+                            obs_out_raw.push((id, skill, dmg, p.ts));
                         }
                     }
                 }
@@ -451,7 +504,7 @@ fn analyze_stream(
                         (le32(data, 0), le32(data, 4), le32(data, 8))
                     {
                         if dmg > 0 {
-                            obs_in_raw.push((id, skill, dmg));
+                            obs_in_raw.push((id, skill, dmg, p.ts));
                         }
                     }
                 }
@@ -482,6 +535,13 @@ fn analyze_stream(
         }
     }
 
+    let started_abs = start_ts.or(first_ts);
+    let ended_abs = end_ts.or(last_ts);
+    let duration = match (started_abs, ended_abs) {
+        (Some(a), Some(b)) if b >= a => b - a,
+        _ => 0.0,
+    };
+
     let Some(res) = result else {
         let teams = start_teams
             .map(|(a, b)| vec![a, b])
@@ -510,6 +570,8 @@ fn analyze_stream(
             local_in: None,
             observer_out: Vec::new(),
             observer_in: Vec::new(),
+            started_at: started_abs,
+            duration,
             note: format!(
                 "Бой начат, но пакета итогов 446 нет. В стартовом списке: {}.",
                 participants.join(", ")
@@ -593,6 +655,7 @@ fn analyze_stream(
     // Урон из маркеров этого потока.
     let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
     let mut pair_skills: HashMap<(usize, usize), HashMap<u32, (u64, u32)>> = HashMap::new();
+    let mut pair_events: HashMap<(usize, usize), Vec<ArenaHit>> = HashMap::new();
     let mut rec_out = vec![0u64; res.records.len()];
     let mut rec_in = vec![0u64; res.records.len()];
     let mut hits_total = 0u32;
@@ -610,6 +673,12 @@ fn analyze_stream(
         let se = pair_skills.entry((ai, ti)).or_default().entry(h.skill).or_insert((0, 0));
         se.0 = se.0.saturating_add(dmg);
         se.1 = se.1.saturating_add(1);
+        pair_events.entry((ai, ti)).or_default().push(ArenaHit {
+            t: relative_time(h.time, started_abs),
+            skill: h.skill,
+            name: skill_label(h.skill, skill_names),
+            damage: h.damage,
+        });
         rec_out[ai] = rec_out[ai].saturating_add(dmg);
         rec_in[ti] = rec_in[ti].saturating_add(dmg);
         hits_total = hits_total.saturating_add(1);
@@ -673,10 +742,22 @@ fn analyze_stream(
         })
         .collect();
 
-    let observer_out = build_observer_details(&obs_out_raw, &eid2part, &participants, skill_names);
-    let observer_in = build_observer_details(&obs_in_raw, &eid2part, &participants, skill_names);
+    let observer_out = build_observer_details(
+        &obs_out_raw,
+        &eid2part,
+        &participants,
+        skill_names,
+        started_abs,
+    );
+    let observer_in = build_observer_details(
+        &obs_in_raw,
+        &eid2part,
+        &participants,
+        skill_names,
+        started_abs,
+    );
     if let Some(li) = local_idx {
-        for &(id, skill, dmg) in &obs_out_raw {
+        for &(id, skill, dmg, ts) in &obs_out_raw {
             let Some(&ti) = eid2part.get(&id) else { continue };
             if ti == li || dmg == 0 {
                 continue;
@@ -688,8 +769,14 @@ fn analyze_stream(
             let se = pair_skills.entry((li, ti)).or_default().entry(skill).or_insert((0, 0));
             se.0 = se.0.saturating_add(dmg);
             se.1 = se.1.saturating_add(1);
+            pair_events.entry((li, ti)).or_default().push(ArenaHit {
+                t: relative_time(ts, started_abs),
+                skill,
+                name: skill_label(skill, skill_names),
+                damage: dmg as u32,
+            });
         }
-        for &(id, skill, dmg) in &obs_in_raw {
+        for &(id, skill, dmg, ts) in &obs_in_raw {
             let Some(&ai) = eid2part.get(&id) else { continue };
             if ai == li || dmg == 0 {
                 continue;
@@ -701,6 +788,12 @@ fn analyze_stream(
             let se = pair_skills.entry((ai, li)).or_default().entry(skill).or_insert((0, 0));
             se.0 = se.0.saturating_add(dmg);
             se.1 = se.1.saturating_add(1);
+            pair_events.entry((ai, li)).or_default().push(ArenaHit {
+                t: relative_time(ts, started_abs),
+                skill,
+                name: skill_label(skill, skill_names),
+                damage: dmg as u32,
+            });
         }
     }
 
@@ -720,12 +813,15 @@ fn analyze_stream(
                 })
                 .collect();
             skills.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
+            let mut events = pair_events.remove(&(attacker, target)).unwrap_or_default();
+            sort_hits(&mut events);
             ArenaDamage {
                 attacker,
                 target,
                 damage: dmg,
                 hits,
                 skills,
+                events,
             }
         })
         .collect();
@@ -772,6 +868,8 @@ fn analyze_stream(
         local_in,
         observer_out,
         observer_in,
+        started_at: started_abs,
+        duration,
         note: note.trim().to_string(),
     })
 }
@@ -788,23 +886,31 @@ fn skill_label(skill: u32, skill_names: &HashMap<u32, String>) -> String {
 }
 
 fn build_observer_details(
-    rows: &[(u32, u32, u32)],
+    rows: &[(u32, u32, u32, Option<f64>)],
     eid2part: &HashMap<u32, usize>,
     participants: &[ArenaPlayer],
     skill_names: &HashMap<u32, String>,
+    start: Option<f64>,
 ) -> Vec<ArenaObserverDamage> {
-    let mut by: HashMap<u32, (u64, u64, HashMap<u32, (u64, u32)>)> = HashMap::new();
-    for &(id, skill, dmg) in rows {
+    let mut by: HashMap<u32, (u64, u64, HashMap<u32, (u64, u32)>, Vec<ArenaHit>)> = HashMap::new();
+    for &(id, skill, dmg, ts) in rows {
         let e = by.entry(id).or_default();
         e.0 = e.0.saturating_add(dmg as u64);
         e.1 = e.1.saturating_add(1);
         let s = e.2.entry(skill).or_insert((0, 0));
         s.0 = s.0.saturating_add(dmg as u64);
         s.1 = s.1.saturating_add(1);
+        e.3.push(ArenaHit {
+            t: relative_time(ts, start),
+            skill,
+            name: skill_label(skill, skill_names),
+            damage: dmg,
+        });
     }
     let mut out: Vec<ArenaObserverDamage> = by
         .into_iter()
-        .map(|(id, (damage, hits, skills))| {
+        .map(|(id, (damage, hits, skills, mut events))| {
+            sort_hits(&mut events);
             let idx = eid2part.get(&id).copied();
             let name = idx
                 .and_then(|i| participants.get(i).map(|p| p.name.clone()))
@@ -826,6 +932,7 @@ fn build_observer_details(
                 damage,
                 hits: hits as u32,
                 skills: sk,
+                events,
             }
         })
         .collect();
@@ -894,6 +1001,10 @@ pub fn build_report(skill_names: &HashMap<u32, String>) -> ArenaReport {
                 }
             }
         }
+        let single = streams.is_empty() && streams_dir.join("s2c.bin").is_file();
+        if single {
+            streams.push(1);
+        }
         streams.sort_unstable();
         let session = dir
             .file_name()
@@ -903,12 +1014,36 @@ pub fn build_report(skill_names: &HashMap<u32, String>) -> ArenaReport {
         let local_hint = session_local_nick(&dir)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| my_nick.clone());
+        let mut dir_times = crate::sidecar_times(&dir);
+        let mut times_loaded = dir_times.is_some();
         let mut found_in_session = false;
         for stream in streams {
-            let path = streams_dir.join(format!("s2c_{stream}.bin"));
-            if let Some(m) =
-                analyze_stream(&path, &session, &session_path, stream, &local_hint, skill_names)
-            {
+            let path = if single {
+                streams_dir.join("s2c.bin")
+            } else {
+                streams_dir.join(format!("s2c_{stream}.bin"))
+            };
+            let times = dir_times.as_ref().and_then(|t| t.get(&(stream as usize)));
+            let mut found =
+                analyze_stream(&path, &session, &session_path, stream, &local_hint, skill_names, times);
+            if found.is_some() && !times_loaded {
+                let map = crate::packet_times_for_dir(&dir);
+                times_loaded = true;
+                let times = map.get(&(stream as usize));
+                if times.is_some() {
+                    found = analyze_stream(
+                        &path,
+                        &session,
+                        &session_path,
+                        stream,
+                        &local_hint,
+                        skill_names,
+                        times,
+                    );
+                }
+                dir_times = Some(map);
+            }
+            if let Some(m) = found {
                 matches.push(m);
                 found_in_session = true;
             }
@@ -947,11 +1082,16 @@ mod tests {
             local: false,
         }];
         let map = HashMap::from([(100u32, 0usize)]);
-        let rows = vec![(100, 7933, 500), (100, 0, 50)];
-        let out = build_observer_details(&rows, &map, &parts, &names);
+        let rows = vec![(100, 7933, 500, Some(100.0)), (100, 0, 50, Some(102.5))];
+        let out = build_observer_details(&rows, &map, &parts, &names, Some(90.0));
         assert_eq!(out[0].skills[0].name, "Пань Гу·Беглый огонь");
         let auto = out[0].skills.iter().find(|s| s.skill == 0).unwrap();
         assert_eq!(auto.name, "авто");
+        assert_eq!(out[0].events.len(), 2);
+        assert_eq!(out[0].events[0].t, Some(10.0));
+        assert_eq!(out[0].events[1].t, Some(12.5));
+        assert_eq!(relative_time(Some(5.0), Some(10.0)), Some(0.0));
+        assert_eq!(relative_time(None, Some(10.0)), None);
     }
 
     #[test]

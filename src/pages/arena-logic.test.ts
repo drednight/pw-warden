@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+import type { ArenaMatch, ArenaPlayer } from "../types";
+import {
+  filterArenaMatches,
+  gearKind,
+  matchPeriodKind,
+  teamSide,
+  teamSummary,
+  weekStartWed,
+  weekSummary,
+  DEFAULT_ARENA_CONFIG,
+  type ArenaConfig,
+} from "./arena-logic";
+
+/** Московское время → Unix-секунды. */
+const msk = (y: number, mo: number, d: number, h = 20, mi = 0) =>
+  Date.UTC(y, mo - 1, d, h - 3, mi) / 1000;
+
+function player(side: number, name: string, over: Partial<ArenaPlayer> = {}): ArenaPlayer {
+  return {
+    side, name, class: "Лучник", clan: "", kills: 0, deaths: 0, rating: 2000,
+    wins: 10, games: 20, damage_out: 0, damage_in: 0, local: false, ...over,
+  };
+}
+
+function match(over: Partial<ArenaMatch> = {}): ArenaMatch {
+  return {
+    session: "s", session_path: "p", stream: 1, status: "finished",
+    teams: ["Моя", "Чужая"], winner: 1, local_team: 1,
+    score: [0, 0], deaths: [0, 0], team_rating: [0, 0], team_rating_delta: [0, 0],
+    team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], hits: 0,
+    local_out: null, local_in: null, observer_out: [], observer_in: [],
+    started_at: msk(2026, 12, 16, 20), duration: 300, note: "", ...over,
+  };
+}
+
+describe("arena-logic: шмот и недели", () => {
+  it("делит дни недели на свой и равный шмот", () => {
+    expect(gearKind(msk(2026, 12, 16))).toBe("own");   // среда
+    expect(gearKind(msk(2026, 12, 17))).toBe("equal"); // четверг
+    expect(gearKind(msk(2026, 12, 18))).toBe("own");   // пятница
+    expect(gearKind(msk(2026, 12, 19))).toBe("equal"); // суббота
+    expect(gearKind(msk(2026, 12, 20))).toBe("own");   // воскресенье
+    expect(gearKind(msk(2026, 12, 21))).toBe("own");   // понедельник
+    expect(gearKind(msk(2026, 12, 22))).toBe("equal"); // вторник
+    expect(gearKind(null)).toBeNull();
+  });
+
+  it("неделя наград считается со среды", () => {
+    expect(weekStartWed(msk(2026, 12, 16, 19))).toBe("2026-12-16");
+    expect(weekStartWed(msk(2026, 12, 22, 23))).toBe("2026-12-16");
+    expect(weekStartWed(msk(2026, 12, 23, 0, 5))).toBe("2026-12-23");
+    const weeks = weekSummary([
+      match({ started_at: msk(2026, 12, 16, 20), winner: 1 }),
+      match({ started_at: msk(2026, 12, 17, 20), winner: 2 }),
+      match({ started_at: msk(2026, 12, 23, 20), winner: 1 }),
+    ], "Моя");
+    expect(weeks.length).toBe(2);
+    expect(weeks[0]).toMatchObject({ start: "2026-12-23", matches: 1, wins: 1 });
+    expect(weeks[1]).toMatchObject({ start: "2026-12-16", matches: 2, wins: 1, losses: 1, own: 1, equal: 1 });
+  });
+
+  it("фильтрует по команде, шмоту и периоду", () => {
+    const cfg: ArenaConfig = {
+      ...DEFAULT_ARENA_CONFIG,
+      periods: [
+        { kind: "season", from: "2026-12-01", to: "2026-12-31" },
+        { kind: "offseason", from: "2027-01-01", to: "2027-01-31" },
+      ],
+    };
+    const list = [
+      match({ teams: ["Моя", "Чужая"], started_at: msk(2026, 12, 16, 20) }),
+      match({ teams: ["Другая", "Моя"], started_at: msk(2026, 12, 17, 20) }),
+      match({ teams: ["Моя", "Четвёртая"], started_at: msk(2027, 1, 6, 20) }),
+    ];
+    expect(matchPeriodKind(list[0], cfg.periods)).toBe("season");
+    expect(matchPeriodKind(list[2], cfg.periods)).toBe("offseason");
+    expect(filterArenaMatches(list, cfg, { team: "моя", period: "all", gear: "own" }).length).toBe(2);
+    expect(filterArenaMatches(list, cfg, { team: "моя", period: "season", gear: "own" }).length).toBe(1);
+    expect(filterArenaMatches(list, cfg, { team: "моя", period: "offseason", gear: "all" }).length).toBe(1);
+    expect(filterArenaMatches(list, cfg, { team: "другая", period: "all", gear: "all" }).length).toBe(1);
+    expect(teamSide(list[1], "моя")).toBe(2);
+    expect(teamSide(list[0], "моя")).toBe(1);
+  });
+
+  it("сводит статистику игроков выбранной команды", () => {
+    const m1 = match({
+      started_at: msk(2026, 12, 16),
+      participants: [
+        player(1, "Игрок", { kills: 2, deaths: 1, damage_out: 1000, damage_in: 400, rating: 2100, clan: "Клан" }),
+        player(2, "Враг", { kills: 1, deaths: 2, damage_out: 300, damage_in: 500 }),
+      ],
+    });
+    const m2 = match({
+      started_at: msk(2026, 12, 17),
+      winner: 2,
+      participants: [
+        player(1, "Игрок", { kills: 1, deaths: 3, damage_out: 500, damage_in: 900, rating: 2050 }),
+        player(1, "Второй", { kills: 0, deaths: 2, damage_out: 200, damage_in: 300 }),
+        player(2, "Враг", {}),
+      ],
+    });
+    const s = teamSummary([m1, m2], "Моя")!;
+    expect(s.matches).toBe(2);
+    expect(s.wins).toBe(1);
+    expect(s.losses).toBe(1);
+    expect(s.players.map((p) => p.name)).toEqual(["Игрок", "Второй"]);
+    expect(s.players[0]).toMatchObject({
+      games: 2, wins: 1, losses: 1, kills: 3, deaths: 4,
+      damageOut: 1500, damageIn: 1300, rating: 2050, bestRating: 2100, clan: "",
+    });
+  });
+});

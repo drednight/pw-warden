@@ -400,3 +400,28 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .arena-obs .arena-table td.cl { white-space: normal; max-width: 260px; }
 
 .arena-table td.nm, .arena-table tr:nth-child(-n+3) td.nm { color: var(--heading); width: auto; font-weight: 600; }
+.arena-controls .bd { padding: 8px 10px; }
+.arena-filter-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; }
+.arena-field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+.arena-field input, .arena-field select { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 7px; font-size: 12px; }
+.arena-card-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.arena-card-btns { display: inline-flex; gap: 4px; margin-left: 4px; }
+.arena-match-title { font-size: 14px; font-weight: 700; color: var(--heading); margin-bottom: 8px; }
+.arena-period-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.arena-period-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+.arena-period-row select, .arena-period-row input { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 7px; font-size: 12px; }
+.arena-modal { position: fixed; inset: 0; z-index: 1200; background: rgba(0, 0, 0, .72); display: flex; align-items: center; justify-content: center; padding: 18px; }
+.arena-modal-panel { width: min(96vw, 1500px); max-height: 94vh; display: flex; flex-direction: column; overflow: hidden; background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 22px 70px rgba(0, 0, 0, .6); }
+.arena-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--nav); flex-wrap: wrap; }
+.arena-modal-title { color: var(--heading); font-size: 14px; }
+.arena-modal-btns { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.arena-modal-body { padding: 10px 12px; overflow: auto; flex: 1; min-height: 0; }
+.arena-modal-match .arena-details { margin-top: 8px; }
+.arena-pair:hover td { background: rgba(106, 160, 240, .08); }
+.arena-pair-open td { background: rgba(106, 160, 240, .12); }
+.arena-pair-arrow { color: var(--accent); font-size: 10px; }
+.arena-pair-open .arena-pair-arrow { display: inline-block; transform: rotate(90deg); }
+.arena-hit-row > td { padding: 4px 6px 8px !important; background: rgba(20, 22, 26, .55); white-space: normal !important; }
+.arena-hit-wrap { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+.arena-hit-table th { position: sticky; top: 0; z-index: 1; }
+.arena-hit-empty { font-size: 11px; padding: 2px 0; }

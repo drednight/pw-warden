@@ -1,10 +1,61 @@
-/** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы и урон. */
-import { arenaReport } from "../api";
-import type { ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, PageResult } from "../types";
-import { esc, num } from "../util";
+/** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы, урон и разбивка. */
+import { arenaPdf, arenaReport, saveTextFile } from "../api";
+import type { ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaObserverDamage, PageResult } from "../types";
+import { esc, mskTime, num } from "../util";
+import {
+  DEFAULT_ARENA_CONFIG,
+  PERIOD_KINDS,
+  PERIOD_LABELS,
+  filterArenaMatches,
+  gearKind,
+  gearLabel,
+  periodBreakdown,
+  teamSummary,
+  uniqueTeams,
+  weekSummary,
+  type ArenaConfig,
+  type GearKind,
+  type PeriodKind,
+  type PeriodRange,
+} from "./arena-logic";
+
+const CONFIG_KEY = "pw-arena-config-v1";
+
+function loadConfig(): ArenaConfig {
+  try {
+    const raw = localStorage.getItem(CONFIG_KEY);
+    if (!raw) return { ...DEFAULT_ARENA_CONFIG, periods: [] };
+    const parsed = JSON.parse(raw) as Partial<ArenaConfig>;
+    return {
+      team: typeof parsed.team === "string" ? parsed.team : "",
+      periods: Array.isArray(parsed.periods) ? parsed.periods : [],
+      rewardFights: Number(parsed.rewardFights) || 0,
+      rewardWins: Number(parsed.rewardWins) || 0,
+    };
+  } catch {
+    return { ...DEFAULT_ARENA_CONFIG, periods: [] };
+  }
+}
+
+function saveConfig(cfg: ArenaConfig): void {
+  try {
+    localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // настройки страницы не критичны для работы
+  }
+}
 
 function deltaText(v: number): string {
   return `${v > 0 ? "+" : ""}${num(v)}`;
+}
+
+/** Секунды от начала боя → `ММ:СС`. */
+function fmtClock(t: number | null | undefined): string {
+  if (t == null || !Number.isFinite(t)) return "—";
+  const total = Math.max(0, Math.floor(t));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 function resultChip(m: ArenaMatch): string {
@@ -86,13 +137,10 @@ interface DamageRow {
   damage: number;
   hits: number;
   skills: ArenaSkillDamage[];
+  events: ArenaHit[];
 }
 
-function damageRows(
-  m: ArenaMatch,
-  idx: number,
-  direction: "out" | "in",
-): DamageRow[] {
+function damageRows(m: ArenaMatch, idx: number, direction: "out" | "in"): DamageRow[] {
   const rows = new Map<string, DamageRow>();
   for (const d of m.damage) {
     if (direction === "out" ? d.attacker !== idx : d.target !== idx) continue;
@@ -100,22 +148,24 @@ function damageRows(
     const other = m.participants[otherIdx];
     if (!other) continue;
     const key = `p:${otherIdx}`;
-    const e = rows.get(key) ?? { key, name: other.name, damage: 0, hits: 0, skills: [] };
+    const e = rows.get(key) ?? { key, name: other.name, damage: 0, hits: 0, skills: [], events: [] };
     e.damage += d.damage;
     e.hits += d.hits;
     e.skills.push(...(d.skills ?? []));
+    e.events.push(...(d.events ?? []));
     rows.set(key, e);
   }
   const selected = m.participants[idx];
   if (selected?.local) {
-    const extra = direction === "out" ? m.observer_out ?? [] : m.observer_in ?? [];
+    const extra: ArenaObserverDamage[] = direction === "out" ? m.observer_out ?? [] : m.observer_in ?? [];
     for (const r of extra) {
       if (r.idx != null) continue;
       const key = `id:${r.id}`;
-      const e = rows.get(key) ?? { key, name: r.name || `#${r.id}`, damage: 0, hits: 0, skills: [] };
+      const e = rows.get(key) ?? { key, name: r.name || `#${r.id}`, damage: 0, hits: 0, skills: [], events: [] };
       e.damage += r.damage;
       e.hits += r.hits;
       e.skills.push(...(r.skills ?? []));
+      e.events.push(...(r.events ?? []));
       rows.set(key, e);
     }
   }
@@ -142,7 +192,367 @@ function skillText(skills: ArenaSkillDamage[]): string {
     .join(", ");
 }
 
-function damageTable(title: string, rows: DamageRow[]): string {
+function hitTableHtml(events: ArenaHit[]): string {
+  if (!events.length) {
+    return `<div class="muted arena-hit-empty">Нет записанных ударов по времени.</div>`;
+  }
+  const sorted = events
+    .slice()
+    .sort((a, b) => (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY));
+  const rows = sorted
+    .map(
+      (e) => `<tr>
+        <td class="num">${fmtClock(e.t)}</td>
+        <td>${esc(e.name || (e.skill === 0 ? "авто" : `#${e.skill}`))}</td>
+        <td class="num">${num(e.damage)}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<div class="arena-hit-wrap"><table class="gvg-table arena-table arena-hit-table">
+    <thead><tr><th>Время от начала боя</th><th>Навык</th><th>Урон</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+function damageTable(title: string, rows: DamageRow[], direction: "out" | "in"): string {
+  const total = rows.reduce((s, r) => s + r.damage, 0);
+  const hits = rows.reduce((s, r) => s + r.hits, 0);
+  const body = rows.length
+    ? rows
+        .map(
+          (r) => `<tr class="arena-pair" data-arena-pair="${direction}:${esc(r.key)}" style="cursor:pointer" title="Нажмите, чтобы увидеть время ударов">
+            <td class="nm">${esc(r.name)} <span class="arena-pair-arrow">▸</span></td>
+            <td class="num">${num(r.damage)}</td>
+            <td>${r.hits}</td>
+            <td class="cl">${skillText(r.skills) || "—"}</td>
+          </tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="4" class="muted">нет записанного урона</td></tr>`;
+  return `<div class="arena-part">
+    <div class="arena-part-hd"><b>${esc(title)}</b> <span class="muted">— ${num(total)} · ${hits} уд.</span></div>
+    <div class="arena-scroll"><table class="gvg-table arena-table">
+      <thead><tr><th>Игрок</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>
+  </div>`;
+}
+
+function selectedDamagePanel(m: ArenaMatch, idx: number): string {
+  const p = m.participants[idx];
+  if (!p) return "";
+  const out = damageRows(m, idx, "out");
+  const inc = damageRows(m, idx, "in");
+  const timeline = m.duration > 0 ? ` <span class="muted">· бой 00:00–${fmtClock(m.duration)}</span>` : "";
+  const note = p.local
+    ? `<div class="muted arena-matrix-note">Для наблюдателя — детализация из команд 142/144; итоговый урон в верхней таблице из пакета 446 и может немного отличаться (часть автоатак в 142/144 не входит). Нажмите на строку цели/атакующего, чтобы раскрыть время ударов.</div>`
+    : `<div class="muted arena-matrix-note">Нажмите на строку цели/атакующего, чтобы раскрыть время ударов от начала боя.</div>`;
+  return `<div class="arena-obs" data-arena-player="${idx}">
+    <div class="arena-obs-title">Урон выбранного персонажа: <b>${esc(p.name)}</b>${timeline}</div>
+    <div class="arena-parts">
+      ${damageTable(`${p.name} бил по целям`, out, "out")}
+      ${damageTable(`По ${p.name} били`, inc, "in")}
+    </div>
+    ${note}
+  </div>`;
+}
+
+function matchCoreHtml(m: ArenaMatch): string {
+  const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}`;
+  if (m.status !== "finished") {
+    return `<div class="arena-match-title">${title}</div>
+      <div class="muted">${esc(m.note || "Бой начат, но итоговый пакет не записан.")}</div>`;
+  }
+  const s1 = m.score[0] ?? 0;
+  const s2 = m.score[1] ?? 0;
+  const d1 = m.deaths[0] ?? 0;
+  const d2 = m.deaths[1] ?? 0;
+  const noFight = !m.damage.length && m.hits === 0 && m.team_damage.every((x) => x === 0);
+  const summary = `<div class="arena-summary">
+    <div class="arena-score" title="Счёт по убийствам">${s1} : ${s2}</div>
+    <div class="arena-score-sub">убийства · смерти ${d1} : ${d2}${m.duration > 0 ? ` · бой ${fmtClock(m.duration)}` : ""}</div>
+    <div class="arena-teamstats">
+      <span>Урон по игрокам: <b>${num(m.team_damage[0] ?? 0)}</b> — <b>${num(m.team_damage[1] ?? 0)}</b></span>
+      <span>Рейтинг команд: <b>${num(m.team_rating[0] ?? 0)}</b> (${deltaText(m.team_rating_delta[0] ?? 0)}) — <b>${num(m.team_rating[1] ?? 0)}</b> (${deltaText(m.team_rating_delta[1] ?? 0)})</span>
+      <span>Боёв команд: <b>${num(m.team_games[0] ?? 0)}</b> — <b>${num(m.team_games[1] ?? 0)}</b></span>
+    </div>
+  </div>`;
+  const localNote = m.local_out != null || m.local_in != null
+    ? `<div class="arena-localnote">Наблюдатель: нанесено <b>${num(m.local_out ?? 0)}</b>, получено <b>${num(m.local_in ?? 0)}</b> (итог из пакета 446).</div>`
+    : "";
+  const note = m.note ? `<div class="muted arena-note">${esc(m.note)}</div>` : "";
+  return `${summary}
+    ${noFight ? `<div class="chip warn arena-noFight">бой без урона — соперник не появился / вышел</div>` : ""}
+    <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
+    ${localNote}
+    <div class="muted arena-pick-hint">Нажмите на игрока в таблице выше — появится его урон по целям и навыкам; внутри детализации нажмите на цель/атакующего для времени ударов.</div>
+    <div class="arena-detail" data-arena-detail></div>
+    ${matrixHtml(m)}
+    ${note}`;
+}
+
+function matchHead(m: ArenaMatch, mi: number, withButtons: boolean): string {
+  const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}`;
+  const date = m.started_at ? mskTime(m.started_at) : "";
+  const gear = gearKind(m.started_at);
+  const chips = [
+    date ? `<span class="chip">${esc(date)} МСК</span>` : "",
+    gear ? `<span class="chip">${gearLabel(gear)}</span>` : "",
+    `<span class="chip">${esc(m.session)} · поток ${m.stream}</span>`,
+    resultChip(m),
+  ].filter(Boolean).join(" ");
+  const buttons = withButtons
+    ? `<span class="arena-card-btns">
+        <button class="btn sm" data-arena-open="${mi}">Открыть бой</button>
+        <button class="btn sm" data-arena-export-html="${mi}" title="Выгрузить этот бой в HTML">⇩ HTML</button>
+        <button class="btn sm" data-arena-export-pdf="${mi}" title="Сохранить этот бой в PDF">⇩ PDF</button>
+      </span>`
+    : "";
+  return `<div class="hd"><span class="t">${title}</span><span class="right arena-card-actions">${chips}${buttons}</span></div>`;
+}
+
+function matchCard(m: ArenaMatch, mi: number): string {
+  return `<div class="card arena-match" data-arena-match="${mi}">
+    ${matchHead(m, mi, true)}
+    <div class="bd">${matchCoreHtml(m)}</div>
+  </div>`;
+}
+
+function bindArenaClicks(container: HTMLElement, matches: ArenaMatch[]): void {
+  container.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement;
+    const pairTr = target.closest<HTMLElement>("[data-arena-pair]");
+    if (pairTr) {
+      const wrap = pairTr.closest<HTMLElement>(".arena-match");
+      const detail = pairTr.closest<HTMLElement>("[data-arena-detail]");
+      const playerEl = pairTr.closest<HTMLElement>("[data-arena-player]");
+      if (!wrap || !detail || !playerEl) return;
+      const m = matches[Number(wrap.dataset.arenaMatch)];
+      const idx = Number(playerEl.dataset.arenaPlayer);
+      const raw = pairTr.dataset.arenaPair || "";
+      const colon = raw.indexOf(":");
+      const direction = raw.slice(0, colon) as "out" | "in";
+      const key = raw.slice(colon + 1);
+      if (!m) return;
+      const next = pairTr.nextElementSibling;
+      if (next?.classList.contains("arena-hit-row")) {
+        next.remove();
+        pairTr.classList.remove("arena-pair-open");
+        return;
+      }
+      const row = damageRows(m, idx, direction).find((r) => r.key === key);
+      const tr = document.createElement("tr");
+      tr.className = "arena-hit-row";
+      tr.innerHTML = `<td colspan="4">${hitTableHtml(row?.events ?? [])}</td>`;
+      pairTr.after(tr);
+      pairTr.classList.add("arena-pair-open");
+      return;
+    }
+    const tr = target.closest<HTMLElement>("[data-arena-pick]");
+    if (!tr) return;
+    const card = tr.closest<HTMLElement>(".arena-match");
+    if (!card) return;
+    const mi = Number(card.dataset.arenaMatch);
+    const idx = Number(tr.dataset.arenaPick);
+    const m = matches[mi];
+    const detail = card.querySelector<HTMLElement>("[data-arena-detail]");
+    if (!m || !detail) return;
+    const same = card.dataset.arenaSelected === String(idx);
+    card.querySelectorAll<HTMLElement>(".arena-pick-selected").forEach((el) => {
+      el.classList.remove("arena-pick-selected");
+      el.querySelectorAll<HTMLElement>("td").forEach((td) => (td.style.background = ""));
+    });
+    if (same) {
+      card.dataset.arenaSelected = "";
+      detail.innerHTML = "";
+      return;
+    }
+    card.dataset.arenaSelected = String(idx);
+    tr.classList.add("arena-pick-selected");
+    tr.querySelectorAll<HTMLElement>("td").forEach((td) => (td.style.background = "rgba(106,160,240,.22)"));
+    detail.innerHTML = selectedDamagePanel(m, idx);
+  });
+}
+
+// ---------- модальные окна ----------
+
+interface Dialog {
+  overlay: HTMLElement;
+  body: HTMLElement;
+  actions: HTMLElement;
+  close: () => void;
+}
+
+function openArenaDialog(title: string, bodyHtml: string, actionsHtml = ""): Dialog {
+  const overlay = document.createElement("div");
+  overlay.className = "arena-modal";
+  overlay.innerHTML = `<div class="arena-modal-panel">
+    <div class="arena-modal-head">
+      <b class="arena-modal-title">${title}</b>
+      <span class="arena-modal-btns">${actionsHtml}<button class="btn sm" data-arena-close>Закрыть</button></span>
+    </div>
+    <div class="arena-modal-body">${bodyHtml}</div>
+  </div>`;
+  document.body.append(overlay);
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    overlay.remove();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") close();
+  };
+  document.addEventListener("keydown", onKey);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  overlay.querySelectorAll<HTMLElement>("[data-arena-close]").forEach((b) => b.addEventListener("click", close));
+  return {
+    overlay,
+    body: overlay.querySelector<HTMLElement>(".arena-modal-body")!,
+    actions: overlay.querySelector<HTMLElement>(".arena-modal-btns")!,
+    close,
+  };
+}
+
+function openMatchModal(m: ArenaMatch, mi: number, matches: ArenaMatch[]): void {
+  const date = m.started_at ? mskTime(m.started_at) : "";
+  const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}${date ? ` <span class="muted">· ${esc(date)} МСК</span>` : ""}`;
+  const actions = `<button class="btn sm" data-modal-export-html>⇩ HTML</button><button class="btn sm" data-modal-export-pdf>⇩ PDF</button>`;
+  const dialog = openArenaDialog(title, `<div class="arena-match arena-modal-match" data-arena-match="${mi}">${matchCoreHtml(m)}</div>`, actions);
+  bindArenaClicks(dialog.body, matches);
+  const html = () => exportArenaHtml([m], matchExportTitle(m));
+  const name = () => fileStem(matchExportTitle(m));
+  dialog.actions.querySelector<HTMLElement>("[data-modal-export-html]")?.addEventListener("click", () => void exportHtml(html(), name()));
+  dialog.actions.querySelector<HTMLElement>("[data-modal-export-pdf]")?.addEventListener("click", () => void exportPdf(html(), name()));
+}
+
+function openArenaConfigDialog(cfg: ArenaConfig, onSave: () => void): void {
+  const draft: PeriodRange[] = cfg.periods.map((p) => ({ ...p }));
+  const rowsHtml = () =>
+    draft
+      .map(
+        (p, i) => `<div class="arena-period-row" data-period-row="${i}">
+          <select data-p-kind>
+            ${PERIOD_KINDS.map((k) => `<option value="${k}"${p.kind === k ? " selected" : ""}>${PERIOD_LABELS[k]}</option>`).join("")}
+          </select>
+          <input type="date" data-p-from value="${esc(p.from)}" />
+          <span class="muted">—</span>
+          <input type="date" data-p-to value="${esc(p.to)}" />
+          <button class="btn sm" data-p-del title="Удалить интервал">×</button>
+        </div>`,
+      )
+      .join("") || `<div class="muted" style="font-size:11px">Интервалы не заданы. Добавьте, например: Сезон 01.12.2026–31.12.2026.</div>`;
+  const dialog = openArenaDialog(
+    "Периоды и награды Арены",
+    `<div class="muted" style="font-size:11px;margin-bottom:8px">Даты по МСК. Интервалы задают, какие бои относятся к Сезону, Активности или Межсезонью. Неделя наград считается со среды по вторник; пороги можно оставить нулями, тогда показываются только счётчики.</div>
+    <div data-periods-rows>${rowsHtml()}</div>
+    <div style="margin:8px 0 12px"><button class="btn sm" data-p-add>+ Добавить интервал</button></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+      <label class="arena-field">Награда: боёв за неделю<input type="number" min="0" data-reward-fights value="${cfg.rewardFights}" style="width:90px" /></label>
+      <label class="arena-field">Награда: побед за неделю<input type="number" min="0" data-reward-wins value="${cfg.rewardWins}" style="width:90px" /></label>
+      <button class="btn pri" data-config-save>Сохранить</button>
+    </div>`,
+  );
+  const rowsEl = dialog.body.querySelector<HTMLElement>("[data-periods-rows]")!;
+  const readRows = () => {
+    draft.length = 0;
+    rowsEl.querySelectorAll<HTMLElement>("[data-period-row]").forEach((row) => {
+      draft.push({
+        kind: row.querySelector<HTMLSelectElement>("[data-p-kind]")!.value as PeriodKind,
+        from: row.querySelector<HTMLInputElement>("[data-p-from]")!.value,
+        to: row.querySelector<HTMLInputElement>("[data-p-to]")!.value,
+      });
+    });
+  };
+  const redrawRows = () => {
+    rowsEl.innerHTML = rowsHtml();
+  };
+  rowsEl.addEventListener("click", (e) => {
+    const del = (e.target as HTMLElement).closest<HTMLElement>("[data-p-del]");
+    if (!del) return;
+    readRows();
+    const row = del.closest<HTMLElement>("[data-period-row]");
+    const i = Number(row?.dataset.periodRow);
+    if (Number.isFinite(i)) draft.splice(i, 1);
+    redrawRows();
+  });
+  dialog.body.querySelector("[data-p-add]")?.addEventListener("click", () => {
+    readRows();
+    draft.push({ kind: "season", from: "", to: "" });
+    redrawRows();
+  });
+  dialog.body.querySelector("[data-config-save]")?.addEventListener("click", () => {
+    readRows();
+    cfg.periods = draft.filter((p) => p.from || p.to);
+    cfg.rewardFights = Math.max(0, Math.round(Number(dialog.body.querySelector<HTMLInputElement>("[data-reward-fights]")?.value) || 0));
+    cfg.rewardWins = Math.max(0, Math.round(Number(dialog.body.querySelector<HTMLInputElement>("[data-reward-wins]")?.value) || 0));
+    saveConfig(cfg);
+    dialog.close();
+    onSave();
+  });
+}
+
+// ---------- экспорт ----------
+
+const EXPORT_CSS = `
+:root{--bg:#14161a;--nav:#1b1e23;--card:#22262c;--tile:#2b2f36;--border:#3a3f47;--border-strong:#525861;--accent:#6aa0f0;--accent2:#60beb4;--good:#5cc896;--warn:#f0ba62;--bad:#f05a60;--heading:#f0f2f5;--text:#d6dbe2;--muted:#9ea6b0;--faint:#78808a}
+*{box-sizing:border-box}html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:13.5px/1.45 "Segoe UI",Inter,system-ui,sans-serif;padding:20px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+h1{font-size:22px;color:var(--heading);margin:0 0 4px}
+.muted{color:var(--muted)}.faint{color:var(--faint)}.num{font-variant-numeric:tabular-nums}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;margin:12px 0;overflow:hidden}
+.card>.hd{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px;border-bottom:1px solid var(--border);background:var(--nav)}
+.card>.hd .t{font-weight:700;color:var(--heading);font-size:14px}
+.card>.bd{padding:10px 12px}
+.chip{display:inline-block;font-size:11px;padding:3px 8px;border-radius:20px;background:var(--tile);border:1px solid var(--border);color:var(--muted);white-space:nowrap;margin-left:4px}
+.chip.good{color:var(--good);border-color:rgba(92,200,150,.5)}.chip.warn{color:var(--warn);border-color:rgba(240,186,98,.5)}.chip.bad{color:var(--bad);border-color:rgba(240,90,96,.5)}
+.tag{font-size:10px;padding:2px 6px;border-radius:20px;background:rgba(106,160,240,.16);color:var(--accent)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:10px 0}
+.tile{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.tile .k{font-size:11px;color:var(--muted)}.tile .v{font-size:22px;font-weight:700;color:var(--heading);margin:3px 0}.tile .s{font-size:11px;color:var(--faint)}
+.gvg-table{border-collapse:collapse;width:100%;font-size:11px}
+.gvg-table th{background:var(--nav);color:var(--accent);font-weight:600;text-align:right;padding:5px 7px;white-space:nowrap;border-bottom:1px solid var(--border)}
+.gvg-table th:first-child,.gvg-table td.nm,.gvg-table td.cl{text-align:left}
+.gvg-table td{padding:4px 7px;text-align:right;white-space:nowrap;border-bottom:1px solid rgba(255,255,255,.05);font-variant-numeric:tabular-nums}
+.gvg-table td.cl{color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.arena-match{break-inside:avoid-page}
+.arena-summary{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:0 0 10px}
+.arena-score{font-size:24px;font-weight:800;color:var(--heading);letter-spacing:.04em}
+.arena-score-sub{font-size:11px;color:var(--faint)}
+.arena-teamstats{display:flex;flex-wrap:wrap;gap:6px 14px;margin-left:auto;font-size:11px;color:var(--muted)}
+.arena-teamstats b{color:var(--text)}
+.arena-parts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:10px}
+.arena-part{min-width:0;background:var(--tile);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.arena-part-hd{padding:6px 8px;font-size:12px;color:var(--heading);border-bottom:1px solid var(--border);background:var(--nav)}
+.arena-scroll{overflow-x:auto}
+.arena-table{width:100%;font-size:11px}
+.arena-table th{background:var(--nav);color:var(--accent)}
+.arena-table td.cl{color:var(--muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arena-table td.nm{white-space:nowrap;color:var(--heading);font-weight:600}
+.arena-table tr.arena-local td{background:rgba(106,160,240,.12)}
+.arena-table td.num{color:var(--text)}
+.arena-noFight{margin:0 0 8px}
+.arena-localnote{font-size:11px;color:var(--muted);margin:4px 0 8px}.arena-localnote b{color:var(--heading)}
+.arena-note{font-size:11px;margin-top:6px}
+.arena-details{margin-top:8px;border-top:1px solid var(--border);padding-top:6px}
+.arena-details summary{cursor:pointer;font-size:12px;color:var(--muted)}
+.arena-matrix-wrap{overflow:auto;margin-top:8px;border:1px solid var(--border);border-radius:8px}
+.arena-matrix{border-collapse:separate;border-spacing:0;font-size:11px;width:max-content;min-width:100%}
+.arena-matrix th{background:var(--nav);color:var(--muted);font-weight:600;padding:5px 7px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);white-space:nowrap;text-align:right}
+.arena-matrix th:first-child{text-align:left}
+.arena-matrix td{padding:4px 7px;text-align:right;border-bottom:1px solid rgba(58,63,71,.45);border-right:1px solid rgba(58,63,71,.3);white-space:nowrap;font-variant-numeric:tabular-nums}
+.arena-matrix td.nm{text-align:left;color:var(--heading);font-weight:600}
+.arena-matrix td.diag,.arena-matrix td.zero{color:var(--faint)}
+.arena-matrix td.has{color:var(--accent2);font-weight:600}
+.arena-matrix-note{font-size:11px;margin-top:6px}
+.arena-export-extra{margin-top:10px;border-top:1px solid var(--border);padding-top:8px}
+.arena-export-extra details{margin:6px 0}
+.arena-export-extra summary{cursor:pointer;color:var(--muted);font-size:12px}
+.arena-match-title{font-weight:700;color:var(--heading);margin-bottom:6px}
+@media print{body{padding:12px}.arena-parts{grid-template-columns:1fr 1fr}}
+`;
+
+function staticDamageTable(title: string, rows: DamageRow[]): string {
   const total = rows.reduce((s, r) => s + r.damage, 0);
   const hits = rows.reduce((s, r) => s + r.hits, 0);
   const body = rows.length
@@ -166,122 +576,309 @@ function damageTable(title: string, rows: DamageRow[]): string {
   </div>`;
 }
 
-function selectedDamagePanel(m: ArenaMatch, idx: number): string {
-  const p = m.participants[idx];
-  if (!p) return "";
-  const out = damageRows(m, idx, "out");
-  const inc = damageRows(m, idx, "in");
-  const note = p.local
-    ? `<div class="muted arena-matrix-note">Для наблюдателя — детализация из команд 142/144; итоговый урон в верхней таблице из пакета 446 и может немного отличаться (часть автоатак в 142/144 не входит).</div>`
-    : "";
-  return `<div class="arena-obs">
-    <div class="arena-obs-title">Урон выбранного персонажа: <b>${esc(p.name)}</b></div>
-    <div class="arena-parts">
-      ${damageTable(`${p.name} бил по целям`, out)}
-      ${damageTable(`По ${p.name} били`, inc)}
-    </div>
-    ${note}
+function exportTimelineHtml(m: ArenaMatch): string {
+  if (m.status !== "finished") return "";
+  const items: { t: number | null; attacker: string; target: string; skill: string; damage: number }[] = [];
+  for (const d of m.damage) {
+    const a = m.participants[d.attacker]?.name ?? `#${d.attacker}`;
+    const t = m.participants[d.target]?.name ?? `#${d.target}`;
+    for (const e of d.events ?? []) {
+      items.push({ t: e.t, attacker: a, target: t, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
+    }
+  }
+  const local = m.participants.find((p) => p.local);
+  if (local) {
+    for (const r of m.observer_out ?? []) {
+      if (r.idx != null) continue;
+      for (const e of r.events ?? []) {
+        items.push({ t: e.t, attacker: local.name, target: r.name, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
+      }
+    }
+    for (const r of m.observer_in ?? []) {
+      if (r.idx != null) continue;
+      for (const e of r.events ?? []) {
+        items.push({ t: e.t, attacker: r.name, target: local.name, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
+      }
+    }
+  }
+  if (!items.length) return "";
+  items.sort((a, b) => (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY));
+  const rows = items
+    .map(
+      (e) => `<tr>
+        <td class="num">${fmtClock(e.t)}</td>
+        <td>${esc(e.attacker)}</td>
+        <td>${esc(e.target)}</td>
+        <td>${esc(e.skill)}</td>
+        <td class="num">${num(e.damage)}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<details><summary>Таймлайн ударов · ${items.length}</summary>
+    <div class="arena-scroll" style="max-height:420px;overflow:auto"><table class="gvg-table arena-table">
+      <thead><tr><th>Время</th><th>Атакующий</th><th>Цель</th><th>Навык</th><th>Урон</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </details>`;
+}
+
+function exportDetailsHtml(m: ArenaMatch): string {
+  if (m.status !== "finished") return "";
+  const panels = m.participants
+    .map((p, idx) => {
+      const out = damageRows(m, idx, "out");
+      const inc = damageRows(m, idx, "in");
+      return `<details><summary><b>${esc(p.name)}</b>${p.local ? " (вы)" : ""} — нанёс ${num(p.damage_out)}, получил ${num(p.damage_in)}</summary>
+        <div class="arena-parts">${staticDamageTable(`${p.name} бил по целям`, out)}${staticDamageTable(`По ${p.name} били`, inc)}</div>
+      </details>`;
+    })
+    .join("");
+  return `<div class="arena-export-extra">
+    ${exportTimelineHtml(m)}
+    <details><summary>Детализация урона по игрокам (${m.participants.length})</summary>${panels}</details>
   </div>`;
 }
 
-function matchCard(m: ArenaMatch, mi: number): string {
-  const team1 = m.teams[0] || "Команда 1";
-  const team2 = m.teams[1] || "Команда 2";
-  const title = m.status === "finished"
-    ? `${esc(team1)} <span class="muted">vs</span> ${esc(team2)}`
-    : `${esc(team1)} <span class="muted">vs</span> ${esc(team2)}`;
-  const chips = `<span class="chip">${esc(m.session)} · поток ${m.stream}</span> ${resultChip(m)}`;
+function exportMatchBlock(m: ArenaMatch, mi: number): string {
+  const head = matchHead(m, mi, false);
   if (m.status !== "finished") {
-    return `<div class="card arena-match" data-arena-match="${mi}">
-      <div class="hd"><span class="t">${title}</span><span class="right">${chips}</span></div>
-      <div class="bd"><div class="muted">${esc(m.note || "Бой начат, но итоговый пакет не записан.")}</div></div>
-    </div>`;
+    return `<div class="card arena-match">${head}<div class="bd"><div class="muted">${esc(m.note || "Бой начат, но итоговый пакет не записан.")}</div></div></div>`;
   }
-  const s1 = m.score[0] ?? 0;
-  const s2 = m.score[1] ?? 0;
-  const d1 = m.deaths[0] ?? 0;
-  const d2 = m.deaths[1] ?? 0;
-  const noFight = !m.damage.length && m.hits === 0 && m.team_damage.every((x) => x === 0);
-  const summary = `<div class="arena-summary">
-    <div class="arena-score" title="Счёт по убийствам">${s1} : ${s2}</div>
-    <div class="arena-score-sub">убийства · смерти ${d1} : ${d2}</div>
-    <div class="arena-teamstats">
-      <span>Урон по игрокам: <b>${num(m.team_damage[0] ?? 0)}</b> — <b>${num(m.team_damage[1] ?? 0)}</b></span>
-      <span>Рейтинг команд: <b>${num(m.team_rating[0] ?? 0)}</b> (${deltaText(m.team_rating_delta[0] ?? 0)}) — <b>${num(m.team_rating[1] ?? 0)}</b> (${deltaText(m.team_rating_delta[1] ?? 0)})</span>
-      <span>Боёв команд: <b>${num(m.team_games[0] ?? 0)}</b> — <b>${num(m.team_games[1] ?? 0)}</b></span>
-    </div>
-  </div>`;
-  const localNote = m.local_out != null || m.local_in != null
-    ? `<div class="arena-localnote">Наблюдатель: нанесено <b>${num(m.local_out ?? 0)}</b>, получено <b>${num(m.local_in ?? 0)}</b> (итог из пакета 446).</div>`
-    : "";
-  const note = m.note ? `<div class="muted arena-note">${esc(m.note)}</div>` : "";
-  return `<div class="card arena-match" data-arena-match="${mi}">
-    <div class="hd"><span class="t">${title}</span><span class="right">${chips}</span></div>
-    <div class="bd">
-      ${summary}
-      ${noFight ? `<div class="chip warn arena-noFight">бой без урона — соперник не появился / вышел</div>` : ""}
-      <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
-      ${localNote}
-      <div class="muted arena-pick-hint">Нажмите на игрока в таблице выше — появится его урон по целям и навыкам.</div>
-      <div class="arena-detail" data-arena-detail></div>
-      ${matrixHtml(m)}
-      ${note}
-    </div>
-  </div>`;
+  return `<div class="card arena-match">${head}<div class="bd">
+    ${matchCoreHtml(m).replace(/<div class="muted arena-pick-hint">[\s\S]*?<\/div>\s*<div class="arena-detail" data-arena-detail><\/div>/, "")}
+    ${exportDetailsHtml(m)}
+  </div></div>`;
 }
+
+function exportArenaHtml(matches: ArenaMatch[], title: string): string {
+  const finished = matches.filter((m) => m.status === "finished");
+  const totalDamage = finished.reduce((s, m) => s + (m.team_damage[0] ?? 0) + (m.team_damage[1] ?? 0), 0);
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title><style>${EXPORT_CSS}</style></head><body>
+    <h1>${esc(title)}</h1>
+    <div class="muted" style="font-size:12px">Сформировано ${esc(mskTime(Date.now() / 1000))} МСК · боёв: ${matches.length} (завершённых ${finished.length}) · суммарный урон по игрокам: ${num(totalDamage)}</div>
+    ${matches.map((m, mi) => exportMatchBlock(m, mi)).join("")}
+  </body></html>`;
+}
+
+function matchExportTitle(m: ArenaMatch): string {
+  const date = m.started_at ? mskTime(m.started_at) : m.session;
+  return `Арена · ${date} · ${m.teams[0] || "Команда 1"} vs ${m.teams[1] || "Команда 2"}`;
+}
+
+function fileStem(s: string): string {
+  return s.replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+async function exportHtml(html: string, name: string): Promise<void> {
+  try {
+    const path = await saveTextFile(html, name, "html");
+    if (path) alert("Сохранено:\n" + path);
+  } catch (e) {
+    alert(String(e));
+  }
+}
+
+async function exportPdf(html: string, name: string): Promise<void> {
+  try {
+    const path = await arenaPdf(html, name);
+    if (path) alert("PDF готов:\n" + path);
+  } catch (e) {
+    alert(String(e));
+  }
+}
+
+// ---------- страница ----------
 
 export async function renderArena(): Promise<PageResult> {
   const report: ArenaReport = await arenaReport();
   const matches = report.matches ?? [];
-  const finished = matches.filter((m) => m.status === "finished");
-  const withFight = finished.filter((m) => m.damage.length > 0 || m.team_damage.some((x) => x > 0));
-  const wins = finished.filter((m) => m.local_team && m.winner && m.local_team === m.winner).length;
-  const losses = finished.filter((m) => m.local_team && m.winner && m.local_team !== m.winner).length;
-  const totalDamage = finished.reduce((s, m) => s + (m.team_damage[0] ?? 0) + (m.team_damage[1] ?? 0), 0);
-  const sessions = new Set(matches.map((m) => m.session_path)).size;
-  const tiles = `
-    <div class="tiles">
-      <div class="tile"><div class="k">Боёв</div><div class="v">${finished.length}</div><div class="s">с уроном ${withFight.length} · без боя ${finished.length - withFight.length}</div></div>
-      <div class="tile g"><div class="k">Победы / поражения</div><div class="v">${wins} / ${losses}</div><div class="s">по записям с наблюдателем</div></div>
-      <div class="tile t"><div class="k">Урон по игрокам</div><div class="v">${num(totalDamage)}</div><div class="s">суммарно в завершённых боях</div></div>
-      <div class="tile"><div class="k">Записей с ареной</div><div class="v">${sessions}</div><div class="s">расшифрованные потоки</div></div>
-    </div>`;
-  const body = matches.length
-    ? matches.map((m, mi) => matchCard(m, mi)).join("")
-    : `<div class="card"><div class="hd"><span class="t">Боёв Арены Авроры пока нет</span></div><div class="bd muted">В расшифрованных записях не найдено пакетов старта/итогов арены. Запишите бой и переразберите запись.</div></div>`;
+  const teams = uniqueTeams(matches);
+  const cfg = loadConfig();
+  const state = {
+    period: "all" as PeriodKind | "all",
+    gear: "all" as GearKind | "all",
+  };
+
   return {
     html: `
-      <div class="title-row"><h1>Арена</h1><span class="sub">Арена Авроры · бои по записям · команды, кланы, урон</span></div>
-      ${tiles}
-      <div class="arena-list">${body}</div>
+      <div class="title-row"><h1>Арена</h1><span class="sub">Арена Авроры · бои по записям · команды, кланы, урон</span><span style="flex:1"></span>
+        <button class="btn sm" id="arena-export-html" title="Выгрузить весь разбор Арены в HTML">⇩ Весь разбор HTML</button>
+        <button class="btn sm" id="arena-export-pdf" title="Сохранить весь разбор Арены в PDF">⇩ Весь разбор PDF</button>
+      </div>
+      <div class="card arena-controls"><div class="bd">
+        <div class="arena-filter-row">
+          <label class="arena-field">Моя команда / поиск
+            <input id="arena-team" list="arena-teams" placeholder="название команды" value="${esc(cfg.team)}" style="width:210px" />
+          </label>
+          <datalist id="arena-teams">${teams.map((t) => `<option value="${esc(t)}"></option>`).join("")}</datalist>
+          <label class="arena-field">Период
+            <select id="arena-period">
+              <option value="all">Все бои</option>
+              ${PERIOD_KINDS.map((k) => `<option value="${k}">${PERIOD_LABELS[k]}</option>`).join("")}
+            </select>
+          </label>
+          <label class="arena-field">Шмот
+            <select id="arena-gear">
+              <option value="all">Все бои</option>
+              <option value="own">Свой шмот (Ср, Пт, Вс, Пн)</option>
+              <option value="equal">Равный шмот (Чт, Сб, Вт)</option>
+            </select>
+          </label>
+          <button class="btn sm" id="arena-periods-btn" title="Настроить интервалы Сезон/Активность/Межсезонье и пороги наград">Периоды и награды…</button>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:6px">Бои Арены идут 19:00–23:30 МСК. Свой шмот: Среда, Пятница, Воскресенье, Понедельник. Равный шмот: Четверг, Суббота, Вторник. Неделя наград считается со среды.</div>
+      </div></div>
+      <div id="arena-content"></div>
       <div class="muted arena-foot">${esc(report.note ?? "")}</div>`,
     mount: (root) => {
-      const list = root.querySelector<HTMLElement>(".arena-list");
-      list?.addEventListener("click", (e) => {
-        const tr = (e.target as HTMLElement).closest<HTMLElement>("[data-arena-pick]");
-        if (!tr) return;
-        const card = tr.closest<HTMLElement>(".arena-match");
-        if (!card) return;
-        const mi = Number(card.dataset.arenaMatch);
-        const idx = Number(tr.dataset.arenaPick);
-        const m = matches[mi];
-        const detail = card.querySelector<HTMLElement>("[data-arena-detail]");
-        if (!m || !detail) return;
-        const same = card.dataset.arenaSelected === String(idx);
-        card.querySelectorAll<HTMLElement>(".arena-pick-selected").forEach((el) => {
-          el.classList.remove("arena-pick-selected");
-          el.querySelectorAll<HTMLElement>("td").forEach((td) => (td.style.background = ""));
-        });
-        if (same) {
-          card.dataset.arenaSelected = "";
-          detail.innerHTML = "";
+      const content = root.querySelector<HTMLElement>("#arena-content")!;
+      const teamInput = root.querySelector<HTMLInputElement>("#arena-team")!;
+      const periodSelect = root.querySelector<HTMLSelectElement>("#arena-period")!;
+      const gearSelect = root.querySelector<HTMLSelectElement>("#arena-gear")!;
+
+      const draw = () => {
+        const base = filterArenaMatches(matches, cfg, { team: cfg.team, period: "all", gear: state.gear });
+        const filtered = state.period === "all"
+          ? base
+          : filterArenaMatches(matches, cfg, { team: cfg.team, period: state.period, gear: state.gear });
+        const visibleSet = new Set(filtered);
+        const visible = matches.map((m, mi) => ({ m, mi })).filter((x) => visibleSet.has(x.m));
+        const finished = filtered.filter((m) => m.status === "finished");
+        const withFight = finished.filter((m) => m.damage.length > 0 || m.team_damage.some((x) => x > 0));
+        const wins = finished.filter((m) => m.local_team && m.winner && m.local_team === m.winner).length;
+        const losses = finished.filter((m) => m.local_team && m.winner && m.local_team !== m.winner).length;
+        const totalDamage = finished.reduce((s, m) => s + (m.team_damage[0] ?? 0) + (m.team_damage[1] ?? 0), 0);
+        const sessions = new Set(filtered.map((m) => m.session_path)).size;
+        const tiles = `<div class="tiles">
+          <div class="tile"><div class="k">Боёв</div><div class="v">${finished.length}</div><div class="s">с уроном ${withFight.length} · без боя ${finished.length - withFight.length}${filtered.length !== finished.length ? ` · всего найдено ${filtered.length}` : ""}</div></div>
+          <div class="tile g"><div class="k">Победы / поражения</div><div class="v">${wins} / ${losses}</div><div class="s">по записям с наблюдателем</div></div>
+          <div class="tile t"><div class="k">Урон по игрокам</div><div class="v">${num(totalDamage)}</div><div class="s">суммарно в завершённых боях</div></div>
+          <div class="tile"><div class="k">Записей с ареной</div><div class="v">${sessions}</div><div class="s">расшифрованные потоки</div></div>
+        </div>`;
+
+        const ts = teamSummary(filtered, cfg.team);
+        const teamHtml = ts
+          ? `<div class="card"><div class="hd"><span class="t">Команда «${esc(ts.team)}»</span><span class="right"><span class="chip">боёв: <b>${ts.matches}</b></span><span class="chip good">побед: <b>${ts.wins}</b></span><span class="chip bad">поражений: <b>${ts.losses}</b></span></span></div>
+            <div class="bd">
+              ${ts.players.length
+                ? `<div class="arena-scroll"><table class="gvg-table arena-table">
+                    <thead><tr><th>Игрок</th><th>Клан</th><th>Класс</th><th>Боёв</th><th>Побед / поражений</th><th>% побед</th><th>У / С</th><th>Рейтинг</th><th>Урон</th><th>Получено</th></tr></thead>
+                    <tbody>${ts.players.map((p) => `<tr>
+                      <td class="nm">${esc(p.name)}</td>
+                      <td class="cl">${esc(p.clan || "—")}</td>
+                      <td class="cl">${esc(p.cls || "—")}</td>
+                      <td class="num">${p.games}</td>
+                      <td class="num">${p.wins} / ${p.losses}</td>
+                      <td class="num">${Math.round(p.winRate * 100)}%</td>
+                      <td>${p.kills} / ${p.deaths}</td>
+                      <td class="num">${num(p.rating)}</td>
+                      <td class="num">${num(p.damageOut)}</td>
+                      <td class="num">${num(p.damageIn)}</td>
+                    </tr>`).join("")}</tbody>
+                  </table></div>`
+                : `<div class="muted">В выбранных боях нет записей игроков этой команды.</div>`}
+              <div class="muted arena-matrix-note">Статистика по всем выбранным боям с участием команды (с учётом фильтра периода и шмота). Если название команды не указано — введите его в поле выше или выберите из списка.</div>
+            </div>
+          </div>`
+          : `<div class="card"><div class="hd"><span class="t">Моя команда</span></div><div class="bd muted">Укажите название своей команды в поле «Моя команда / поиск» — появится подсчёт боёв и полная статистика по каждому игроку команды, а также поиск всех боёв с этой командой.</div></div>`;
+
+        const pb = periodBreakdown(base, cfg.team, cfg.periods);
+        const hasPeriods = cfg.periods.length > 0;
+        const periodHtml = hasPeriods
+          ? `<div class="card"><div class="hd"><span class="t">Разбивка по периодам</span><span class="right"><button class="btn sm" data-open-periods>Изменить периоды…</button></span></div><div class="bd">
+              <div class="arena-period-chips">${pb.map((p) => `<span class="chip">${PERIOD_LABELS[p.kind]}: боёв <b>${p.matches}</b> · побед <b>${p.wins}</b> · поражений <b>${p.losses}</b></span>`).join("")}</div>
+              <div class="muted arena-matrix-note">${cfg.periods.map((r) => `${PERIOD_LABELS[r.kind]}: ${r.from || "…"} — ${r.to || "…"}`).map(esc).join(" · ")}</div>
+            </div></div>`
+          : `<div class="card"><div class="hd"><span class="t">Разбивка по периодам</span><span class="right"><button class="btn sm" data-open-periods>Настроить периоды…</button></span></div><div class="bd muted">Задайте интервалы дат для «Сезон / Активность / Межсезонье» кнопкой «Периоды и награды…» — бои разложатся по категориям, а фильтр «Период» покажет статистику выбранной категории.</div></div>`;
+
+        const weeks = weekSummary(filtered, cfg.team);
+        const weekHtml = weeks.length
+          ? `<div class="card"><div class="hd"><span class="t">Недели и награды (среда–вторник)</span><span class="right"><span class="chip">недель: ${weeks.length}</span>${cfg.rewardFights > 0 ? `<span class="chip">награда: ${cfg.rewardFights} боёв</span>` : ""}${cfg.rewardWins > 0 ? `<span class="chip">награда: ${cfg.rewardWins} побед</span>` : ""}</span></div><div class="bd">
+              <div class="arena-scroll"><table class="gvg-table arena-table">
+                <thead><tr><th>Неделя</th><th>Боёв</th><th>Свой шмот</th><th>Равный шмот</th><th>Победы</th><th>Поражения</th>${cfg.rewardFights > 0 ? "<th>Награда за бои</th>" : ""}${cfg.rewardWins > 0 ? "<th>Награда за победы</th>" : ""}</tr></thead>
+                <tbody>${weeks.map((w) => `<tr>
+                  <td class="nm">${esc(w.label)}</td>
+                  <td class="num">${w.matches}</td>
+                  <td class="num">${w.own}</td>
+                  <td class="num">${w.equal}</td>
+                  <td class="num" style="color:var(--good)">${w.wins}</td>
+                  <td class="num" style="color:var(--bad)">${w.losses}</td>
+                  ${cfg.rewardFights > 0 ? `<td class="num">${w.matches} / ${cfg.rewardFights}${w.matches >= cfg.rewardFights ? " ✓" : ""}</td>` : ""}
+                  ${cfg.rewardWins > 0 ? `<td class="num">${w.wins} / ${cfg.rewardWins}${w.wins >= cfg.rewardWins ? " ✓" : ""}</td>` : ""}
+                </tr>`).join("")}</tbody>
+              </table></div>
+              <div class="muted arena-matrix-note">Победы/поражения считаются по выбранной команде, а если она не указана — по команде наблюдателя. Пороги наград настраиваются в «Периоды и награды…».</div>
+            </div></div>`
+          : "";
+
+        const body = visible.length
+          ? visible.map(({ m, mi }) => matchCard(m, mi)).join("")
+          : `<div class="card"><div class="hd"><span class="t">${matches.length ? "По фильтру боёв нет" : "Боёв Арены Авроры пока нет"}</span></div><div class="bd muted">${matches.length ? "Измените команду, период или тип шмота." : "В расшифрованных записях не найдено пакетов старта/итогов арены. Запишите бой и переразберите запись."}</div></div>`;
+
+        content.innerHTML = `${tiles}${teamHtml}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
+      };
+
+      bindArenaClicks(content, matches);
+
+      teamInput.addEventListener("input", () => {
+        cfg.team = teamInput.value;
+        saveConfig(cfg);
+        draw();
+      });
+      periodSelect.addEventListener("change", () => {
+        state.period = periodSelect.value as PeriodKind | "all";
+        draw();
+      });
+      gearSelect.addEventListener("change", () => {
+        state.gear = gearSelect.value as GearKind | "all";
+        draw();
+      });
+      const openConfig = () => openArenaConfigDialog(cfg, () => {
+        teamInput.value = cfg.team;
+        if (state.period !== "all" && !cfg.periods.some((p) => p.kind === state.period)) {
+          state.period = "all";
+          periodSelect.value = "all";
+        }
+        draw();
+      });
+      root.querySelector("#arena-periods-btn")?.addEventListener("click", openConfig);
+      content.addEventListener("click", (e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest("[data-open-periods]")) {
+          openConfig();
           return;
         }
-        card.dataset.arenaSelected = String(idx);
-        tr.classList.add("arena-pick-selected");
-        tr.querySelectorAll<HTMLElement>("td").forEach((td) => (td.style.background = "rgba(106,160,240,.22)"));
-        detail.innerHTML = selectedDamagePanel(m, idx);
+        const openBtn = target.closest<HTMLElement>("[data-arena-open]");
+        if (openBtn) {
+          const mi = Number(openBtn.dataset.arenaOpen);
+          const m = matches[mi];
+          if (m) openMatchModal(m, mi, matches);
+          return;
+        }
+        const htmlBtn = target.closest<HTMLElement>("[data-arena-export-html]");
+        if (htmlBtn) {
+          const m = matches[Number(htmlBtn.dataset.arenaExportHtml)];
+          if (m) void exportHtml(exportArenaHtml([m], matchExportTitle(m)), fileStem(matchExportTitle(m)));
+          return;
+        }
+        const pdfBtn = target.closest<HTMLElement>("[data-arena-export-pdf]");
+        if (pdfBtn) {
+          const m = matches[Number(pdfBtn.dataset.arenaExportPdf)];
+          if (m) void exportPdf(exportArenaHtml([m], matchExportTitle(m)), fileStem(matchExportTitle(m)));
+        }
       });
+      root.querySelector("#arena-export-html")?.addEventListener("click", () => {
+        void exportHtml(exportArenaHtml(matches, "Арена — весь разбор"), "Арена — весь разбор");
+      });
+      root.querySelector("#arena-export-pdf")?.addEventListener("click", () => {
+        void exportPdf(exportArenaHtml(matches, "Арена — весь разбор"), "Арена — весь разбор");
+      });
+
+      if (!cfg.periods.some((p) => p.kind === state.period) && state.period !== "all") {
+        state.period = "all";
+        periodSelect.value = "all";
+      }
+      draw();
     },
   };
 }

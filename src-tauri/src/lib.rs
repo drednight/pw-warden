@@ -3992,6 +3992,107 @@ fn archive_merged_sources(
 }
 
 /// Общая часть расшифровки: используется командой и тестами.
+fn times_sidecar(streams: &Path) -> Option<BTreeMap<usize, PacketTimes>> {
+    let text = std::fs::read_to_string(streams.join("времена.json")).ok()?;
+    let map: BTreeMap<usize, PacketTimes> = serde_json::from_str(&text).ok()?;
+    (!map.is_empty()).then_some(map)
+}
+
+/// Сохранённые времена пакетов записи (без расшифровки pcap).
+pub(crate) fn sidecar_times(dir: &Path) -> Option<BTreeMap<usize, PacketTimes>> {
+    times_sidecar(&dir.join("расшифровка"))
+}
+
+struct TimeSink {
+    conns: BTreeMap<String, usize>,
+    times: Arc<Mutex<BTreeMap<usize, PacketTimes>>>,
+}
+
+impl TimeSink {
+    fn index(&mut self, conn: &pwcap::ConnKey) -> usize {
+        let key = pwcap::net::conn_str(conn);
+        if let Some(i) = self.conns.get(&key) {
+            return *i;
+        }
+        let i = self.conns.len() + 1;
+        self.conns.insert(key, i);
+        i
+    }
+}
+
+impl pwcap::Sink for TimeSink {
+    fn on_stream(&mut self, conn: &pwcap::ConnKey, _name: &str, _data: &[u8]) {
+        let _ = self.index(conn);
+    }
+
+    fn on_packet(&mut self, conn: &pwcap::ConnKey, pkt: &pwcap::Packet) {
+        let idx = self.index(conn);
+        if let Ok(mut times) = self.times.lock() {
+            times
+                .entry(idx)
+                .or_default()
+                .push(pkt.direction.as_str(), pkt.opcode, pkt.ts);
+        }
+    }
+}
+
+/// Времена пакетов из pcap: для старых записей, где «времена.json» ещё нет.
+fn decode_times_from_pcap(pcap: &Path) -> BTreeMap<usize, PacketTimes> {
+    let keys = paths::keys_path();
+    let mut store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
+    if let Some(dir) = pcap.parent() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("ключи.txt")) {
+            for line in text.lines() {
+                store.add_line(line);
+            }
+        }
+    }
+    for k in pwkeys::derive(pcap) {
+        store.add_line(&format!(
+            "conn={}|kc={}|ks={}",
+            k.conn,
+            pwkeys::hex(&k.kc),
+            pwkeys::hex(&k.ks)
+        ));
+    }
+    let times = Arc::new(Mutex::new(BTreeMap::<usize, PacketTimes>::new()));
+    let mut engine = pwcap::Engine::new(Some(store), 29000);
+    engine.add_sink(Box::new(TimeSink {
+        conns: BTreeMap::new(),
+        times: times.clone(),
+    }));
+    let Ok(mut rd) = PcapInput::open(&pcap.display().to_string()) else {
+        return BTreeMap::new();
+    };
+    let linktype = rd.linktype();
+    while let Ok(Some((ts, data))) = rd.next() {
+        if let Some(seg) = pwcap::net::parse_frame(&data, linktype, ts) {
+            engine.feed_segment(&seg);
+            engine.poll();
+        }
+    }
+    engine.close();
+    times.lock().map(|t| t.clone()).unwrap_or_default()
+}
+
+/// Времена пакетов записи; при отсутствии файла один раз строит и сохраняет его из pcap.
+pub(crate) fn packet_times_for_dir(dir: &Path) -> BTreeMap<usize, PacketTimes> {
+    let streams = dir.join("расшифровка");
+    if let Some(map) = times_sidecar(&streams) {
+        return map;
+    }
+    let Some(pcap) = pcap_in(dir) else {
+        return BTreeMap::new();
+    };
+    let map = decode_times_from_pcap(&pcap);
+    if !map.is_empty() {
+        if let Ok(json) = serde_json::to_string(&map) {
+            let _ = std::fs::write(streams.join("времена.json"), json);
+        }
+    }
+    map
+}
+
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
     path: String,
@@ -4108,6 +4209,11 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
         ));
     }
     let times_by_conn = times.lock().map(|t| t.clone()).unwrap_or_default();
+    // Времена пакетов рядом с потоками: по ним страница «Арена» строит
+    // таймлайн ударов без повторной расшифровки pcap.
+    if let Ok(json) = serde_json::to_string(&times_by_conn) {
+        let _ = std::fs::write(streams.join("времена.json"), json);
+    }
     on_stage("tables", None);
     let parsed = match parse_streams(&out, &streams, &times_by_conn) {
         Ok(report) => {
@@ -4508,6 +4614,21 @@ fn gvg_report_many_period(
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
     gvg::build_period(&db, &sessions, &event_period(Some(period), date))
+}
+
+/// Сохранить HTML-отчёт Арены как PDF в `Данные\отчёты\Арена\<имя>`.
+#[tauri::command]
+fn arena_pdf(html: String, name: String) -> Result<String, String> {
+    let stem = safe_folder_name(&name);
+    let dir = data_root().join("отчёты").join("Арена").join(&stem);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
+    let html_path = dir.join(format!("{stem}.html"));
+    std::fs::write(&html_path, html.as_bytes())
+        .map_err(|e| format!("не удалось записать {}: {e}", html_path.display()))?;
+    let pdf = dir.join(format!("{stem}.pdf"));
+    print_html_to_pdf(&html_path, &pdf)?;
+    Ok(pdf.display().to_string())
 }
 
 #[tauri::command]
@@ -5570,7 +5691,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

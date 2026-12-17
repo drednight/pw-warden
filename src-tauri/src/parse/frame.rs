@@ -57,7 +57,7 @@ impl Scan {
 }
 
 /// Времена пакетов из движка: направление → opcode → список ts по порядку.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PacketTimes {
     dirs: BTreeMap<String, BTreeMap<u32, Vec<f64>>>,
 }

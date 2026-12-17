@@ -287,12 +287,21 @@ export interface ArenaPlayer {
   local: boolean;
 }
 
+export interface ArenaHit {
+  /** Секунды от начала боя; null — времени пакета нет. */
+  t: number | null;
+  skill: number;
+  name: string;
+  damage: number;
+}
+
 export interface ArenaDamage {
   attacker: number;
   target: number;
   damage: number;
   hits: number;
   skills: ArenaSkillDamage[];
+  events: ArenaHit[];
 }
 
 export interface ArenaSkillDamage {
@@ -309,6 +318,7 @@ export interface ArenaObserverDamage {
   damage: number;
   hits: number;
   skills: ArenaSkillDamage[];
+  events: ArenaHit[];
 }
 
 export interface ArenaMatch {
@@ -332,6 +342,8 @@ export interface ArenaMatch {
   local_in: number | null;
   observer_out: ArenaObserverDamage[];
   observer_in: ArenaObserverDamage[];
+  started_at: number | null;
+  duration: number;
   note: string;
 }
 
