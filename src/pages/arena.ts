@@ -13,6 +13,7 @@ import {
   gearLabel,
   outsideArenaWindow,
   periodBreakdown,
+  skillKindTag,
   summonKindName,
   teamSummary,
   uniqueCharacters,
@@ -239,7 +240,11 @@ function combineSkills(skills: ArenaSkillDamage[]): ArenaSkillDamage[] {
 
 function skillText(skills: ArenaSkillDamage[]): string {
   return combineSkills(skills)
-    .map((s) => `${esc(s.name || `#${s.skill}`)} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`)
+    .map((s) => {
+      const name = s.name || `#${s.skill}`;
+      const tag = skillKindTag(s.skill, name);
+      return `${tag ? `<span class="skill-tag">${tag}</span> ` : ""}${esc(name)} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`;
+    })
     .join(", ");
 }
 
@@ -684,6 +689,7 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
 .arena-player-block{break-inside:avoid;margin:7px 0 10px}
 .arena-player-title{font-size:11px;color:var(--muted);margin-bottom:4px}
 .arena-player-title b{color:var(--heading)}
+.skill-tag{display:inline-block;font-size:8.5px;line-height:1.2;padding:1px 4px;border-radius:8px;border:1px solid var(--border);color:var(--accent);vertical-align:1px;white-space:nowrap}
 .arena-match-title{font-weight:700;color:var(--heading);margin-bottom:6px}
 @media print{
   body{padding:0}
@@ -785,6 +791,29 @@ function exportTimelineHtml(m: ArenaMatch): string {
   </details>`;
 }
 
+function exportSummonHtml(m: ArenaMatch): string {
+  const list = m.summon_damage ?? [];
+  if (!list.length) return "";
+  const rows = list
+    .map(
+      (s) => `<tr>
+        <td class="nm">${esc(m.teams[s.side - 1] || `Команда ${s.side}`)}</td>
+        <td class="nm">${esc(summonKindName(s))} <span class="muted">#${s.id}</span></td>
+        <td class="num">${num(s.damage)}</td>
+        <td>${s.hits}</td>
+        <td class="cl">${skillText(s.skills) || "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<div class="arena-export-extra-summon">
+    <div class="arena-export-section-title">Урон призывов и питомцев</div>
+    <div class="arena-scroll"><table class="gvg-table arena-table">
+      <thead><tr><th>Сторона</th><th>Призыв</th><th>Урон</th><th>Удары</th><th>Навыки</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
+}
+
 function exportDetailsHtml(m: ArenaMatch, forPdf: boolean): string {
   if (m.status !== "finished") return "";
   const blocks = m.participants
@@ -803,6 +832,7 @@ function exportDetailsHtml(m: ArenaMatch, forPdf: boolean): string {
     .join("");
   if (forPdf) {
     return `<div class="arena-export-extra">
+      ${exportSummonHtml(m)}
       <div class="arena-export-section-title">Детализация урона по игрокам (${m.participants.length})</div>
       ${blocks}
     </div>`;
@@ -810,6 +840,7 @@ function exportDetailsHtml(m: ArenaMatch, forPdf: boolean): string {
   return `<div class="arena-export-extra">
     ${exportTimelineHtml(m)}
     <details><summary>Детализация урона по игрокам (${m.participants.length})</summary>${blocks}</details>
+    ${exportSummonHtml(m)}
   </div>`;
 }
 

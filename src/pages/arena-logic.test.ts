@@ -9,6 +9,7 @@ import {
   gearKind,
   matchPeriodKind,
   outsideArenaWindow,
+  skillKindTag,
   summonKindName,
   teamSide,
   teamSummary,
@@ -203,13 +204,32 @@ describe("arena-logic: шмот и недели", () => {
     expect(players.find((p) => p.team === "Альфа" && p.name === "Герой")).toMatchObject({
       games: 2, wins: 1, losses: 1, damageOut: 1100, damageIn: 1100, rating: 2000,
     });
+    m1.summon_damage = [
+      {
+        id: 123,
+        side: 1,
+        damage: 500,
+        hits: 3,
+        skills: [{ skill: 1879, name: "Удар демона", damage: 500, hits: 3 }],
+        events: [],
+      },
+    ];
     const csv = arenaSummaryCsv([m1, m2], { ...DEFAULT_ARENA_CONFIG, team: "Альфа" }, "Тестовая выборка");
     expect(csv).toContain("Тестовая выборка");
     expect(csv).toContain("КОМАНДЫ");
     expect(csv).toContain("ИГРОКИ");
     expect(csv).toContain("НЕДЕЛИ");
     expect(csv).toContain("БОИ");
+    expect(csv).toContain("ПРИЗЫВЫ");
     expect(csv).toContain("Альфа;2;1;1;1;3;3;1300;1990;2");
     expect(csv).toContain("Свой шмот;Равный шмот");
+    expect(csv).toContain("Дух меча (Страж);500;3");
+  });
+
+  it("ставит бейджи типов навыков", () => {
+    expect(skillKindTag(1879, "Удар демона")).toBe("призыв");
+    expect(skillKindTag(796, "Похищение энергии")).toBe("питомец");
+    expect(skillKindTag(113, "Молитва о ясности")).toBe("лечение");
+    expect(skillKindTag(12345, "Обычный удар")).toBe("");
   });
 });

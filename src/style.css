@@ -455,3 +455,5 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .arena-char-team { cursor: pointer; text-align: left; }
 .arena-char-team:hover { border-color: var(--accent); color: var(--heading); }
 .arena-char-team b { color: var(--accent); }
+.skill-tag { display: inline-block; font-size: 9px; line-height: 1.2; padding: 1px 4px; border-radius: 8px; border: 1px solid var(--border); color: var(--accent); vertical-align: 1px; white-space: nowrap; }
+.arena-export-extra-summon { margin: 8px 0 12px; break-inside: auto; }

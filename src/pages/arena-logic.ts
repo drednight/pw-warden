@@ -93,6 +93,28 @@ export function summonKindName(s: ArenaSummonDamage): string {
   return `Призыв #${s.id}`;
 }
 
+const HEAL_SKILL_IDS = new Set([
+  15, 16, 44, 113, 114, 115, 116, 122, 192, 307, 329, 330, 462, 542, 543, 544, 545, 546, 547,
+  552, 553, 554, 555, 568, 569, 650, 651, 664, 1027, 1094, 1135, 1248, 1249, 1276, 1277, 1381,
+  1393, 1394, 1498, 2223, 3213, 3356, 3357, 3358, 3359, 3546, 3552, 4052, 4053, 4054, 4055,
+  4056, 4057, 4076, 4077, 4078, 4079, 4080, 4081, 6292, 7453, 7875, 7876,
+]);
+const PET_SKILL_IDS = new Set([
+  687, 748, 749, 750, 751, 752, 753, 757, 795, 796, 797, 798, 799, 802, 1560, 2079,
+]);
+const SUMMON_ATTACK_IDS = new Set([
+  1524, 1525, 1526, 1527, 1528, 1529, 1878, 1879, 1880, 3264, 3267, 3268, 3274, 3278, 3279,
+  3280, 3317, 4087, 6334, 6360, 6420, 6421, 8641, 8645,
+]);
+
+/** Короткий тип навыка для бейджа в таблицах: лечение / призыв / питомец. */
+export function skillKindTag(skill: number, name = ""): string {
+  if (HEAL_SKILL_IDS.has(skill) || /исцел|лечен|восстанавлива\w* здоров/i.test(name)) return "лечение";
+  if (SUMMON_ATTACK_IDS.has(skill) || /заросл|вьюнок|анемон/i.test(name)) return "призыв";
+  if (PET_SKILL_IDS.has(skill)) return "питомец";
+  return "";
+}
+
 /** Бой начался вне обычного окна Арены 19:00–23:30 МСК. */
 export function outsideArenaWindow(ts?: number | null): boolean {
   if (!ts) return false;
@@ -524,6 +546,31 @@ export function arenaSummaryCsv(matches: ArenaMatch[], cfg: ArenaConfig, title: 
         m.team_damage[1] ?? 0,
       ]),
     );
+  }
+
+  const summons: (string | number)[][] = [];
+  for (const m of matches) {
+    if (m.status !== "finished") continue;
+    const date = m.started_at ? mskTime(m.started_at) : "";
+    for (const s of m.summon_damage ?? []) {
+      const skills = s.skills
+        .map((k) => `${k.name || `#${k.skill}`} — ${k.damage}${k.hits > 1 ? ` (${k.hits})` : ""}`)
+        .join(", ");
+      summons.push([
+        date,
+        m.teams[s.side - 1] ?? `Команда ${s.side}`,
+        summonKindName(s),
+        s.damage,
+        s.hits,
+        skills,
+      ]);
+    }
+  }
+  if (summons.length) {
+    lines.push("");
+    lines.push("ПРИЗЫВЫ");
+    lines.push(csvLine(["Дата и время МСК", "Команда", "Призыв", "Урон", "Удары", "Навыки"]));
+    for (const row of summons) lines.push(csvLine(row));
   }
   return lines.join("\r\n") + "\r\n";
 }
