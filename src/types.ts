@@ -353,6 +353,8 @@ export interface ArenaMatch {
   observer_in: ArenaObserverDamage[];
   started_at: number | null;
   duration: number;
+  /** Записи/потоки, из которых этот бой склеен как дубль. */
+  merged_sessions: string[];
   note: string;
 }
 

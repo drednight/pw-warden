@@ -68,6 +68,8 @@ pub struct ArenaMatch {
     pub started_at: Option<f64>,
     /// Длительность боя от старта 442/первого пакета до итога 446, секунды.
     pub duration: f64,
+    /// Записи/потоки, из которых этот же бой был объединён как дубль.
+    pub merged_sessions: Vec<String>,
     pub note: String,
 }
 
@@ -594,6 +596,7 @@ fn analyze_stream(
             observer_in: Vec::new(),
             started_at: started_abs,
             duration,
+            merged_sessions: Vec::new(),
             note: format!(
                 "Бой начат, но пакета итогов 446 нет. В стартовом списке: {}.",
                 participants.join(", ")
@@ -949,6 +952,7 @@ fn analyze_stream(
         observer_in,
         started_at: started_abs,
         duration,
+        merged_sessions: Vec::new(),
         note: note.trim().to_string(),
     })
 }
@@ -1052,6 +1056,132 @@ fn session_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Подпись результата боя для склейки дублей из записей разных наблюдателей.
+///
+/// Итоговый пакет 446 одинаков у всех наблюдателей: команды, суммарный урон,
+/// счёт, рейтинги и записи участников. Время начала не входит в подпись, чтобы
+/// разные часы наблюдателей не мешали склейке; одинаковые итоги двух разных
+/// боёв между теми же командами практически исключены (растут победы/бои/рейтинг).
+fn match_signature(m: &ArenaMatch) -> Option<String> {
+    if m.status != "finished" || m.teams.len() < 2 {
+        return None;
+    }
+    let team = |side: u8| -> String {
+        let i = side.saturating_sub(1) as usize;
+        m.teams
+            .get(i)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Команда {}", side))
+    };
+    let mut team_lines = Vec::new();
+    for side in [1u8, 2u8] {
+        let i = (side - 1) as usize;
+        team_lines.push(format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            team(side),
+            m.team_damage.get(i).copied().unwrap_or(0),
+            m.score.get(i).copied().unwrap_or(0),
+            m.deaths.get(i).copied().unwrap_or(0),
+            m.team_rating.get(i).copied().unwrap_or(0),
+            m.team_rating_delta.get(i).copied().unwrap_or(0),
+            m.team_games.get(i).copied().unwrap_or(0),
+        ));
+    }
+    team_lines.sort();
+    let winner = if m.winner == 1 || m.winner == 2 {
+        team(m.winner)
+    } else {
+        String::new()
+    };
+    let mut players: Vec<String> = m
+        .participants
+        .iter()
+        .map(|p| {
+            format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                team(p.side),
+                p.name.trim(),
+                p.class,
+                p.kills,
+                p.deaths,
+                p.rating,
+                p.wins,
+                p.games
+            )
+        })
+        .collect();
+    players.sort();
+    Some(format!(
+        "{}\u{1e}{}\u{1e}{}",
+        team_lines.join("\u{1d}"),
+        winner,
+        players.join("\u{1d}")
+    ))
+}
+
+/// Сколько подробностей урона записано в копии боя — для выбора лучшей при склейке.
+fn arena_richness(m: &ArenaMatch) -> usize {
+    let events: usize = m.damage.iter().map(|d| d.events.len()).sum();
+    let extra: usize = m
+        .observer_out
+        .iter()
+        .chain(m.observer_in.iter())
+        .filter(|r| r.idx.is_none())
+        .map(|r| r.events.len())
+        .sum();
+    events + extra
+}
+
+/// Склеить одинаковые бои из разных записей: считать один раз, оставить более
+/// полную копию, остальные источники записать в `merged_sessions`.
+fn dedupe_matches(matches: Vec<ArenaMatch>) -> Vec<ArenaMatch> {
+    let mut groups: Vec<Vec<ArenaMatch>> = Vec::new();
+    let mut by_sig: HashMap<String, usize> = HashMap::new();
+    for m in matches {
+        if let Some(sig) = match_signature(&m) {
+            if let Some(&idx) = by_sig.get(&sig) {
+                groups[idx].push(m);
+                continue;
+            }
+            let idx = groups.len();
+            by_sig.insert(sig, idx);
+            groups.push(vec![m]);
+        } else {
+            groups.push(vec![m]);
+        }
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.len() == 1 {
+            out.push(group.into_iter().next().unwrap());
+            continue;
+        }
+        let mut best_idx = 0usize;
+        let mut best_score = (0usize, false);
+        for (i, m) in group.iter().enumerate() {
+            let score = (arena_richness(m), m.started_at.is_some());
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        let mut best: Option<ArenaMatch> = None;
+        let mut copies = Vec::new();
+        for (i, m) in group.into_iter().enumerate() {
+            if i == best_idx {
+                best = Some(m);
+            } else {
+                copies.push(format!("{} · поток {}", m.session, m.stream));
+            }
+        }
+        let mut kept = best.unwrap();
+        kept.merged_sessions = copies;
+        out.push(kept);
+    }
+    out
+}
+
 /// Все бои Арены Авроры из расшифрованных записей.
 pub fn build_report(skill_names: &HashMap<u32, String>) -> ArenaReport {
     let my_nick = crate::settings::Settings::load().my_nick;
@@ -1131,6 +1261,7 @@ pub fn build_report(skill_names: &HashMap<u32, String>) -> ArenaReport {
             used_sessions.insert(session);
         }
     }
+    let matches = dedupe_matches(matches);
     ArenaReport {
         matches,
         sessions: used_sessions.len(),
@@ -1179,6 +1310,92 @@ mod tests {
         assert_eq!(strip_arena_suffix("MORRI$ON[2]").as_deref(), Some("MORRI$ON"));
         assert_eq!(strip_arena_suffix("NoSuffix"), None);
         assert_eq!(strip_arena_suffix("Bad[]"), None);
+    }
+
+    fn match_fixture(session: &str, stream: u32, hits: usize, started: Option<f64>) -> ArenaMatch {
+        let player = |side: u8, name: &str| ArenaPlayer {
+            side,
+            name: name.into(),
+            class: "Лучник".into(),
+            clan: String::new(),
+            kills: 0,
+            deaths: 0,
+            rating: 2000,
+            wins: 1,
+            games: 2,
+            damage_out: 0,
+            damage_in: 0,
+            local: side == 1,
+        };
+        let damage = if hits > 0 {
+            vec![ArenaDamage {
+                attacker: 0,
+                target: 1,
+                damage: hits as u64 * 100,
+                hits: hits as u32,
+                skills: Vec::new(),
+                events: vec![
+                    ArenaHit {
+                        t: Some(10.0),
+                        skill: 0,
+                        name: "авто".into(),
+                        damage: 100,
+                    };
+                    hits
+                ],
+            }]
+        } else {
+            Vec::new()
+        };
+        ArenaMatch {
+            session: session.into(),
+            session_path: format!("/{session}"),
+            stream,
+            status: "finished".into(),
+            teams: vec!["А".into(), "Б".into()],
+            winner: 1,
+            local_team: 1,
+            score: vec![1, 0],
+            deaths: vec![0, 1],
+            death_events: Vec::new(),
+            team_rating: vec![2000, 1990],
+            team_rating_delta: vec![10, -10],
+            team_games: vec![2, 2],
+            team_damage: vec![500, 300],
+            participants: vec![player(1, "П1"), player(2, "П2")],
+            damage,
+            hits: hits as u32,
+            local_out: Some(0),
+            local_in: Some(0),
+            observer_out: Vec::new(),
+            observer_in: Vec::new(),
+            started_at: started,
+            duration: 60.0,
+            merged_sessions: Vec::new(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn dedupes_same_fight_from_different_recordings() {
+        let rich = match_fixture("a", 7, 2, Some(100.0));
+        let poor = match_fixture("b", 11, 1, Some(105.0));
+        let out = dedupe_matches(vec![poor.clone(), rich]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].session, "a");
+        assert_eq!(out[0].merged_sessions, vec!["b · поток 11"]);
+
+        let rich2 = match_fixture("d", 3, 3, None);
+        let poor2 = match_fixture("c", 1, 0, Some(100.0));
+        let out = dedupe_matches(vec![poor2, rich2]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].session, "d");
+        assert_eq!(out[0].merged_sessions, vec!["c · поток 1"]);
+
+        let mut other = match_fixture("e", 1, 1, Some(100.0));
+        other.team_damage = vec![501, 300];
+        let out = dedupe_matches(vec![match_fixture("a", 1, 1, Some(100.0)), other]);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

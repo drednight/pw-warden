@@ -348,11 +348,15 @@ function matchHead(m: ArenaMatch, mi: number, withButtons: boolean): string {
   const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}`;
   const date = m.started_at ? mskTime(m.started_at) : "";
   const gear = gearKind(m.started_at);
+  const merged = m.merged_sessions ?? [];
   const chips = [
     date ? `<span class="chip">${esc(date)} МСК</span>` : "",
     outsideArenaWindow(m.started_at) ? `<span class="chip warn">вне окна 19:00–23:30</span>` : "",
     gear ? `<span class="chip">${gearLabel(gear)}</span>` : "",
     `<span class="chip">${esc(m.session)} · поток ${m.stream}</span>`,
+    merged.length
+      ? `<span class="chip" title="Объединены дубли: ${esc(merged.join("; "))}">склеено копий: ${merged.length}</span>`
+      : "",
     resultChip(m),
   ].filter(Boolean).join(" ");
   const buttons = withButtons
@@ -470,7 +474,8 @@ function openArenaDialog(title: string, bodyHtml: string, actionsHtml = ""): Dia
 
 function openMatchModal(m: ArenaMatch, mi: number, matches: ArenaMatch[]): void {
   const date = m.started_at ? mskTime(m.started_at) : "";
-  const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}${date ? ` <span class="muted">· ${esc(date)} МСК</span>` : ""}`;
+  const copies = m.merged_sessions?.length ? ` <span class="muted">· склеено копий: ${m.merged_sessions.length}</span>` : "";
+  const title = `${esc(m.teams[0] || "Команда 1")} <span class="muted">vs</span> ${esc(m.teams[1] || "Команда 2")}${date ? ` <span class="muted">· ${esc(date)} МСК</span>` : ""}${copies}`;
   const actions = `<button class="btn sm" data-modal-export-html>⇩ HTML</button><button class="btn sm" data-modal-export-pdf>⇩ PDF</button>`;
   const dialog = openArenaDialog(title, `<div class="arena-match arena-modal-match" data-arena-match="${mi}">${matchCoreHtml(m)}</div>`, actions);
   bindArenaClicks(dialog.body, matches);

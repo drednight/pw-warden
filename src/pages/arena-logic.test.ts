@@ -35,7 +35,7 @@ function match(over: Partial<ArenaMatch> = {}): ArenaMatch {
     score: [0, 0], deaths: [0, 0], death_events: [], team_rating: [0, 0], team_rating_delta: [0, 0],
     team_games: [0, 0], team_damage: [0, 0], participants: [], damage: [], hits: 0,
     local_out: null, local_in: null, observer_out: [], observer_in: [],
-    started_at: msk(2026, 12, 16, 20), duration: 300, note: "", ...over,
+    started_at: msk(2026, 12, 16, 20), duration: 300, merged_sessions: [], note: "", ...over,
   };
 }
 
