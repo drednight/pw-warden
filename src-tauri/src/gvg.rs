@@ -487,7 +487,7 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
         }
         let marks = vec!["?"; victims.len()].join(",");
         let sql = format!(
-            "SELECT attacker,target,skill,damage,time,\"offset\",stream FROM damage_hits
+            "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner FROM damage_hits
              WHERE session_id=? AND time IS NOT NULL AND time>=? AND target IN ({marks})"
         );
         let mut vals: Vec<i64> = Vec::with_capacity(victims.len() + 2);
@@ -497,8 +497,10 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let it = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                let raw = (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF;
+                let owner = r.get::<_, Option<i64>>(7)?;
                 Ok(Hit {
-                    attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
+                    attacker: resolved_attacker(raw, owner),
                     target: r.get::<_, i64>(1)? as u32,
                     skill: r.get::<_, i64>(2)? as u32,
                     damage: r.get::<_, i64>(3)? as u64,
@@ -2410,7 +2412,7 @@ pub fn players_many(
             .collect(),
         players,
         note: format!(
-            "Объединено записей: {}. Дубли ударов из разных записей и потоков сведены; питомцы и призывы исключены. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны.",
+            "Объединено записей: {}. Дубли ударов из разных записей и потоков сведены; питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны.",
             sessions.len()
         ),
     })
@@ -2868,6 +2870,11 @@ struct Msg {
     time: Option<f64>,
 }
 
+/// Атакующий удара: для призыва/питомца с известным владельцем — владелец.
+fn resolved_attacker(raw: u32, owner: Option<i64>) -> u32 {
+    owner.filter(|o| *o > 0).map(|o| o as u32).unwrap_or(raw)
+}
+
 /// ID мобов/питомцев/призывов: семейство `?7f0xxxxx` и внутрисессионные
 /// призывы `0x2000xxxx` (мечи/призраки стража, фантомы, растения, питомцы).
 pub(crate) fn is_nonplayer(pid: u32) -> bool {
@@ -3052,14 +3059,16 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
     {
         let mut stmt = conn
             .prepare(
-                "SELECT attacker,target,skill,damage,time,\"offset\",stream FROM damage_hits WHERE session_id=?1",
+                "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner FROM damage_hits WHERE session_id=?1",
             )
             .map_err(|e| e.to_string())?;
         let it = stmt
             .query_map(params![sid], |r| {
+                let raw = (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF;
+                let owner = r.get::<_, Option<i64>>(7)?;
                 Ok(Hit {
                     // Старшие записи могли сохранить флаг события в ID.
-                    attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
+                    attacker: resolved_attacker(raw, owner),
                     target: r.get::<_, i64>(1)? as u32,
                     skill: r.get::<_, i64>(2)? as u32,
                     damage: r.get::<_, i64>(3)? as u64,
@@ -6012,14 +6021,16 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
     let mut raw_hits: Vec<Hit> = Vec::new();
     let mut stmt = conn
         .prepare(
-            "SELECT attacker,target,skill,damage,time,stream FROM damage_hits
+            "SELECT attacker,target,skill,damage,time,stream,owner FROM damage_hits
              WHERE session_id=?1 AND time IS NOT NULL ORDER BY \"offset\"",
         )
         .map_err(|e| e.to_string())?;
     let it = stmt
         .query_map(params![sid], |r| {
+            let raw = (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF;
+            let owner = r.get::<_, Option<i64>>(6)?;
             Ok(Hit {
-                attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
+                attacker: resolved_attacker(raw, owner),
                 target: r.get::<_, i64>(1)? as u32,
                 skill: r.get::<_, i64>(2)? as u32,
                 damage: r.get::<_, i64>(3)?.max(0) as u64,
@@ -6107,7 +6118,7 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
             .map(|h| format!("{h:02}:00"))
             .collect(),
         players,
-        note: "Убийства и смерти — по PLAYER_DEAD (S2C::CMD 27); своя смерть (BE_KILLED) в лог не входит. Питомцы и призывы исключены. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны. Время в машине — по привязке к осадной машине.".to_string(),
+        note: "Убийства и смерти — по PLAYER_DEAD (S2C::CMD 27); своя смерть (BE_KILLED) в лог не входит. Питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Урон наблюдателей из их потоков (команды 142/144) добавлен в обе стороны. Время в машине — по привязке к осадной машине.".to_string(),
     })
 }
 
@@ -6368,14 +6379,16 @@ fn load_merged_hits(
         let mut raw: Vec<Hit> = Vec::new();
         let mut stmt = conn
             .prepare(
-                "SELECT attacker,target,skill,damage,time,\"offset\",stream FROM damage_hits
+                "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner FROM damage_hits
                  WHERE session_id=?1 ORDER BY \"offset\"",
             )
             .map_err(|e| e.to_string())?;
         let it = stmt
             .query_map(params![row.sid], |r| {
+                let raw = (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF;
+                let owner = r.get::<_, Option<i64>>(7)?;
                 Ok(Hit {
-                    attacker: (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF,
+                    attacker: resolved_attacker(raw, owner),
                     target: r.get::<_, i64>(1)? as u32,
                     skill: r.get::<_, i64>(2)? as u32,
                     damage: r.get::<_, i64>(3)?.max(0) as u64,
@@ -6534,7 +6547,7 @@ pub fn focus_many(
     let mut out = GvgFocus {
         id,
         period: period.to_string(),
-        note: "Питомцы и призывы исключены из урона. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
+        note: "Питомцы и призывы с известным владельцем учтены в уроне владельца, без владельца исключены. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
                остальные показаны номером. Урон наблюдателя по игрокам и по нему (команды 142/144) входит в обе стороны. \
                Время — от начала записи."
             .to_string(),
@@ -6617,7 +6630,8 @@ pub fn focus_many(
         let tgt = h.target;
         let skill = h.skill;
         let damage = h.damage;
-        // Питомцы, призывы и строения не должны попадать в урон по игрокам.
+        // Призывы без известного владельца и строения не попадают в урон по игрокам
+        // (призывы с владельцем уже приведены к владельцу при загрузке).
         if is_nonplayer(att) || is_nonplayer(tgt) {
             continue;
         }
@@ -7261,7 +7275,7 @@ pub fn assist_many(
     let mut present: BTreeSet<u32> = BTreeSet::new();
     for sid in &sids {
         let queries = [
-            "SELECT DISTINCT attacker FROM damage_hits WHERE session_id=?1 AND attacker IS NOT NULL",
+            "SELECT DISTINCT COALESCE(NULLIF(owner,0), attacker) FROM damage_hits WHERE session_id=?1 AND attacker IS NOT NULL",
             "SELECT DISTINCT target FROM damage_hits WHERE session_id=?1 AND target IS NOT NULL",
         ];
         for sql in queries {
@@ -7602,6 +7616,62 @@ mod tests {
             map_view(&by_id, &BTreeMap::new(), &BTreeSet::from([dragon]), None);
         assert!(min_x < 100.0 && max_x > 100.0 && min_z < 200.0 && max_z > 200.0);
         assert!(max_x < 5000.0 && max_z < 5000.0);
+    }
+
+    #[test]
+    fn pet_hits_are_attributed_to_owner() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-pet-owner-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1796577430)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guilds(id,name) VALUES(5,'Eternals'),(6,'Aura')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+             (10,'Жертва','Маг',5),(20,'Владелец','Друид',6)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
+             (10,5,'',1,''),(20,6,'',1,'')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,owner) VALUES
+             (1,1,1796577440.0,20,10,0,500,NULL),
+             (1,2,1796577450.0,670040065,10,1879,700,20),
+             (1,3,1796577460.0,670040066,10,1879,100,NULL)",
+            [],
+        )
+        .unwrap();
+        let p = players(&db, "/rec", "").unwrap();
+        let owner = p.players.iter().find(|x| x.id == 20).unwrap();
+        let victim = p.players.iter().find(|x| x.id == 10).unwrap();
+        assert_eq!(owner.damage_out, 1200);
+        assert_eq!(victim.damage_in, 1200);
+        let f = focus(&db, "/rec", 10, "").unwrap();
+        assert_eq!(f.total_in, 1200);
+        assert_eq!(f.incoming[0].id, 20);
+        assert_eq!(f.incoming[0].damage, 1200);
+        // Без владельца удар призыва не приписывается игроку и отбрасывается.
+        assert_eq!(resolved_attacker(0x27f00001, Some(20)), 20);
+        assert_eq!(resolved_attacker(0x27f00001, None), 0x27f00001);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

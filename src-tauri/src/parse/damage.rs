@@ -23,6 +23,8 @@ pub struct Hit {
     pub variant: u8,
     pub direction: i32,
     pub packet: u32,
+    /// Владелец призыва/питомца — WID игрока из команды 16, если найден.
+    pub owner: Option<u32>,
 }
 
 fn read_u32(b: &[u8], p: usize) -> u32 {
@@ -103,6 +105,7 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
                 // Направление требует привязки WID к игроку; без снимка — 2.
                 direction: 2,
                 packet: packet.opcode,
+                owner: None,
             });
         }
     }
@@ -174,6 +177,7 @@ pub fn extract_observer(s2c: &[u8], packets: &[Pkt], observer: u32) -> Vec<Hit> 
             variant: 0,
             direction,
             packet: cmd as u32,
+            owner: None,
         });
     }
     out.sort_by_key(|h| h.offset);

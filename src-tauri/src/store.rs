@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -242,6 +242,16 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
             "ALTER TABLE positions ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;",
         )?;
         version = 15;
+    }
+    if version < 16 {
+        // Владелец удара призыва/питомца (WID игрока из команды 16).
+        ensure_column(
+            conn,
+            "damage_hits",
+            "owner",
+            "ALTER TABLE damage_hits ADD COLUMN owner INTEGER;",
+        )?;
+        version = 16;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -597,7 +607,9 @@ impl Db {
                     packet INTEGER NOT NULL DEFAULT 0,
                     -- Номер соединения в объединённой записи. Нужен, чтобы
                     -- не складывать один и тот же удар двух наблюдателей.
-                    stream INTEGER NOT NULL DEFAULT 0
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    -- Владелец призыва/питомца, если известен из команды 16.
+                    owner INTEGER
                  );
                  CREATE TABLE IF NOT EXISTS deaths (
                     id INTEGER PRIMARY KEY,
@@ -1557,10 +1569,11 @@ impl Db {
             let c_dir = col(&h, "направление");
             let c_packet = col(&h, "пакет");
             let c_stream = col(&h, "поток");
+            let c_owner = col(&h, "владелец");
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO damage_hits(session_id,offset,time,attacker,target,packet_target,skill,damage,flag,extra,variant,direction,packet,stream)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                    "INSERT INTO damage_hits(session_id,offset,time,attacker,target,packet_target,skill,damage,flag,extra,variant,direction,packet,stream,owner)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 )
                 .map_err(|e| e.to_string())?;
             for r in &rows {
@@ -1578,7 +1591,8 @@ impl Db {
                     cell(r, c_variant).parse::<i64>().unwrap_or(0),
                     cell(r, c_dir).parse::<i64>().unwrap_or(2),
                     cell(r, c_packet).parse::<i64>().unwrap_or(0),
-                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
+                    cell(r, c_stream).parse::<i64>().unwrap_or(0),
+                    cell(r, c_owner).parse::<i64>().ok()
                 ])
                 .map_err(|e| e.to_string())?;
             }

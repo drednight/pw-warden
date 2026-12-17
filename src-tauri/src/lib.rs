@@ -2882,6 +2882,30 @@ fn merge_parses(
         }
     }
     if !dmg_rows.is_empty() {
+        // Владелец призыва мог быть записан только в одном из потоков одного
+        // боя — перенесём его на все удары того же атакующего WID.
+        let att_col = dmg_header.iter().position(|x| x == "атакующий");
+        let own_col = dmg_header.iter().position(|x| x == "владелец");
+        if let (Some(ai), Some(oi)) = (att_col, own_col) {
+            let mut owners: HashMap<String, String> = HashMap::new();
+            for r in &dmg_rows {
+                let att = r.get(ai).cloned().unwrap_or_default();
+                let own = r.get(oi).cloned().unwrap_or_default();
+                if !att.is_empty() && !own.is_empty() {
+                    owners.entry(att).or_insert(own);
+                }
+            }
+            for r in &mut dmg_rows {
+                let att = r.get(ai).cloned().unwrap_or_default();
+                if let Some(own) = owners.get(&att) {
+                    if r.get(oi).map(String::as_str).unwrap_or_default().is_empty() {
+                        if let Some(slot) = r.get_mut(oi) {
+                            *slot = own.clone();
+                        }
+                    }
+                }
+            }
+        }
         let key = dmg_header.iter().position(|x| x == "время").unwrap_or(0);
         dmg_rows.sort_by(|a, b| {
             let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);

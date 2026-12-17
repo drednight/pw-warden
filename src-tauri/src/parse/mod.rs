@@ -14,14 +14,14 @@ pub mod spawns;
 pub mod structures;
 pub mod tables;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.10";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.11";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -246,7 +246,7 @@ fn write_damage(path: &Path, hits: &[damage::Hit]) -> Result<(), String> {
         return Ok(());
     }
     let mut text = String::from("\u{feff}");
-    text.push_str("смещение;время;атакующий;цель;цель_пакета;навык;урон;флаг;доп;вариант;направление;пакет\n");
+    text.push_str("смещение;время;атакующий;цель;цель_пакета;навык;урон;флаг;доп;вариант;направление;пакет;владелец\n");
     for h in hits {
         let cells = vec![
             h.offset.to_string(),
@@ -261,6 +261,7 @@ fn write_damage(path: &Path, hits: &[damage::Hit]) -> Result<(), String> {
             h.variant.to_string(),
             h.direction.to_string(),
             h.packet.to_string(),
+            h.owner.map(|v| v.to_string()).unwrap_or_default(),
         ];
         text.push_str(
             &cells
@@ -565,6 +566,18 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         ));
         damage_hits.sort_by_key(|h| h.offset);
     }
+    // Питомцы и призывы: владелец из команды 16 по WID существа без старшего бита.
+    let spawn_owners: HashMap<u32, u32> = spawns::extract(&s2c, &s2c_packets)
+        .into_iter()
+        .map(|s| (s.wid & 0x7FFF_FFFF, s.owner))
+        .collect();
+    for h in &mut damage_hits {
+        if let Some(attacker) = h.attacker {
+            if let Some(&owner) = spawn_owners.get(&attacker) {
+                h.owner = Some(owner);
+            }
+        }
+    }
     let death_events = deaths::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
     let structure_points = structures::extract(&s2c, &s2c_packets);
@@ -670,6 +683,37 @@ pub fn known_types() -> BTreeSet<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_csv_writes_owner() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-dmg-owner-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("damage.csv");
+        let hit = damage::Hit {
+            offset: 10,
+            time: Some(1.5),
+            attacker: Some(0x27f00001),
+            target: 10,
+            packet_target: 10,
+            skill: 1879,
+            damage: 700,
+            flag: 0,
+            extra: 0,
+            variant: 0,
+            direction: 2,
+            packet: 34,
+            owner: Some(20),
+        };
+        write_damage(&path, &[hit]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("владелец"));
+        assert!(text.contains(";20\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn known_types_contains_core_packets() {

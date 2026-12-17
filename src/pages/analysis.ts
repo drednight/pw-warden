@@ -8,6 +8,12 @@ import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, s
 import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
+import { skillKindTag } from "./arena-logic";
+
+function skillTagHtml(id: number, name: string): string {
+  const tag = skillKindTag(id, name);
+  return tag ? ` <span class="tag">${tag}</span>` : "";
+}
 
 const VIEWS = [  ["summary", "◈", "Сводка"],
   ["tables", "▦", "Таблицы"],
@@ -2248,7 +2254,7 @@ function gvgDragonHtml(d: GvgDragon): string {
     .map(
       (sk) => `<div class="gvg-row">
         <span class="gvg-rank">${sk.id ? sk.id : "а"}</span>
-        <span class="nm">${esc(sk.name)}</span>
+        <span class="nm">${esc(sk.name)}${skillTagHtml(sk.id, sk.name)}</span>
         <span class="val">${kk(sk.damage)}</span>
         <span class="gvg-share">${sk.share.toFixed(1)}%</span>
       </div>`,
@@ -2595,7 +2601,10 @@ async function drawGvgFocus(
       });
     }
     const skillRows = (list: FocusSkill[]) =>
-      list.map((k) => [k.name, String(k.hits), num(k.damage), k.share.toFixed(1) + "%"]);
+      list.map((k) => {
+        const tag = skillKindTag(k.id, k.name);
+        return [tag ? `${k.name} · ${tag}` : k.name, String(k.hits), num(k.damage), k.share.toFixed(1) + "%"];
+      });
     mountGrid(pane, "focus-in-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.incoming_skills), {
       title: `Фокус ГВГ · ${who} · ${per} · входящие навыки`,
     });
