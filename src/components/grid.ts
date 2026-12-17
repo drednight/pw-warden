@@ -46,6 +46,8 @@ export interface GridOptions {
   expand?: boolean;
   /** Заголовок модального окна (по умолчанию — id таблицы). */
   title?: string;
+  /** HTML перед текстом ячейки (иконка навыка и т.п.); поиск и экспорт остаются по тексту. */
+  cellPrefix?: (row: number, col: number, cell: string) => string;
 }
 
 type Action = "view" | "copy" | "edit" | "delete";
@@ -317,7 +319,8 @@ export function mountGrid(
       .map((c, ci) => {
         const img = c.startsWith("\u0001");
         const text = img ? c.slice(1) : c;
-        const inner = img ? `<img class="ico16" src="${esc(text)}" alt="" />` : esc(c);
+        const prefix = img ? "" : (opts.cellPrefix?.(ri, ci, c) ?? "");
+        const inner = img ? `<img class="ico16" src="${esc(text)}" alt="" />` : `${prefix}${esc(c)}`;
         return `<td class="${prefs.hidden.includes(ci) ? "hid" : ""}" title="${esc(text)}">${inner}</td>`;
       })
       .join("")}</tr>`;

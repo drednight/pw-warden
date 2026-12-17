@@ -221,6 +221,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 
 /* ── база: карточка и ресурсы ─────────────────────────────────── */
 .ico16 { width: 18px; height: 18px; image-rendering: pixelated; vertical-align: middle; border-radius: 3px; }
+.skill-ico { display: inline-block; width: 16px; height: 16px; margin-right: 4px; border-radius: 3px; vertical-align: -3px; background-image: url(/atlases/skill.webp); background-repeat: no-repeat; image-rendering: pixelated; }
 .classbadge { width: 44px; height: 44px; border-radius: 10px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #0a1220; flex: none; }
 .inspector { position: sticky; top: 0; align-self: flex-start; max-height: calc(100vh - 120px); overflow: auto; }
 .cardpanel { min-height: 240px; }

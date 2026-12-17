@@ -8,6 +8,7 @@ import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, s
 import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
+import { skillIconHtml } from "../skill-icons";
 import { skillKindTag } from "./arena-logic";
 
 function skillTagHtml(id: number, name: string): string {
@@ -2254,7 +2255,7 @@ function gvgDragonHtml(d: GvgDragon): string {
     .map(
       (sk) => `<div class="gvg-row">
         <span class="gvg-rank">${sk.id ? sk.id : "а"}</span>
-        <span class="nm">${esc(sk.name)}${skillTagHtml(sk.id, sk.name)}</span>
+        <span class="nm">${skillIconHtml(sk.id)}${esc(sk.name)}${skillTagHtml(sk.id, sk.name)}</span>
         <span class="val">${kk(sk.damage)}</span>
         <span class="gvg-share">${sk.share.toFixed(1)}%</span>
       </div>`,
@@ -2565,6 +2566,7 @@ async function drawGvgFocus(
     const per = period || "всё ГВГ";
     mountGrid(pane, "focus-peers", ["Персонаж", "Класс", "Гильдия", "Мой урон", "Его урон", "В машине", "Убил меня", "Умер от меня", "Топ навык"], peerGridRows, {
       title: `Фокус ГВГ · ${who} · ${per} · игроки`,
+      cellPrefix: (ri, ci) => (ci === 8 ? skillIconHtml(peers[ri]?.peer.top_skill_id ?? 0) : ""),
       onSelect: (i) => {
         const peer = peers[i];
         if (!peer) return;
@@ -2591,7 +2593,8 @@ async function drawGvgFocus(
       },
     });
     if (s.focusDuel) {
-      const rows = s.focusDuel.hits.map((h) => [
+      const duel = s.focusDuel;
+      const rows = duel.hits.map((h) => [
         h.time,
         h.skill,
         num(h.damage),
@@ -2599,7 +2602,8 @@ async function drawGvgFocus(
       ]);
       mountGrid(pane, "focus-duel", ["Время", "Навык", "Урон", "Кто"], rows, {
         title: `Обмен ударами · ${who} · ${per}`,
-        rowClass: (i) => (s.focusDuel?.hits[i]?.outgoing ? "hit-out" : "hit-in"),
+        cellPrefix: (ri, ci) => (ci === 1 ? skillIconHtml(duel.hits[ri]?.skill_id ?? 0) : ""),
+        rowClass: (i) => (duel.hits[i]?.outgoing ? "hit-out" : "hit-in"),
       });
     }
     const skillRows = (list: FocusSkill[]) =>
@@ -2609,9 +2613,11 @@ async function drawGvgFocus(
       });
     mountGrid(pane, "focus-in-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.incoming_skills), {
       title: `Фокус ГВГ · ${who} · ${per} · входящие навыки`,
+      cellPrefix: (ri, ci) => (ci === 0 ? skillIconHtml(f.incoming_skills[ri]?.id ?? 0) : ""),
     });
     mountGrid(pane, "focus-out-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.outgoing_skills), {
       title: `Фокус ГВГ · ${who} · ${per} · исходящие навыки`,
+      cellPrefix: (ri, ci) => (ci === 0 ? skillIconHtml(f.outgoing_skills[ri]?.id ?? 0) : ""),
     });
   }
   insp.innerHTML = `
@@ -5174,7 +5180,7 @@ function deathInfoHtml(d: GvgDeath | undefined): string {
     .map(
       (x) => `<div style="display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(110px,1fr) auto;gap:10px;font-size:12px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)">
         <span><b>${esc(x.nick)}</b>${x.class ? ` <span class="muted">${esc(x.class)}</span>` : ""}</span>
-        <span>${esc(x.skill)}</span>
+        <span>${skillIconHtml(x.skill_id ?? 0)}${esc(x.skill)}</span>
         <span style="text-align:right;font-variant-numeric:tabular-nums"><b>${num(x.damage)}</b></span>
       </div>`,
     )

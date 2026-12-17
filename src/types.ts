@@ -135,6 +135,8 @@ export interface FocusPeer {
   damage: number;
   share: number;
   top_skill: string;
+  /** Сетевой ID топ-навыка (0 — не определён). */
+  top_skill_id?: number;
   /** Секунд в осадной машине за период. */
   machine_seconds?: number;
   /** Убийства и смерти игрока за период. */
@@ -162,6 +164,8 @@ export interface FocusPoint {
 export interface FocusHit {
   t: number;
   time: string;
+  /** Сетевой ID навыка (0 — автоатака). */
+  skill_id?: number;
   skill: string;
   damage: number;
   outgoing: boolean;
@@ -709,6 +713,8 @@ export interface DeathDamage {
   attacker: number;
   nick: string;
   class: string;
+  /** Сетевой ID навыка (0 — автоатака). */
+  skill_id?: number;
   skill: string;
   damage: number;
   hits: number;

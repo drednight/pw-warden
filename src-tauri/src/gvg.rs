@@ -255,6 +255,8 @@ pub struct DeathDamage {
     pub attacker: u32,
     pub nick: String,
     pub class: String,
+    /// Сетевой ID навыка (0 — автоатака).
+    pub skill_id: u32,
     pub skill: String,
     pub damage: u64,
     pub hits: usize,
@@ -630,7 +632,7 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
                         .map(|(n, c, _)| (n.clone(), c.clone()))
                         .unwrap_or_else(|| (format!("id {attacker}"), String::new()))
                 };
-                let skill = if skill == 0 {
+                let skill_name = if skill == 0 {
                     "авто".to_string()
                 } else {
                     skill_names
@@ -642,7 +644,8 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
                     attacker,
                     nick,
                     class,
-                    skill,
+                    skill_id: skill,
+                    skill: skill_name,
                     damage: dmg,
                     hits,
                 }
@@ -6050,6 +6053,8 @@ pub struct FocusPeer {
     /// Доля в общем уроне направления, %.
     pub share: f64,
     pub top_skill: String,
+    /// Сетевой ID топ-навыка (0 — не определён).
+    pub top_skill_id: u32,
     /// Сколько секунд игрок управлял осадной машиной за период.
     pub machine_seconds: f64,
     /// Убийства и смерти этого игрока за период (по журналу смертей).
@@ -6926,8 +6931,7 @@ pub fn focus_many(
                     .iter()
                     .filter(|((peer, _), _)| peer == pid)
                     .max_by_key(|(_, dmg)| **dmg)
-                    .map(|((_, skill), _)| skill_name(*skill))
-                    .unwrap_or_default();
+                    .map(|((_, skill), _)| *skill);
                 FocusPeer {
                     id: *pid,
                     nick,
@@ -6940,7 +6944,8 @@ pub fn focus_many(
                     } else {
                         0.0
                     },
-                    top_skill: top,
+                    top_skill: top.map(skill_name).unwrap_or_default(),
+                    top_skill_id: top.unwrap_or(0),
                     machine_seconds: machine_secs.get(pid).copied().unwrap_or(0.0),
                     kills: 0,
                     deaths: 0,
@@ -7246,6 +7251,8 @@ pub struct FocusHit {
     pub t: i64,
     /// Время по Москве `ЧЧ:ММ:СС`.
     pub time: String,
+    /// Сетевой ID навыка (0 — автоатака).
+    pub skill_id: u32,
     pub skill: String,
     pub damage: u64,
     /// true — бил выбранный игрок A, false — B бил A.
@@ -7327,6 +7334,7 @@ pub fn duel_many(
         out.hits.push(FocusHit {
             t: (time - started) as i64,
             time: msk_time(time),
+            skill_id: h.skill,
             skill: if h.skill == 0 {
                 "авто".into()
             } else {

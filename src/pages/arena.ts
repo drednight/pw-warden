@@ -2,6 +2,7 @@
 import { arenaPdf, arenaReport, saveTextFile } from "../api";
 import type { ArenaDeath, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaSummonDamage, ArenaObserverDamage, PageResult } from "../types";
 import { esc, mskTime, num } from "../util";
+import { skillIconHtml } from "../skill-icons";
 import {
   DEFAULT_ARENA_CONFIG,
   PERIOD_KINDS,
@@ -248,7 +249,7 @@ function skillText(skills: ArenaSkillDamage[]): string {
     .map((s) => {
       const name = s.name || `#${s.skill}`;
       const tag = skillKindTag(s.skill, name);
-      return `${tag ? `<span class="skill-tag">${tag}</span> ` : ""}${esc(name)} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`;
+      return `${skillIconHtml(s.skill)}${esc(name)}${tag ? ` <span class="skill-tag">${tag}</span>` : ""} — ${num(s.damage)}${s.hits > 1 ? ` (${s.hits})` : ""}`;
     })
     .join(", ");
 }
@@ -264,7 +265,7 @@ function hitTableHtml(events: ArenaHit[]): string {
     .map(
       (e) => `<tr>
         <td class="num">${fmtClock(e.t)}</td>
-        <td>${esc(e.name || (e.skill === 0 ? "авто" : `#${e.skill}`))}</td>
+        <td>${skillIconHtml(e.skill)}${esc(e.name || (e.skill === 0 ? "авто" : `#${e.skill}`))}</td>
         <td class="num">${num(e.damage)}</td>
       </tr>`,
     )
@@ -373,13 +374,13 @@ function castSummaryHtml(m: ArenaMatch, open = false): string {
   if (!heals.length && !healEvents.length && !summons.length) return "";
   const healMap = new Map<
     string,
-    { caster: string; skill: string; amount: number; events: number; casts: number; targets: Set<string> }
+    { caster: string; skillId: number; skill: string; amount: number; events: number; casts: number; targets: Set<string> }
   >();
   const healEntry = (caster: string, skillId: number, name: string) => {
     const key = `${caster}\u0001${skillId}`;
     let e = healMap.get(key);
     if (!e) {
-      e = { caster, skill: name, amount: 0, events: 0, casts: 0, targets: new Set<string>() };
+      e = { caster, skillId, skill: name, amount: 0, events: 0, casts: 0, targets: new Set<string>() };
       healMap.set(key, e);
     }
     return e;
@@ -400,10 +401,10 @@ function castSummaryHtml(m: ArenaMatch, open = false): string {
       || a.caster.localeCompare(b.caster, "ru") || a.skill.localeCompare(b.skill, "ru"),
   );
   const totalHeal = healRows.reduce((sum, r) => sum + r.amount, 0);
-  const summonMap = new Map<string, { caster: string; kind: string; skill: string; count: number }>();
+  const summonMap = new Map<string, { caster: string; kind: string; skillId: number; skill: string; count: number }>();
   for (const s of summons) {
     const key = `${s.caster_name}\u0001${s.skill}`;
-    const e = summonMap.get(key) ?? { caster: s.caster_name, kind: s.kind, skill: s.name, count: 0 };
+    const e = summonMap.get(key) ?? { caster: s.caster_name, kind: s.kind, skillId: s.skill, skill: s.name, count: 0 };
     e.count += 1;
     summonMap.set(key, e);
   }
@@ -414,14 +415,14 @@ function castSummaryHtml(m: ArenaMatch, open = false): string {
     ? `<div class="arena-part-hd"><b>Лечение</b> <span class="muted">— сумма ${num(totalHeal)} · срабатываний ${healEvents.length} · применений ${heals.length}</span></div>
       <div class="arena-scroll"><table class="gvg-table arena-table">
         <thead><tr><th>Игрок</th><th>Навык</th><th>Сумма лечения</th><th>Событий</th><th>Применений</th><th>Целей</th></tr></thead>
-        <tbody>${healRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.amount ? num(r.amount) : "—"}</td><td class="num">${r.events || "—"}</td><td class="num">${r.casts || "—"}</td><td class="num">${r.targets.size}</td></tr>`).join("")}</tbody>
+        <tbody>${healRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${skillIconHtml(r.skillId)}${esc(r.skill)}</td><td class="num">${r.amount ? num(r.amount) : "—"}</td><td class="num">${r.events || "—"}</td><td class="num">${r.casts || "—"}</td><td class="num">${r.targets.size}</td></tr>`).join("")}</tbody>
       </table></div>`
     : "";
   const summonHtml = summonRows.length
     ? `<div class="arena-part-hd"><b>Призывы</b></div>
       <div class="arena-scroll"><table class="gvg-table arena-table">
         <thead><tr><th>Игрок</th><th>Призыв</th><th>Навык</th><th>Применений</th></tr></thead>
-        <tbody>${summonRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.kind)}</td><td class="cl">${esc(r.skill)}</td><td class="num">${r.count}</td></tr>`).join("")}</tbody>
+        <tbody>${summonRows.map((r) => `<tr><td class="nm">${esc(r.caster)}</td><td class="cl">${esc(r.kind)}</td><td class="cl">${skillIconHtml(r.skillId)}${esc(r.skill)}</td><td class="num">${r.count}</td></tr>`).join("")}</tbody>
       </table></div>`
     : "";
   return `<details class="arena-details"${open ? " open" : ""}><summary>Лечение и призывы${totalHeal ? ` · лечение ${num(totalHeal)}` : ""}${heals.length ? ` · применений ${heals.length}` : ""}${summons.length ? ` · призывы ${summons.length}` : ""}</summary>
@@ -606,9 +607,8 @@ function openMatchModal(m: ArenaMatch, mi: number, matches: ArenaMatch[]): void 
   const actions = `<button class="btn sm" data-modal-export-html>⇩ HTML</button><button class="btn sm" data-modal-export-pdf>⇩ PDF</button>`;
   const dialog = openArenaDialog(title, `<div class="arena-match arena-modal-match" data-arena-match="${mi}">${matchCoreHtml(m)}</div>`, actions);
   bindArenaClicks(dialog.body, matches);
-  const name = () => fileStem(matchExportTitle(m));
-  dialog.actions.querySelector<HTMLElement>("[data-modal-export-html]")?.addEventListener("click", () => void exportHtml(exportArenaHtml([m], matchExportTitle(m), false), name()));
-  dialog.actions.querySelector<HTMLElement>("[data-modal-export-pdf]")?.addEventListener("click", () => void exportPdf(exportArenaHtml([m], matchExportTitle(m), true), name()));
+  dialog.actions.querySelector<HTMLElement>("[data-modal-export-html]")?.addEventListener("click", () => void exportArenaReport([m], matchExportTitle(m), false));
+  dialog.actions.querySelector<HTMLElement>("[data-modal-export-pdf]")?.addEventListener("click", () => void exportArenaReport([m], matchExportTitle(m), true));
 }
 
 function openArenaConfigDialog(cfg: ArenaConfig, onSave: () => void): void {
@@ -766,6 +766,7 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
 .arena-player-title{font-size:11px;color:var(--muted);margin-bottom:4px}
 .arena-player-title b{color:var(--heading)}
 .skill-tag{display:inline-block;font-size:8.5px;line-height:1.2;padding:1px 4px;border-radius:8px;border:1px solid var(--border);color:var(--accent);vertical-align:1px;white-space:nowrap}
+.skill-ico{display:inline-block;width:16px;height:16px;margin-right:4px;border-radius:3px;vertical-align:-3px;background-repeat:no-repeat;image-rendering:pixelated}
 .arena-match-title{font-weight:700;color:var(--heading);margin-bottom:6px}
 @media print{
   body{padding:0}
@@ -823,12 +824,12 @@ function staticDamageTable(title: string, rows: DamageRow[]): string {
 
 function exportTimelineHtml(m: ArenaMatch): string {
   if (m.status !== "finished") return "";
-  const items: { t: number | null; attacker: string; target: string; skill: string; damage: number }[] = [];
+  const items: { t: number | null; attacker: string; target: string; skillId: number; skill: string; damage: number }[] = [];
   for (const d of m.damage) {
     const a = m.participants[d.attacker]?.name ?? `#${d.attacker}`;
     const t = m.participants[d.target]?.name ?? `#${d.target}`;
     for (const e of d.events ?? []) {
-      items.push({ t: e.t, attacker: a, target: t, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
+      items.push({ t: e.t, attacker: a, target: t, skillId: e.skill, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
     }
   }
   const local = m.participants.find((p) => p.local);
@@ -836,13 +837,13 @@ function exportTimelineHtml(m: ArenaMatch): string {
     for (const r of m.observer_out ?? []) {
       if (r.idx != null) continue;
       for (const e of r.events ?? []) {
-        items.push({ t: e.t, attacker: local.name, target: r.name, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
+        items.push({ t: e.t, attacker: local.name, target: r.name, skillId: e.skill, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
       }
     }
     for (const r of m.observer_in ?? []) {
       if (r.idx != null) continue;
       for (const e of r.events ?? []) {
-        items.push({ t: e.t, attacker: r.name, target: local.name, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
+        items.push({ t: e.t, attacker: r.name, target: local.name, skillId: e.skill, skill: e.name || (e.skill === 0 ? "авто" : `#${e.skill}`), damage: e.damage });
       }
     }
   }
@@ -854,7 +855,7 @@ function exportTimelineHtml(m: ArenaMatch): string {
         <td class="num">${fmtClock(e.t)}</td>
         <td>${esc(e.attacker)}</td>
         <td>${esc(e.target)}</td>
-        <td>${esc(e.skill)}</td>
+        <td>${skillIconHtml(e.skillId)}${esc(e.skill)}</td>
         <td class="num">${num(e.damage)}</td>
       </tr>`,
     )
@@ -935,10 +936,13 @@ function exportMatchBlock(m: ArenaMatch, mi: number, forPdf: boolean): string {
   </div></div>`;
 }
 
-function exportArenaHtml(matches: ArenaMatch[], title: string, forPdf = false): string {
+function exportArenaHtml(matches: ArenaMatch[], title: string, forPdf = false, atlasUrl = ""): string {
   const finished = matches.filter((m) => m.status === "finished");
   const totalDamage = finished.reduce((s, m) => s + (m.team_damage[0] ?? 0) + (m.team_damage[1] ?? 0), 0);
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title><style>${EXPORT_CSS}</style></head><body>
+  const iconCss = atlasUrl
+    ? `.skill-ico{background-image:url("${atlasUrl}")}`
+    : ".skill-ico{display:none}";
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title><style>${EXPORT_CSS}${iconCss}</style></head><body>
     <h1>${esc(title)}</h1>
     <div class="muted" style="font-size:12px">Сформировано ${esc(mskTime(Date.now() / 1000))} МСК · боёв: ${matches.length} (завершённых ${finished.length}) · суммарный урон по игрокам: ${num(totalDamage)}</div>
     ${matches.map((m, mi) => exportMatchBlock(m, mi, forPdf)).join("")}
@@ -970,6 +974,34 @@ async function exportPdf(html: string, name: string): Promise<void> {
   } catch (e) {
     alert(String(e));
   }
+}
+
+let skillAtlasDataUrl: string | undefined;
+
+/** Атлас навыков как data URL для автономного HTML/PDF-экспорта. */
+async function loadSkillAtlasDataUrl(): Promise<string> {
+  if (skillAtlasDataUrl !== undefined) return skillAtlasDataUrl;
+  try {
+    const r = await fetch("/atlases/skill.webp");
+    if (!r.ok) throw new Error(String(r.status));
+    const blob = await r.blob();
+    skillAtlasDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    skillAtlasDataUrl = "";
+  }
+  return skillAtlasDataUrl;
+}
+
+async function exportArenaReport(matches: ArenaMatch[], title: string, forPdf: boolean): Promise<void> {
+  const html = exportArenaHtml(matches, title, forPdf, await loadSkillAtlasDataUrl());
+  const name = fileStem(title);
+  if (forPdf) await exportPdf(html, name);
+  else await exportHtml(html, name);
 }
 
 async function exportCsv(text: string, name: string): Promise<void> {
@@ -1305,29 +1337,27 @@ export async function renderArena(): Promise<PageResult> {
         const htmlBtn = target.closest<HTMLElement>("[data-arena-export-html]");
         if (htmlBtn) {
           const m = matches[Number(htmlBtn.dataset.arenaExportHtml)];
-          if (m) void exportHtml(exportArenaHtml([m], matchExportTitle(m), false), fileStem(matchExportTitle(m)));
+          if (m) void exportArenaReport([m], matchExportTitle(m), false);
           return;
         }
         const pdfBtn = target.closest<HTMLElement>("[data-arena-export-pdf]");
         if (pdfBtn) {
           const m = matches[Number(pdfBtn.dataset.arenaExportPdf)];
-          if (m) void exportPdf(exportArenaHtml([m], matchExportTitle(m), true), fileStem(matchExportTitle(m)));
+          if (m) void exportArenaReport([m], matchExportTitle(m), true);
         }
       });
       root.querySelector("#arena-export-html")?.addEventListener("click", () => {
-        void exportHtml(exportArenaHtml(matches, "Арена — весь разбор", false), "Арена — весь разбор");
+        void exportArenaReport(matches, "Арена — весь разбор", false);
       });
       root.querySelector("#arena-export-pdf")?.addEventListener("click", () => {
-        void exportPdf(exportArenaHtml(matches, "Арена — весь разбор", true), "Арена — весь разбор");
+        void exportArenaReport(matches, "Арена — весь разбор", true);
       });
       const exportSelection = (pdf: boolean) => {
         if (!currentVisible.length) {
           alert("По текущим фильтрам нет боёв для выгрузки.");
           return;
         }
-        const title = selectionTitle();
-        if (pdf) void exportPdf(exportArenaHtml(currentVisible, title, true), fileStem(title));
-        else void exportHtml(exportArenaHtml(currentVisible, title, false), fileStem(title));
+        void exportArenaReport(currentVisible, selectionTitle(), pdf);
       };
       root.querySelector("#arena-export-filter-html")?.addEventListener("click", () => exportSelection(false));
       root.querySelector("#arena-export-filter-pdf")?.addEventListener("click", () => exportSelection(true));
