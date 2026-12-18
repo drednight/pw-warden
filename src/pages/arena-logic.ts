@@ -131,6 +131,12 @@ export interface ArenaSupportEvent {
   amount: number;
 }
 
+/** Событие поддержки с игроком и направлением для окна подробностей. */
+export interface ArenaSupportEventDetail extends ArenaSupportEvent {
+  peer: string;
+  outgoing: boolean;
+}
+
 /** Строка поддержки по одному игроку: кому/от кого и сколько. */
 export interface ArenaSupportRow {
   key: string;
@@ -218,6 +224,19 @@ export function supportRows(m: ArenaMatch, idx: number, direction: "out" | "in")
     (a, b) =>
       b.heal + b.buffs + b.debuffs - (a.heal + a.buffs + a.debuffs) ||
       a.name.localeCompare(b.name, "ru"),
+  );
+}
+
+/** Все события одного навыка в обе стороны: кто применил/получил и когда. */
+export function supportSkillEvents(m: ArenaMatch, idx: number, skill: number): ArenaSupportEventDetail[] {
+  const collect = (direction: "out" | "in") =>
+    supportRows(m, idx, direction).flatMap((row) =>
+      row.events
+        .filter((e) => e.skill === skill)
+        .map((e) => ({ ...e, peer: row.name, outgoing: direction === "out" })),
+    );
+  return [...collect("out"), ...collect("in")].sort(
+    (a, b) => (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY),
   );
 }
 

@@ -16,6 +16,7 @@ import {
   periodBreakdown,
   skillKindTag,
   supportRows,
+  supportSkillEvents,
   summonKindName,
   teamSummary,
   uniqueCharacters,
@@ -295,7 +296,7 @@ function supportSkillsText(row: ArenaSupportRow): string {
   return [...by.values()]
     .sort((a, b) => b.amount - a.amount || b.count - a.count || a.name.localeCompare(b.name, "ru"))
     .slice(0, 6)
-    .map((x) => `${skillIconHtml(x.skill)}${esc(x.name)}${x.amount ? ` ${num(x.amount)}` : ""}${x.count > 1 ? ` ×${x.count}` : ""}`)
+    .map((x) => `<span data-arena-support-skill="${x.skill}" title="Показать, кто и когда применял навык" style="cursor:pointer;text-decoration:underline dotted">${skillIconHtml(x.skill)}${esc(x.name)}${x.amount ? ` ${num(x.amount)}` : ""}${x.count > 1 ? ` ×${x.count}` : ""}</span>`)
     .join(", ");
 }
 
@@ -317,6 +318,28 @@ function supportHitTableHtml(events: ArenaSupportRow["events"]): string {
     .join("");
   return `<div class="arena-hit-wrap"><table class="gvg-table arena-table arena-hit-table">
     <thead><tr><th>Время от начала боя</th><th>Навык</th><th>Тип</th><th>Сумма</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+/** Подробности одного навыка поддержки: время, направление, игрок, тип и сумма. */
+function supportSkillTableHtml(events: ReturnType<typeof supportSkillEvents>): string {
+  if (!events.length) {
+    return `<div class="muted" style="font-size:12px">Событий нет.</div>`;
+  }
+  const rows = events
+    .map(
+      (e) => `<tr>
+        <td class="num">${fmtClock(e.t)}</td>
+        <td>${e.outgoing ? "применил" : "получил"}</td>
+        <td>${esc(e.peer)}</td>
+        <td>${supportKindHtml(e.kind)}</td>
+        <td class="num">${e.amount ? num(e.amount) : "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<div class="arena-hit-wrap"><table class="gvg-table arena-table arena-hit-table">
+    <thead><tr><th>Время от начала боя</th><th>Направление</th><th>Игрок</th><th>Тип</th><th>Сумма</th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>`;
 }
@@ -582,6 +605,23 @@ function matchCard(m: ArenaMatch, mi: number): string {
 function bindArenaClicks(container: HTMLElement, matches: ArenaMatch[]): void {
   container.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
+    const skillEl = target.closest<HTMLElement>("[data-arena-support-skill]");
+    if (skillEl) {
+      const card = skillEl.closest<HTMLElement>(".arena-match");
+      const playerEl = skillEl.closest<HTMLElement>("[data-arena-player]");
+      if (!card || !playerEl) return;
+      const m = matches[Number(card.dataset.arenaMatch)];
+      const idx = Number(playerEl.dataset.arenaPlayer);
+      if (!m) return;
+      const sid = Number(skillEl.dataset.arenaSupportSkill) || 0;
+      const events = supportSkillEvents(m, idx, sid);
+      const name = events[0]?.name ?? `#${sid}`;
+      openArenaDialog(
+        `${esc(name)} <span class="muted">· событий ${events.length}</span>`,
+        supportSkillTableHtml(events),
+      );
+      return;
+    }
     const supTr = target.closest<HTMLElement>("[data-arena-support-pair]");
     if (supTr) {
       const wrap = supTr.closest<HTMLElement>(".arena-match");

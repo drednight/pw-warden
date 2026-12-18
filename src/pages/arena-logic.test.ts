@@ -11,6 +11,7 @@ import {
   outsideArenaWindow,
   skillKindTag,
   supportRows,
+  supportSkillEvents,
   summonKindName,
   teamSide,
   teamSummary,
@@ -100,6 +101,12 @@ describe("arena-logic: шмот и недели", () => {
     expect(inc.find((r) => r.name === "Враг")!.debuffs).toBe(1);
     // Себя в «Поддержка по» не дублируем.
     expect(inc.some((r) => r.name === "Я")).toBe(false);
+    const evs = supportSkillEvents(m, 0, 3568);
+    expect(evs.every((e) => e.outgoing)).toBe(true);
+    expect(evs.map((e) => e.peer)).toContain("Союзник");
+    const incEv = supportSkillEvents(m, 0, 1826);
+    expect(incEv).toHaveLength(1);
+    expect(incEv[0]).toMatchObject({ outgoing: false, peer: "Враг" });
     expect(supportRows(m, 1, "out").length).toBe(0);
   });
 
