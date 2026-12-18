@@ -3039,6 +3039,84 @@ fn merge_parses(
         let _ = std::fs::remove_file(dst.join("heal_events.csv"));
     }
 
+    // Эффекты навыков (команда 139): строки всех соединений, по времени.
+    let mut effect_header: Vec<String> = Vec::new();
+    let mut effect_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("effect_events.csv")) {
+            if effect_header.is_empty() {
+                effect_header = h;
+                effect_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            effect_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !effect_rows.is_empty() {
+        let col = |name: &str| effect_header.iter().position(|x| x == name);
+        let propagate = |rows: &mut Vec<Vec<String>>, id_name: &str, owner_name: &str| {
+            let (Some(ii), Some(oi)) = (col(id_name), col(owner_name)) else {
+                return;
+            };
+            let mut owners: HashMap<String, String> = HashMap::new();
+            for r in rows.iter() {
+                let id = r.get(ii).cloned().unwrap_or_default();
+                let own = r.get(oi).cloned().unwrap_or_default();
+                if !id.is_empty() && !own.is_empty() {
+                    owners.entry(id).or_insert(own);
+                }
+            }
+            for r in rows.iter_mut() {
+                let id = r.get(ii).cloned().unwrap_or_default();
+                if let Some(own) = owners.get(&id) {
+                    if r.get(oi).map(String::as_str).unwrap_or_default().is_empty() {
+                        if let Some(slot) = r.get_mut(oi) {
+                            *slot = own.clone();
+                        }
+                    }
+                }
+            }
+        };
+        propagate(&mut effect_rows, "источник", "источник_владелец");
+        propagate(&mut effect_rows, "цель", "цель_владелец");
+        let key = col("время").unwrap_or(0);
+        effect_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if let (Some(ti), Some(si), Some(gi), Some(ki), Some(pi)) =
+            (col("время"), col("источник"), col("цель"), col("навык"), col("поток"))
+        {
+            const TOL: f64 = 2.0;
+            let mut recent: HashMap<(String, String, String), Vec<(f64, String)>> = HashMap::new();
+            effect_rows.retain(|r| {
+                let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                let stream = r.get(pi).cloned().unwrap_or_default();
+                let k = (
+                    r.get(si).cloned().unwrap_or_default(),
+                    r.get(gi).cloned().unwrap_or_default(),
+                    r.get(ki).cloned().unwrap_or_default(),
+                );
+                let entries = recent.entry(k).or_default();
+                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+                let duplicate = entries.iter().any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
+                if duplicate {
+                    return false;
+                }
+                entries.push((t, stream));
+                true
+            });
+        }
+        report.effects = effect_rows.len();
+        write_csv(&dst.join("effect_events.csv"), &effect_header, &effect_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("effect_events.csv"));
+    }
+
     // Смерти игроков: строки всех соединений, по времени. Повтор из другого
     // потока в пределах 2 с — тот же самый наблюдаемый бой, не складываем.
     let mut death_header: Vec<String> = Vec::new();

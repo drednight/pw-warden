@@ -153,6 +153,20 @@ export interface FocusSkill {
   share: number;
 }
 
+/** Лечение или положительный навык в фокусе ГВГ. */
+export interface FocusSupportSkill {
+  id: number;
+  name: string;
+  /** лечение / очищение / рассеивание / контроль / бафф. */
+  kind: string;
+  /** true — применил выбранный игрок, false — применили к нему. */
+  outgoing: boolean;
+  hits: number;
+  /** Сумма лечения (только для kind = «лечение»). */
+  amount: number;
+  targets: number;
+}
+
 /** Точка графика урона по времени. */
 export interface FocusPoint {
   t: number;
@@ -230,6 +244,8 @@ export interface GvgFocus {
   outgoing: FocusPeer[];
   incoming_skills: FocusSkill[];
   outgoing_skills: FocusSkill[];
+  /** Лечение и положительные навыки по навыкам (602 + 139). */
+  support_skills?: FocusSupportSkill[];
   timeline: FocusPoint[];
   players: FocusPeer[];
   periods: string[];

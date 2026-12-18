@@ -7,6 +7,7 @@ pub mod casts;
 pub mod chat;
 pub mod damage;
 pub mod deaths;
+pub mod effects;
 pub mod heals;
 pub mod frame;
 pub mod positions;
@@ -21,7 +22,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.12";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.13";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -49,6 +50,7 @@ pub struct ParseReport {
     pub tables: BTreeMap<String, usize>,
     pub chat: usize,
     pub damage: usize,
+    pub effects: usize,
     pub deaths: usize,
     pub positions: usize,
     pub structures: usize,
@@ -311,8 +313,42 @@ fn write_heals(path: &Path, events: &[heals::HealEvent], owners: &HashMap<u32, u
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_deaths(path: &Path, deaths: &[deaths::Death]) -> Result<(), String> {
-    if deaths.is_empty() {
+fn write_effects(path: &Path, events: &[effects::EffectEvent], owners: &HashMap<u32, u32>) -> Result<(), String> {
+    if events.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let owner_of = |wid: u32| -> String {
+        owners
+            .get(&(wid & 0x7FFF_FFFF))
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
+    let mut text = String::from("\u{feff}");
+    text.push_str("смещение;время;источник;цель;навык;источник_владелец;цель_владелец\n");
+    for e in events {
+        let cells = vec![
+            e.offset.to_string(),
+            e.time.map(|t| format!("{t:.3}")).unwrap_or_default(),
+            e.source.to_string(),
+            e.target.to_string(),
+            e.skill.to_string(),
+            owner_of(e.source),
+            owner_of(e.target),
+        ];
+        text.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_deaths(path: &Path, deaths: &[deaths::Death]) -> Result<(), String> {    if deaths.is_empty() {
         let _ = std::fs::remove_file(path);
         return Ok(());
     }
@@ -616,6 +652,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     }
     let death_events = deaths::extract(&s2c, &s2c_packets);
     let heal_events = heals::extract(&s2c, &s2c_packets);
+    let effect_events = effects::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
     let structure_points = structures::extract(&s2c, &s2c_packets);
     let structure_attacks = structures::extract_attacks(&s2c, &s2c_packets);
@@ -635,6 +672,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         gaps: s2c_scan.gaps.len() + c2s_scan.gaps.len(),
         chat: chat_lines.len(),
         damage: damage_hits.len(),
+        effects: effect_events.len(),
         deaths: death_events.len(),
         positions: position_points.len(),
         structures: structure_points.len(),
@@ -666,6 +704,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     write_chat(&session_dir.join("чат_весь.csv"), &chat_lines, base_ts)?;
     write_damage(&session_dir.join("damage.csv"), &damage_hits)?;
     write_heals(&session_dir.join("heal_events.csv"), &heal_events, &spawn_owners)?;
+    write_effects(&session_dir.join("effect_events.csv"), &effect_events, &spawn_owners)?;
     write_deaths(&session_dir.join("deaths.csv"), &death_events)?;
     write_positions(&session_dir.join("positions.csv"), &position_points)?;
     write_structures(&session_dir.join("structures.csv"), &structure_points)?;
@@ -701,8 +740,8 @@ pub fn summary(report: &ParseReport) -> String {
         report.s2c.lost,
         report.c2s.percent()
     ) + &format!(
-        "; ударов {}; точек позиции {}; обновлений строений {}",
-        report.damage, report.positions, report.structures
+        "; ударов {}; эффектов {}; точек позиции {}; обновлений строений {}",
+        report.damage, report.effects, report.positions, report.structures
     )
 }
 

@@ -2,7 +2,7 @@
 import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, FocusSupportSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
@@ -2472,6 +2472,10 @@ async function drawGvgFocus(
   for (const p of f.outgoing) take(p, "out");
   for (const p of f.incoming) take(p, "inc");
   const peers = [...merged.values()].sort((a, b) => b.out + b.inc - (a.out + a.inc));
+  const support: FocusSupportSkill[] = f.support_skills ?? [];
+  const supportOut = support
+    .filter((x) => x.outgoing && x.kind !== "лечение")
+    .reduce((n, x) => n + x.hits, 0);
   const peerGridRows = peers.map((x) => [
     x.peer.nick || "#" + x.peer.id,
     x.peer.class,
@@ -2511,7 +2515,7 @@ async function drawGvgFocus(
              <div class="tile t"><div class="k">Вылечил</div><div class="v">${num(f.heal_out ?? 0)}</div><div class="s">${f.heal_hits_out ?? 0} срабатываний</div></div>
              <div class="tile w"><div class="k">Получено лечения</div><div class="v">${num(f.heal_in ?? 0)}</div><div class="s">${f.heal_hits_in ?? 0} срабатываний</div></div>
              <div class="tile"><div class="k">Осадная машина</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">окон владения: ${f.machine_count ?? 0} · время</div></div>
-             <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">—</div><div class="s">пока не разбираются</div></div>
+             <div class="tile"><div class="k">Поддержка</div><div class="v">${supportOut || "—"}</div><div class="s">очищение/рассеивание/баффы; активные бафы не видны</div></div>
            </div>
            <div class="card"><div class="hd"><span class="t">Урон по времени · ${esc(f.nick || "#" + f.id)}</span>
              <span class="right"><span class="chip" style="color:#f87171">■ били его</span><span class="chip" style="color:#6aa0f0">■ бил он</span></span></div>
@@ -2532,6 +2536,12 @@ async function drawGvgFocus(
            <div style="display:flex;flex-direction:column;gap:10px">
              <div class="card"><div class="hd"><span class="t">Навыки по нему</span></div><div data-gridbox="focus-in-skills"></div></div>
              <div class="card"><div class="hd"><span class="t">Его навыки</span></div><div data-gridbox="focus-out-skills"></div></div>
+             <div class="card"><div class="hd"><span class="t">Лечение и положительные навыки</span><span class="right"><span class="chip">602 + 139</span></span></div>
+               ${support.length
+                 ? `<div data-gridbox="focus-support"></div>`
+                 : `<div class="muted" style="font-size:12px;padding:8px">Нет событий лечения или положительных навыков за период.</div>`}
+               <div class="foot"><span>Лечение — сумма из команды 602; очищение/рассеивание/контроль/баффы — применения из команды 139. Активный список бафов и конкретный снятый эффект в трафике не видны.</span></div>
+             </div>
            </div>`
         : `<div class="empty"><b>Персонаж не выбран</b>Выберите участника записи в списке выше.</div>`
     }`;
@@ -2619,6 +2629,31 @@ async function drawGvgFocus(
       title: `Фокус ГВГ · ${who} · ${per} · исходящие навыки`,
       cellPrefix: (ri, ci) => (ci === 0 ? skillIconHtml(f.outgoing_skills[ri]?.id ?? 0) : ""),
     });
+    if (support.length) {
+      const supportRows = support.map((x) => [
+        x.outgoing ? "применил" : "получил",
+        x.name,
+        x.kind,
+        String(x.hits),
+        x.amount ? num(x.amount) : "—",
+        String(x.targets),
+      ]);
+      mountGrid(
+        pane,
+        "focus-support",
+        ["Направление", "Навык", "Тип", "Срабатываний", "Сумма лечения", "Целей"],
+        supportRows,
+        {
+          title: `Фокус ГВГ · ${who} · ${per} · лечение и поддержка`,
+          cellPrefix: (ri, ci) => (ci === 1 ? skillIconHtml(support[ri]?.id ?? 0) : ""),
+          sortColumns: {
+            3: (r) => Number(r[3]) || 0,
+            4: (r) => Number((r[4] || "").replace(/\s/g, "")) || 0,
+            5: (r) => Number(r[5]) || 0,
+          },
+        },
+      );
+    }
   }
   insp.innerHTML = `
     <h3>${f.id ? esc(f.nick || "#" + f.id) : "Фокус ГВГ"}</h3>
