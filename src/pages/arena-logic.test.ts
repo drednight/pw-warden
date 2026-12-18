@@ -85,6 +85,7 @@ describe("arena-logic: шмот и недели", () => {
         { t: 11, caster: 0, caster_name: "Я", target: 1, target_name: "Союзник", skill: 3568, name: "Великое рассеивание" },
         { t: 13, caster: 2, caster_name: "Враг", target: 0, target_name: "Я", skill: 1826, name: "Колдовство" },
         { t: 14, caster: 0, caster_name: "Я", target: 2, target_name: "Враг", skill: 3754, name: "Великое изгнание" },
+        { t: 15, caster: 0, caster_name: "Я", target: 0, target_name: "Я", skill: 3568, name: "Великое рассеивание" },
       ],
     });
     const out = supportRows(m, 0, "out");
@@ -97,6 +98,8 @@ describe("arena-logic: шмот и недели", () => {
     expect(enemy.debuffs).toBe(1);
     const inc = supportRows(m, 0, "in");
     expect(inc.find((r) => r.name === "Враг")!.debuffs).toBe(1);
+    // Себя в «Поддержка по» не дублируем.
+    expect(inc.some((r) => r.name === "Я")).toBe(false);
     expect(supportRows(m, 1, "out").length).toBe(0);
   });
 

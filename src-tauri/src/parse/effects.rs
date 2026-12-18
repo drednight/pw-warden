@@ -8,6 +8,13 @@
 
 use super::frame::Pkt;
 
+/// Эффекты-шум: вешаются при каждой атаке и не показываются в разборах.
+pub const NOISE_SKILLS: &[u32] = &[2932]; // «Эффекты навыка 'Проклятие русалки'»
+
+pub fn is_noise(skill: u32) -> bool {
+    NOISE_SKILLS.contains(&skill)
+}
+
 #[derive(Clone, Debug)]
 pub struct EffectEvent {
     pub offset: usize,

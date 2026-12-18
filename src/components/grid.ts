@@ -280,13 +280,21 @@ export function mountGrid(
   if (opts.onDeleteRow) actions.push("delete");
   if (!actions.includes(action)) action = "view";
 
+  // Отфильтрованный список считается один раз на изменение поиска/фильтров/
+  // сортировки: прокрутка большой таблицы не должна заново джойнить все строки.
+  let cachedVisible: number[] | undefined;
+  const invalidateVisible = () => {
+    cachedVisible = undefined;
+  };
+
   const visibleIndexes = (): number[] => {
+    if (cachedVisible) return cachedVisible;
     const out = rows
       .map((_, i) => i)
       .filter((i) => {
         const r = rows[i];
         return (
-          r.join(" ").toLowerCase().includes(query) &&
+          (!query || r.join(" ").toLowerCase().includes(query)) &&
           Object.entries(filters).every(([ci, v]) => {
             if (!v) return true;
             const cell = r[Number(ci)] ?? "";
@@ -300,6 +308,7 @@ export function mountGrid(
       const key = sortColumns[sort.col];
       out.sort((a, b) => (key(rows[a]) - key(rows[b])) * sort!.dir);
     }
+    cachedVisible = out;
     return out;
   };
 
@@ -410,6 +419,7 @@ export function mountGrid(
 
   /** Пересчитать строки после общего поиска или фильтра колонки. */
   const applyFilters = () => {
+    invalidateVisible();
     measured = false;
     renderBody();
     const wrap = box.querySelector<HTMLElement>(".gridwrap");
@@ -439,6 +449,7 @@ export function mountGrid(
           rows[rowIndex()][ci] = value;
           td.textContent = value;
           td.title = value;
+          invalidateVisible();
           void opts.onEditCell?.(rowIndex(), ci, value);
           return;
         }

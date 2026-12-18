@@ -153,6 +153,8 @@ function nearTime(a: number | null, b: number | null): boolean {
 export function supportRows(m: ArenaMatch, idx: number, direction: "out" | "in"): ArenaSupportRow[] {
   const rows = new Map<string, ArenaSupportRow>();
   const add = (peer: number | null, peerName: string, ev: ArenaSupportEvent) => {
+    // В «Поддержка по» не дублируем самого персонажа: это уже в «Поддержка от».
+    if (direction === "in" && peer === idx) return;
     const key = peer != null ? `p:${peer}` : `id:${peerName}`;
     const row = rows.get(key) ?? {
       key,

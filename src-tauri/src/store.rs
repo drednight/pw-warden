@@ -44,7 +44,11 @@ pub struct NewInfoRows {
 }
 
 fn ingest_version() -> String {
-    format!("{} / store 4", crate::parse::PARSER_VERSION)
+    // Версия парсера намеренно не входит: после обновления парсера запись
+    // переразбирается отдельным действием («Переразобрать старые»), а здесь
+    // важна только изменённость папки записи. Иначе каждый запуск новой
+    // версии заново импортировал бы все записи и подвешивал интерфейс.
+    "store 4".to_string()
 }
 
 fn now_iso() -> String {    // Для БД достаточно Unix-времени строкой; форматирование — задача UI.
@@ -1958,7 +1962,10 @@ impl Db {
             .optional()
             .ok()
             .flatten()
-            .map(|(m, v)| m == modified && v == ingest_version())
+            .map(|(m, v)| {
+                let store = v.rsplit('/').next().unwrap_or(&v).trim().to_string();
+                m == modified && store == ingest_version()
+            })
             .unwrap_or(false)
     }
 
@@ -3799,6 +3806,31 @@ mod tests {
         // 06.12.2026 20:17:10 МСК = 17:17:10 UTC
         assert_eq!(msk_epoch(b), 1_796_577_430);
         assert_eq!(parse_rec_name("мусор"), None);
+    }
+
+    #[test]
+    fn parser_bump_does_not_reingest_unchanged_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-ingest-ver-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO sessions(id,path,modified,parser_version) VALUES(1,'/rec',123,'pw-warden-parse 9.9 / store 4')",
+                [],
+            )
+            .unwrap();
+        assert!(db.session_is_current("/rec", 123));
+        assert!(!db.session_is_current("/rec", 124));
+        db.connection()
+            .execute("UPDATE sessions SET parser_version='pw-warden-parse 9.9 / store 3'", [])
+            .unwrap();
+        assert!(!db.session_is_current("/rec", 123));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
