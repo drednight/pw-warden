@@ -167,6 +167,19 @@ export interface FocusSupportSkill {
   targets: number;
 }
 
+/** Событие поддержки: когда, каким навыком, на кого и сколько. */
+export interface FocusSupportEvent {
+  /** Секунды от начала записи. */
+  t: number;
+  skill: number;
+  name: string;
+  kind: string;
+  outgoing: boolean;
+  peer: number;
+  peer_name: string;
+  amount: number;
+}
+
 /** Точка графика урона по времени. */
 export interface FocusPoint {
   t: number;
@@ -246,6 +259,8 @@ export interface GvgFocus {
   outgoing_skills: FocusSkill[];
   /** Лечение и положительные навыки по навыкам (602 + 139). */
   support_skills?: FocusSupportSkill[];
+  /** События поддержки: время, навык, цель и сумма. */
+  support_events?: FocusSupportEvent[];
   timeline: FocusPoint[];
   players: FocusPeer[];
   periods: string[];

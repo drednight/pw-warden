@@ -2,7 +2,7 @@
 import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, FocusSupportSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, FocusSupportEvent, FocusSupportSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
@@ -14,6 +14,56 @@ import { skillKindTag } from "./arena-logic";
 function skillTagHtml(id: number, name: string): string {
   const tag = skillKindTag(id, name);
   return tag ? ` <span class="tag">${tag}</span>` : "";
+}
+
+/** Секунды от начала записи → ЧЧ:ММ:СС (или ММ:СС). */
+function clockSec(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** Небольшое модальное окно с произвольным содержимым. */
+function openInfoModal(title: string, bodyHtml: string): void {
+  const overlay = document.createElement("div");
+  overlay.className = "grid-modal";
+  overlay.innerHTML = `<div class="grid-modal-panel">
+    <div class="grid-modal-head"><b>${esc(title)}</b><button class="btn sm" data-info-close>Закрыть</button></div>
+    <div style="padding:10px 12px;overflow:auto">${bodyHtml}</div>
+  </div>`;
+  document.body.append(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelector<HTMLElement>("[data-info-close]")?.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    close();
+    document.removeEventListener("keydown", onKey);
+  };
+  document.addEventListener("keydown", onKey);
+}
+
+/** Таблица событий одного навыка: время, направление, цель и сумма. */
+function supportEventsHtml(events: FocusSupportEvent[]): string {
+  if (!events.length) return `<div class="muted" style="font-size:12px">Событий нет.</div>`;
+  const rows = events
+    .map(
+      (e) => `<tr>
+        <td class="num">${clockSec(e.t)}</td>
+        <td>${e.outgoing ? "применил" : "получил"}</td>
+        <td>${esc(e.kind)}</td>
+        <td>${esc(e.peer_name || "#" + e.peer)}</td>
+        <td class="num">${e.amount ? num(e.amount) : "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<table class="gvg-table"><thead><tr><th>Время</th><th>Направление</th><th>Тип</th><th>Игрок</th><th>Сумма</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 const VIEWS = [  ["summary", "◈", "Сводка"],
@@ -28,7 +78,6 @@ const VIEWS = [  ["summary", "◈", "Сводка"],
   ["gvg_assist", "⚑", "ГВГ · ассист"],
   ["gvg_deaths", "☠", "ГВГ · смерти"],
   ["players", "★", "Итоги игроков"],
-  ["gvg_all", "♛", "Всё ГВГ"],
   ["zone", "◎", "Монитор зоны"],
   ["history", "♜", "История гильдии"],
   ["events", "≡", "События"],
@@ -47,7 +96,6 @@ const GVG_VIEW_IDS: ViewId[] = [
   "gvg_assist",
   "gvg_deaths",
   "players",
-  "gvg_all",
 ];
 
 interface State {
@@ -329,7 +377,6 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     "gvg_assist",
     "gvg_deaths",
     "players",
-    "gvg_all",
   ]);
   let views = opts?.gvgOnly ? VIEWS.filter(([id]) => gvgIds.has(id as ViewId)) : VIEWS;
   // В ссылке показываем только разрешённые вкладки: весь раздел ГВГ или одну.
@@ -1339,7 +1386,7 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
   }
   if (s.view === "damage") {
     await drawDamage(s, list, pane, insp);
-  } else if (s.view === "gvg_all") {
+  } else if ((s.view as string) === "gvg_all") {
     await drawGvgAll(s, list, pane, insp);
   } else if (s.view === "search") {
     await drawSearch(root, s, list, pane, insp);
@@ -2645,7 +2692,12 @@ async function drawGvgFocus(
         supportRows,
         {
           title: `Фокус ГВГ · ${who} · ${per} · лечение и поддержка`,
-          cellPrefix: (ri, ci) => (ci === 1 ? skillIconHtml(support[ri]?.id ?? 0) : ""),
+          cellHtml: (ri, ci, cell) => {
+            if (ci !== 1) return undefined;
+            const x = support[ri];
+            if (!x) return undefined;
+            return `<span data-support-skill="${x.id}" title="Показать, куда и когда применялся навык" style="cursor:pointer;text-decoration:underline dotted">${skillIconHtml(x.id)}${esc(cell)}</span>`;
+          },
           sortColumns: {
             3: (r) => Number(r[3]) || 0,
             4: (r) => Number((r[4] || "").replace(/\s/g, "")) || 0,
@@ -2653,6 +2705,15 @@ async function drawGvgFocus(
           },
         },
       );
+      pane.querySelectorAll<HTMLElement>("[data-support-skill]").forEach((el) => {
+        el.onclick = (ev) => {
+          ev.stopPropagation();
+          const sid = Number(el.dataset.supportSkill) || 0;
+          const events = (f.support_events ?? []).filter((x) => x.skill === sid);
+          const name = events[0]?.name ?? support.find((x) => x.id === sid)?.name ?? `#${sid}`;
+          openInfoModal(`${name} · событий ${events.length}`, supportEventsHtml(events));
+        };
+      });
     }
   }
   insp.innerHTML = `

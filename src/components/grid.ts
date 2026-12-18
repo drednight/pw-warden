@@ -48,6 +48,8 @@ export interface GridOptions {
   title?: string;
   /** HTML перед текстом ячейки (иконка навыка и т.п.); поиск и экспорт остаются по тексту. */
   cellPrefix?: (row: number, col: number, cell: string) => string;
+  /** Полный HTML ячейки вместо текста; поиск и экспорт остаются по тексту. */
+  cellHtml?: (row: number, col: number, cell: string) => string | undefined;
 }
 
 type Action = "view" | "copy" | "edit" | "delete";
@@ -75,6 +77,27 @@ function savePrefs(id: string, p: Prefs): void {
 /** Колонки-идентификаторы: фильтр по ним не нужен. */
 function isIdColumn(h: string): boolean {
   return /^(id|id клана|id мастера)$/i.test(h.trim());
+}
+
+/** Числовые колонки: по ним можно сортировать даже без явного sortColumns. */
+function numericColumns(rows: string[][]): Set<number> {
+  const width = rows.reduce((m, r) => Math.max(m, r.length), 0);
+  const out = new Set<number>();
+  for (let i = 0; i < width; i++) {
+    let seen = false;
+    let ok = true;
+    for (const r of rows) {
+      const v = (r[i] ?? "").trim();
+      if (!v || v.startsWith("\u0001")) continue;
+      seen = true;
+      if (!Number.isFinite(Number(v.replace(/\s/g, "").replace(",", ".")))) {
+        ok = false;
+        break;
+      }
+    }
+    if (seen && ok) out.add(i);
+  }
+  return out;
 }
 
 function cellText(v: string): string {
@@ -210,7 +233,7 @@ function tableHtml(
           const skip = noFilter.includes(i) || isIdColumn(h);
           const sel = selectFilters[i];
           let control = "";
-          if (!hidden && !skip) {
+          if (!hidden && (!skip || sortColumns[i])) {
             if (sortColumns[i]) {
               const dir = sort?.col === i ? sort.dir : 0;
               control = `<select data-sort="${i}" title="Сортировка: все / по возрастанию / по убыванию">
@@ -263,7 +286,11 @@ export function mountGrid(
   if (!box) return;
   const prefs = loadPrefs(id, opts.defaultWrap);
   const noFilter = opts.noFilter ?? [];
-  const sortColumns = opts.sortColumns ?? {};
+  const numeric = numericColumns(rows);
+  const numericKey = (i: number) => (r: string[]) =>
+    Number((r[i] ?? "").replace(/\s/g, "").replace(",", ".")) || 0;
+  const sortColumns: Record<number, (row: string[]) => number> = { ...(opts.sortColumns ?? {}) };
+  for (const i of numeric) if (!sortColumns[i]) sortColumns[i] = numericKey(i);
   const selectFilters = autoSelectFilters(
     header,
     rows,
@@ -328,8 +355,9 @@ export function mountGrid(
       .map((c, ci) => {
         const img = c.startsWith("\u0001");
         const text = img ? c.slice(1) : c;
-        const prefix = img ? "" : (opts.cellPrefix?.(ri, ci, c) ?? "");
-        const inner = img ? `<img class="ico16" src="${esc(text)}" alt="" />` : `${prefix}${esc(c)}`;
+        const custom = img ? undefined : opts.cellHtml?.(ri, ci, c);
+        const prefix = img || custom ? "" : (opts.cellPrefix?.(ri, ci, c) ?? "");
+        const inner = img ? `<img class="ico16" src="${esc(text)}" alt="" />` : custom ?? `${prefix}${esc(c)}`;
         return `<td class="${prefs.hidden.includes(ci) ? "hid" : ""}" title="${esc(text)}">${inner}</td>`;
       })
       .join("")}</tr>`;

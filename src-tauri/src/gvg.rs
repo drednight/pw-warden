@@ -6248,6 +6248,23 @@ pub struct FocusSupportSkill {
     pub targets: u64,
 }
 
+/// Одно событие поддержки: когда, каким навыком, на кого и сколько.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusSupportEvent {
+    /// Секунды от начала записи.
+    pub t: f64,
+    pub skill: u32,
+    pub name: String,
+    /// лечение / очищение / рассеивание / контроль / бафф / самоэффект.
+    pub kind: String,
+    /// true — применил выбранный игрок, false — применили к нему.
+    pub outgoing: bool,
+    pub peer: u32,
+    pub peer_name: String,
+    /// Сумма лечения (для эффектов 0).
+    pub amount: u64,
+}
+
 /// Точка графика: секунды от начала записи и урон за отрезок.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FocusPoint {
@@ -6509,6 +6526,8 @@ pub struct GvgFocus {
     pub outgoing_skills: Vec<FocusSkill>,
     /// Лечение и положительные навыки по навыкам (602 + 139).
     pub support_skills: Vec<FocusSupportSkill>,
+    /// События поддержки: время, навык, цель и сумма.
+    pub support_events: Vec<FocusSupportEvent>,
     pub timeline: Vec<FocusPoint>,
     /// Все участники записи для выбора.
     pub players: Vec<FocusPeer>,
@@ -7100,6 +7119,7 @@ pub fn focus_many(
     // Поддержка: (навык, применил ли герой, тип) → сумма, срабатывания, цели.
     let mut support_acc: HashMap<(u32, bool, &'static str), (u64, u64, HashSet<u32>)> =
         HashMap::new();
+    let mut support_events: Vec<FocusSupportEvent> = Vec::new();
     for h in merged_heals {
         let Some(time) = h.time else {
             if !period.trim().is_empty() {
@@ -7139,6 +7159,16 @@ pub fn focus_many(
             e.0 += h.amount;
             e.1 += 1;
             e.2.insert(peer);
+            support_events.push(FocusSupportEvent {
+                t: time - started,
+                skill: h.skill,
+                name: skill_name(h.skill),
+                kind: "лечение".into(),
+                outgoing,
+                peer,
+                peer_name: info(peer).0,
+                amount: h.amount,
+            });
         }
     }
 
@@ -7190,6 +7220,16 @@ pub fn focus_many(
             let entry = support_acc.entry((e.skill, outgoing, kind)).or_default();
             entry.1 += 1;
             entry.2.insert(peer);
+            support_events.push(FocusSupportEvent {
+                t: time - started,
+                skill: e.skill,
+                name: skill_name(e.skill),
+                kind: kind.to_string(),
+                outgoing,
+                peer,
+                peer_name: info(peer).0,
+                amount: 0,
+            });
         }
     }
 
@@ -7289,6 +7329,12 @@ pub fn focus_many(
             .then_with(|| b.hits.cmp(&a.hits))
             .then_with(|| a.name.cmp(&b.name))
     });
+    support_events.sort_by(|a, b| {
+        a.t.partial_cmp(&b.t)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.skill.cmp(&b.skill))
+    });
+    out.support_events = support_events;
 
     if let Some((first, last)) = span {
         let min = ((first - started) / 30.0).floor().max(0.0) as i64;
@@ -8324,6 +8370,8 @@ mod tests {
         assert_eq!(sup(3754, false, "рассеивание"), Some((1, 0, 1)));
         assert_eq!(sup(1984, true, "бафф"), Some((1, 0, 1)));
         assert_eq!(sup(146, true, "самоэффект"), Some((1, 0, 1)));
+        assert!(f.support_events.iter().any(|e| e.skill == 3568 && e.kind == "очищение" && e.peer == 10));
+        assert!(f.support_events.iter().any(|e| e.skill == 4054 && e.amount > 0));
         // Применение лечащего навыка из 139 не задваивает лечение из 602.
         assert!(f.support_skills.iter().all(|x| !(x.id == 4054 && x.amount == 0)));
         let pm = players_many(&db, &["/rec".to_string()], "").unwrap();

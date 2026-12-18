@@ -73,4 +73,30 @@ describe("mountGrid", () => {
     expect(trs.length).toBeGreaterThan(0);
     expect(trs.every((tr) => tr.textContent?.includes("42"))).toBe(true);
   });
+
+  it("числовые колонки сортируются без явного sortColumns", () => {
+    const box = host("t");
+    mountGrid(box, "t", ["id", "Ник", "Статус"], rows(100));
+    const sel = box.querySelector('[data-sort="0"]') as HTMLSelectElement;
+    expect(sel).toBeTruthy();
+    sel.value = "-1";
+    sel.dispatchEvent(new Event("change"));
+    expect(box.querySelector("tbody tr[data-row]")?.getAttribute("data-row")).toBe("99");
+    sel.value = "1";
+    sel.dispatchEvent(new Event("change"));
+    expect(box.querySelector("tbody tr[data-row]")?.getAttribute("data-row")).toBe("0");
+  });
+
+  it("cellHtml рисует разметку, а поиск идёт по исходному тексту", () => {
+    const box = host("t");
+    mountGrid(box, "t", ["id", "Ник", "Статус"], rows(20), {
+      cellHtml: (_ri, ci, cell) => (ci === 1 ? `<span class="custom">${cell}</span>` : undefined),
+    });
+    expect(box.querySelector("tbody span.custom")?.textContent).toBe("Игрок 0");
+    const search = box.querySelector('[data-gsearch]') as HTMLInputElement;
+    search.value = "Игрок 7";
+    search.dispatchEvent(new Event("input"));
+    const tr = box.querySelector("tbody tr[data-row]");
+    expect(tr?.textContent).toContain("Игрок 7");
+  });
 });
