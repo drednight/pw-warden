@@ -2832,8 +2832,28 @@ async function drawGvgFocus(
 }
 
 /** Модалка строки журнала: сводка и распределение по 30-секундным корзинам. */
-function journalPairsHtml(x: GvgJournalPairs): string {
-  if (!x.pairs.length) return `<div class="muted" style="font-size:12px">Пар нет.</div>`;
+/** Вкладка «Источник»: откуда взята строка журнала. */
+function journalSourceHtml(r: GvgJournalRow, sessions: string[], period: string): string {
+  const table =
+    r.kind === "урон"
+      ? "damage_hits (маркеры урона)"
+      : r.kind === "лечение"
+        ? "heal_events (cmd 602)"
+        : r.kind === "смерть"
+          ? "deaths (PLAYER_DEAD)"
+          : "effect_events (cmd 139)";
+  return `<div class="info-kv">
+    <span class="k">Записи</span><span>${sessions.map((x) => esc(x)).join("<br>") || "—"}</span>
+    <span class="k">Период</span><span>${esc(period || "всё ГВГ")}</span>
+    <span class="k">Тип</span><span>${esc(r.kind)}</span>
+    <span class="k">Таблица</span><span>${esc(table)}</span>
+    <span class="k">Навык</span><span>${esc(r.skill_name)} <span class="muted">#${r.skill}</span></span>
+    <span class="k">Время</span><span>${clockSec(r.first)} – ${clockSec(r.last)}</span>
+  </div>
+  <div class="muted" style="font-size:11px;margin-top:6px">Точные смещения пакетов хранятся в CSV записи и таблицах базы; здесь показан источник и сводка по строке.</div>`;
+}
+
+function journalPairsHtml(x: GvgJournalPairs): string {  if (!x.pairs.length) return `<div class="muted" style="font-size:12px">Пар нет.</div>`;
   const rows = x.pairs
     .map(
       (p) => `<tr>
@@ -2882,6 +2902,7 @@ function journalRowDetails(r: GvgJournalRow, sessions: string[], period: string,
         : `<div class="muted" style="font-size:12px">Нет данных по времени.</div>`,
     },
     { id: "pairs", label: "Пары", html: `<div class="muted" style="font-size:12px">Загрузка…</div>` },
+    { id: "source", label: "Источник", html: journalSourceHtml(r, sessions, period) },
   ]);
   void gvgJournalPairs(sessions, r.kind, r.skill, period || undefined, date)
     .then((x) => dlg.setTab("pairs", journalPairsHtml(x)))

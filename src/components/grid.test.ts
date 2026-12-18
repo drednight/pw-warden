@@ -77,14 +77,12 @@ describe("mountGrid", () => {
   it("числовые колонки сортируются без явного sortColumns", () => {
     const box = host("t");
     mountGrid(box, "t", ["id", "Ник", "Статус"], rows(100));
-    const sel = box.querySelector('[data-sort="0"]') as HTMLSelectElement;
-    expect(sel).toBeTruthy();
-    sel.value = "-1";
-    sel.dispatchEvent(new Event("change"));
-    expect(box.querySelector("tbody tr[data-row]")?.getAttribute("data-row")).toBe("99");
-    sel.value = "1";
-    sel.dispatchEvent(new Event("change"));
+    const th = box.querySelector('th[data-sortcol="0"]') as HTMLElement;
+    expect(th).toBeTruthy();
+    th.click();
     expect(box.querySelector("tbody tr[data-row]")?.getAttribute("data-row")).toBe("0");
+    th.click();
+    expect(box.querySelector("tbody tr[data-row]")?.getAttribute("data-row")).toBe("99");
   });
 
   it("cellHtml рисует разметку, а поиск идёт по исходному тексту", () => {

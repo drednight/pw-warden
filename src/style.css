@@ -101,7 +101,7 @@ input, select { font: inherit; }
 .mtrack i { display: block; height: 100%; background: var(--accent); opacity: .55; border-radius: 5px; }
 .mrow.on .mtrack i { opacity: 1; }
 .mrow b { width: 74px; flex: none; text-align: right; font-weight: 600; color: var(--text); }
-table.grid { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font-size: 12px; }
+table.grid { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 0; font-size: 12px; }
 .grid th { position: sticky; top: 0; z-index: 3; background: var(--grid-head); color: var(--muted); font-weight: 600; font-size: 11px; text-align: left; padding: 6px 9px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); white-space: nowrap; }
 .grid td { padding: 5px 9px; border-bottom: 1px solid rgba(58, 63, 71, .45); border-right: 1px solid rgba(58, 63, 71, .3); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
 .grid tbody tr:nth-child(even) td { background: var(--zebra); }
@@ -180,6 +180,10 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .btn.danger:hover { background: rgba(240, 90, 96, .12); }
 .hid { display: none !important; }
 .grid.sized { table-layout: fixed; }
+.grid th.sortable { cursor: pointer; user-select: none; }
+.grid th.sortable:hover { color: var(--text); }
+.grid th.on { color: var(--accent); }
+.sort-ind { margin-left: 4px; color: var(--accent); font-size: 10px; }
 .grid.dense td { padding: 2px 8px; }
 .grid.dense th { padding: 4px 8px; }
 .grid.wrap td { white-space: normal; word-break: break-word; }

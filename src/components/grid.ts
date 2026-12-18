@@ -49,8 +49,8 @@ export interface GridOptions {
   onDeleteRow?: (row: number) => void | Promise<void>;
   /** CSS-класс строки (например, подсветка своих сообщений). */
   rowClass?: (index: number, row: string[]) => string;
-  /** Колонки с сортировкой вместо фильтра: значение для сравнения. */
-  sortColumns?: Record<number, (row: string[]) => number>;
+  /** Колонки с сортировкой: значение для сравнения (число или строка). */
+  sortColumns?: Record<number, (row: string[]) => number | string>;
   /** Показывать кнопку открытия в модальном окне. */
   expand?: boolean;
   /** Заголовок модального окна (по умолчанию — id таблицы). */
@@ -229,7 +229,7 @@ function toolbarHtml(
           (h, i) =>
             `<label><input type="checkbox" data-gcol="${i}" ${p.hidden.includes(i) ? "" : "checked"} />${esc(h)}</label>`,
         )
-        .join("")}</div>
+        .join("")}<div style="margin-top:6px;border-top:1px solid var(--border);padding-top:6px"><button class="btn sm" data-width-reset>Сбросить ширины</button></div></div>
     </details>
   </div>`;
 }
@@ -276,7 +276,6 @@ function tableHtml(
   p: Prefs,
   noFilter: number[],
   selectFilters: Record<number, SelectFilter>,
-  sortColumns: Record<number, (row: string[]) => number>,
   numeric: Set<number>,
   ranges: Record<number, NumRange>,
   sort?: { col: number; dir: 1 | -1 },
@@ -284,18 +283,18 @@ function tableHtml(
   const cls = ["grid", "firstcol", p.wrap ? "wrap" : "", p.dense ? "dense" : "", Object.keys(p.widths).length ? "sized" : ""]
     .join(" ")
     .trim();
-  const widths = header.map((_, i) => p.widths[i]);
-  const total = widths.every((w) => w) ? widths.reduce((s, w) => s + (w ?? 0), 0) : 0;
+  const widths = header.map((_, i) => (p.hidden.includes(i) ? 0 : p.widths[i]));
+  const total = widths.every((w) => w !== undefined) ? widths.reduce((s, w) => s + (w ?? 0), 0) : 0;
   const widthStyle = total ? ` style="width:${total}px"` : "";
   return `<div class="gridwrap"><table class="${cls}"${widthStyle} data-gridtable="${id}">
     <colgroup>${header
-      .map((_, i) => `<col style="width:${p.widths[i] ? p.widths[i] + "px" : "auto"}" />`)
+      .map((_, i) => `<col style="width:${p.hidden.includes(i) ? 0 : p.widths[i] ? p.widths[i] + "px" : "auto"}" />`)
       .join("")}</colgroup>
     <thead>
       <tr>${header
         .map(
           (h, i) =>
-            `<th class="${p.hidden.includes(i) ? "hid" : ""}">${esc(h)}<span class="resizer" data-resize="${i}"></span></th>`,
+            `<th class="${p.hidden.includes(i) ? "hid" : ""} sortable${sort?.col === i ? " on" : ""}" data-sortcol="${i}" title="Нажмите для сортировки">${esc(h)}<span class="sort-ind">${sort?.col === i ? (sort.dir > 0 ? "▲" : "▼") : ""}</span><span class="resizer" data-resize="${i}" title="Потяните для ширины; двойной клик — сбросить"></span></th>`,
         )
         .join("")}</tr>
       <tr class="filterrow">${header
@@ -306,15 +305,7 @@ function tableHtml(
           const skip = noFilter.includes(i) || isIdColumn(h);
           const sel = selectFilters[i];
           const parts: string[] = [];
-          if (!hidden && (!skip || sortColumns[i])) {
-            if (sortColumns[i]) {
-              const dir = sort?.col === i ? sort.dir : 0;
-              parts.push(`<select data-sort="${i}" title="Сортировка: все / по возрастанию / по убыванию">
-                <option value="0"${dir === 0 ? " selected" : ""}>все</option>
-                <option value="1"${dir === 1 ? " selected" : ""}>↑</option>
-                <option value="-1"${dir === -1 ? " selected" : ""}>↓</option>
-              </select>`);
-            }
+          if (!hidden) {
             if (sel) {
               parts.push(
                 sel.multiple
@@ -372,8 +363,12 @@ export function mountGrid(
   const numeric = numericColumns(rows);
   const numericKey = (i: number) => (r: string[]) =>
     Number((r[i] ?? "").replace(/\s/g, "").replace(",", ".")) || 0;
-  const sortColumns: Record<number, (row: string[]) => number> = { ...(opts.sortColumns ?? {}) };
-  for (const i of numeric) if (!sortColumns[i]) sortColumns[i] = numericKey(i);
+  const sortColumns: Record<number, (row: string[]) => number | string> = { ...(opts.sortColumns ?? {}) };
+  for (let i = 0; i < header.length; i++) {
+    if (!sortColumns[i]) {
+      sortColumns[i] = numeric.has(i) ? numericKey(i) : (r) => (r[i] ?? "").toLowerCase();
+    }
+  }
   const selectFilters = autoSelectFilters(
     header,
     rows,
@@ -426,7 +421,15 @@ export function mountGrid(
       });
     if (sort && sortColumns[sort.col]) {
       const key = sortColumns[sort.col];
-      out.sort((a, b) => (key(rows[a]) - key(rows[b])) * sort!.dir);
+      out.sort((a, b) => {
+        const ka = key(rows[a]);
+        const kb = key(rows[b]);
+        const cmp =
+          typeof ka === "number" && typeof kb === "number"
+            ? ka - kb
+            : String(ka).localeCompare(String(kb), "ru");
+        return cmp * sort!.dir;
+      });
     }
     cachedVisible = out;
     return out;
@@ -519,7 +522,7 @@ export function mountGrid(
     closeMulti?.();
     savedViews = loadViews(id);
     const viewNames = Object.keys(savedViews).sort((a, b) => a.localeCompare(b, "ru"));
-    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false, viewNames) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, sortColumns, numeric, ranges, sort);
+    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false, viewNames) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, numeric, ranges, sort);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
@@ -635,6 +638,13 @@ export function mountGrid(
       cb.onchange = () => {
         const i = Number(cb.dataset.gcol);
         prefs.hidden = cb.checked ? prefs.hidden.filter((x) => x !== i) : [...prefs.hidden, i];
+        savePrefs(id, prefs);
+        draw();
+      };
+    });
+    box.querySelectorAll<HTMLElement>("[data-width-reset]").forEach((b) => {
+      b.onclick = () => {
+        prefs.widths = {};
         savePrefs(id, prefs);
         draw();
       };
@@ -782,12 +792,27 @@ export function mountGrid(
         }, 250);
       };
     });
-    box.querySelectorAll<HTMLSelectElement>("[data-sort]").forEach((s) => {
-      s.onchange = () => {
-        const v = Number(s.value);
-        sort = v === 0 ? undefined : { col: Number(s.dataset.sort), dir: v > 0 ? 1 : -1 };
+    box.querySelectorAll<HTMLElement>("[data-sortcol]").forEach((th) => {
+      th.onclick = (ev) => {
+        if ((ev.target as HTMLElement).classList.contains("resizer")) return;
+        const i = Number(th.dataset.sortcol);
+        if (sort?.col === i) {
+          sort = sort.dir === 1 ? { col: i, dir: -1 } : undefined;
+        } else {
+          sort = { col: i, dir: 1 };
+        }
         prefs.sort = sort;
         savePrefs(id, prefs);
+        box.querySelectorAll<HTMLElement>("[data-sortcol]").forEach((x) => {
+          x.classList.remove("on");
+          const ind = x.querySelector<HTMLElement>(".sort-ind");
+          if (ind) ind.textContent = "";
+        });
+        if (sort) {
+          th.classList.add("on");
+          const ind = th.querySelector<HTMLElement>(".sort-ind");
+          if (ind) ind.textContent = sort.dir > 0 ? "▲" : "▼";
+        }
         applyFilters();
       };
     });
@@ -799,6 +824,7 @@ export function mountGrid(
     };
     // Изменение ширины колонки перетаскиванием границы шапки.
     box.querySelectorAll<HTMLElement>("[data-resize]").forEach((handle) => {
+      handle.onclick = (ev) => ev.stopPropagation();
       handle.onpointerdown = (ev) => {
         ev.preventDefault();
         const i = Number(handle.dataset.resize);
@@ -807,16 +833,29 @@ export function mountGrid(
         // Первое изменение фиксирует все ширины: дальше колонки не «плывут»
         // и таблица не растягивается пустым местом.
         if (header.some((_, j) => !prefs.widths[j])) {
-          ths.forEach((th, j) => (prefs.widths[j] = Math.round(th.offsetWidth)));
+          ths.forEach((th, j) => {
+            prefs.widths[j] = prefs.hidden.includes(j)
+              ? (prefs.widths[j] ?? 120)
+              : Math.max(48, Math.round(th.offsetWidth));
+          });
           table.classList.add("sized");
+          const cols = table.querySelectorAll<HTMLElement>("col");
+          ths.forEach((_, j) => {
+            if (cols[j]) cols[j].style.width = prefs.hidden.includes(j) ? "0" : `${prefs.widths[j]}px`;
+          });
         }
         const startX = ev.clientX;
         const startW = prefs.widths[i] ?? ths[i].offsetWidth;
+        const visibleTotal = () =>
+          Object.entries(prefs.widths).reduce(
+            (s, [j, x]) => s + (prefs.hidden.includes(Number(j)) ? 0 : x),
+            0,
+          );
         const update = (w: number) => {
           prefs.widths[i] = w;
           const col = table.querySelectorAll<HTMLElement>("col")[i];
           if (col) col.style.width = `${w}px`;
-          table.style.width = `${Object.values(prefs.widths).reduce((s, x) => s + x, 0)}px`;
+          table.style.width = `${visibleTotal()}px`;
         };
         const move = (e: PointerEvent) => update(Math.max(48, startW + e.clientX - startX));
         const up = () => {
@@ -826,6 +865,13 @@ export function mountGrid(
         };
         document.addEventListener("pointermove", move);
         document.addEventListener("pointerup", up);
+      };
+      handle.ondblclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        delete prefs.widths[Number(handle.dataset.resize)];
+        savePrefs(id, prefs);
+        draw();
       };
     });
   };
