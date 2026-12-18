@@ -2324,8 +2324,8 @@ pub fn players_many(
     let (chars, guilds) = load_chars_guilds(db)?;
     let (aliases, class_fallback, _) = load_identity_fallbacks(db);
     let (session_maps, clan_map) = merged_clan_maps(db, &rows, &chars, &guilds);
-    let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
-    let merged_heals = load_merged_heals(db, &rows)?;
+    let merged_hits = load_merged_hits(db, &rows, &session_maps, None)?;
+    let merged_heals = load_merged_heals(db, &rows, None)?;
     let info = |id: u32| -> (String, String, String) {
         let (mut nick, mut class, _) = chars.get(&id).cloned().unwrap_or_default();
         if nick.is_empty() {
@@ -2928,16 +2928,22 @@ struct Heal {
     stream: i64,
 }
 
-fn load_session_heals(conn: &rusqlite::Connection, sid: i64) -> Result<Vec<Heal>, String> {
+fn load_session_heals(
+    conn: &rusqlite::Connection,
+    sid: i64,
+    only: Option<u32>,
+) -> Result<Vec<Heal>, String> {
     let mut out = Vec::new();
     let mut stmt = conn
         .prepare(
             "SELECT source,target,skill,amount,time,\"offset\",stream,source_owner,target_owner
-             FROM heal_events WHERE session_id=?1 ORDER BY time, \"offset\"",
+             FROM heal_events WHERE session_id=?1
+               AND (?2 IS NULL OR source=?2 OR target=?2 OR source_owner=?2 OR target_owner=?2)
+             ORDER BY time, \"offset\"",
         )
         .map_err(|e| e.to_string())?;
     let it = stmt
-        .query_map(params![sid], |r| {
+        .query_map(params![sid, only.map(|v| v as i64)], |r| {
             let raw_src = r.get::<_, i64>(0)? as u32;
             let raw_tgt = r.get::<_, i64>(1)? as u32;
             let src_owner = r.get::<_, Option<i64>>(7)?;
@@ -2993,12 +2999,12 @@ fn dedup_stream_heals(mut heals: Vec<Heal>) -> Vec<Heal> {
 }
 
 /// Лечение из нескольких записей без задвоений ударов/событий.
-fn load_merged_heals(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<Heal>, String> {
+fn load_merged_heals(db: &Db, rows: &[GvgSessionRow], only: Option<u32>) -> Result<Vec<Heal>, String> {
     let conn = db.connection();
     let mut seen: HashMap<(u32, u32, u32, u64), Vec<f64>> = HashMap::new();
     let mut kept: Vec<Heal> = Vec::new();
     for row in rows {
-        let raw = load_session_heals(&conn, row.sid)?;
+        let raw = load_session_heals(&conn, row.sid, only)?;
         let heals = dedup_stream_heals(raw);
         let mut keep_this: Vec<Heal> = Vec::new();
         for h in heals {
@@ -3144,16 +3150,22 @@ fn load_merged_casts(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<Cast>, Strin
     Ok(kept)
 }
 
-fn load_session_effects(conn: &rusqlite::Connection, sid: i64) -> Result<Vec<Effect>, String> {
+fn load_session_effects(
+    conn: &rusqlite::Connection,
+    sid: i64,
+    only: Option<u32>,
+) -> Result<Vec<Effect>, String> {
     let mut out = Vec::new();
     let mut stmt = conn
         .prepare(
             "SELECT source,target,skill,flags,time,\"offset\",stream,source_owner,target_owner
-             FROM effect_events WHERE session_id=?1 ORDER BY time, \"offset\"",
+             FROM effect_events WHERE session_id=?1
+               AND (?2 IS NULL OR source=?2 OR target=?2 OR source_owner=?2 OR target_owner=?2)
+             ORDER BY time, \"offset\"",
         )
         .map_err(|e| e.to_string())?;
     let it = stmt
-        .query_map(params![sid], |r| {
+        .query_map(params![sid, only.map(|v| v as i64)], |r| {
             let raw_src = r.get::<_, i64>(0)? as u32;
             let raw_tgt = r.get::<_, i64>(1)? as u32;
             let src_owner = r.get::<_, Option<i64>>(7)?;
@@ -3205,12 +3217,20 @@ fn dedup_stream_effects(mut effects: Vec<Effect>) -> Vec<Effect> {
     out
 }
 
-fn load_merged_effects(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<Effect>, String> {
+/// Эффекты из нескольких записей без задвоений.
+fn load_merged_effects(
+    db: &Db,
+    rows: &[GvgSessionRow],
+    only: Option<u32>,
+) -> Result<Vec<Effect>, String> {
     let conn = db.connection();
     let mut seen: HashMap<(u32, u32, u32, String), Vec<f64>> = HashMap::new();
-    let mut kept = Vec::new();
+    let mut kept: Vec<Effect> = Vec::new();
     for row in rows {
-        for e in dedup_stream_effects(load_session_effects(&conn, row.sid)?) {
+        let raw = load_session_effects(&conn, row.sid, only)?;
+        let effects = dedup_stream_effects(raw);
+        let mut keep_this: Vec<Effect> = Vec::new();
+        for e in effects {
             if let Some(t) = e.time {
                 let key = (e.source, e.target, e.skill, e.flags.clone());
                 if let Some(times) = seen.get(&key) {
@@ -3219,13 +3239,16 @@ fn load_merged_effects(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<Effect>, S
                     }
                 }
             }
+            keep_this.push(e);
+        }
+        for e in &keep_this {
             if let Some(t) = e.time {
                 seen.entry((e.source, e.target, e.skill, e.flags.clone()))
                     .or_default()
                     .push(t);
             }
-            kept.push(e);
         }
+        kept.extend(keep_this);
     }
     kept.sort_by(|a, b| {
         a.time
@@ -3235,6 +3258,48 @@ fn load_merged_effects(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<Effect>, S
             .then_with(|| a.offset.cmp(&b.offset))
     });
     Ok(kept)
+}
+
+/// Очищение союзника от негативных эффектов (по skillstr и проверке на записях).
+const CLEANSE_SKILLS: &[u32] = &[
+    189, 550, 551, 763, 1049, 1141, 1254, 1255, 1573, 1688, 1689, 1835, 2252, 2253, 2628,
+    3564, 3565, 3566, 3568, 4061, 5056, 8228, 8229, 8230, 8231, 8232, 8233, 8234, 8235,
+];
+
+/// Рассеивание положительных эффектов противника.
+const DISPEL_SKILLS: &[u32] = &[319, 670, 671, 813, 1088, 1172, 2252, 2253, 3753, 3754];
+
+/// Контроль и заметные статусные навыки.
+const CONTROL_SKILLS: &[u32] = &[1573, 1826, 1835, 1929, 1930, 2252, 2253];
+
+/// Тип известной поддержки по навыку; остальные союзные эффекты
+/// классифицируются в цикле как бафф или самоэффект.
+fn support_kind(skill: u32) -> Option<&'static str> {
+    if crate::parse::heals::is_heal_skill(skill) {
+        return Some("лечение");
+    }
+    if CLEANSE_SKILLS.contains(&skill) {
+        return Some("очищение");
+    }
+    if DISPEL_SKILLS.contains(&skill) {
+        return Some("рассеивание");
+    }
+    if CONTROL_SKILLS.contains(&skill) {
+        return Some("контроль");
+    }
+    None
+}
+
+fn support_rank(kind: &str) -> u8 {
+    match kind {
+        "лечение" => 0,
+        "очищение" => 1,
+        "рассеивание" => 2,
+        "контроль" => 3,
+        "бафф" => 4,
+        "самоэффект" => 5,
+        _ => 6,
+    }
 }
 
 /// ID мобов/питомцев/призывов: семейство `?7f0xxxxx` и внутрисессионные
@@ -6290,6 +6355,38 @@ pub struct FocusSkill {
     pub script_hits: u32,
 }
 
+/// Поддержка в фокусе: лечение, очищение, рассеивание, контроль или бафф.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusSupportSkill {
+    pub id: u32,
+    pub name: String,
+    /// лечение / очищение / рассеивание / контроль / бафф.
+    pub kind: String,
+    /// true — применил выбранный игрок, false — применили к нему.
+    pub outgoing: bool,
+    pub hits: u64,
+    /// Сумма лечения (только для kind = «лечение»).
+    pub amount: u64,
+    pub targets: u64,
+}
+
+/// Одно событие поддержки: когда, каким навыком, на кого и сколько.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusSupportEvent {
+    /// Секунды от начала записи.
+    pub t: f64,
+    pub skill: u32,
+    pub name: String,
+    /// лечение / очищение / рассеивание / контроль / бафф / самоэффект.
+    pub kind: String,
+    /// true — применил выбранный игрок, false — применили к нему.
+    pub outgoing: bool,
+    pub peer: u32,
+    pub peer_name: String,
+    /// Сумма лечения (для эффектов 0).
+    pub amount: u64,
+}
+
 /// Точка графика: секунды от начала записи и урон за отрезок.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FocusPoint {
@@ -6451,7 +6548,7 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
             *script_acc.entry(att).or_default() += damage;
         }
     }
-    for h in dedup_stream_heals(load_session_heals(&conn, sid)?) {
+    for h in dedup_stream_heals(load_session_heals(&conn, sid, None)?) {
         let Some(time) = h.time else { continue };
         let healer = h.healer;
         let tgt = h.target;
@@ -6562,6 +6659,10 @@ pub struct GvgFocus {
     pub outgoing: Vec<FocusPeer>,
     pub incoming_skills: Vec<FocusSkill>,
     pub outgoing_skills: Vec<FocusSkill>,
+    /// Лечение и положительные навыки по навыкам (602 + 139).
+    pub support_skills: Vec<FocusSupportSkill>,
+    /// События поддержки: время, навык, цель и сумма.
+    pub support_events: Vec<FocusSupportEvent>,
     pub timeline: Vec<FocusPoint>,
     /// Все участники записи для выбора.
     pub players: Vec<FocusPeer>,
@@ -6783,10 +6884,51 @@ fn side_count(map: &HashMap<u32, String>) -> usize {
 
 /// Удары из нескольких записей без задвоений: сначала лучшая запись (больше
 /// известных участников сторон и потоков), остальные добавляют только новое.
+/// Участники боя для выбора в фокусе: те же пары, что проходят фильтр
+/// кланов/неигроков, но без загрузки всех ударов в память.
+fn load_merged_participants(
+    db: &Db,
+    rows: &[GvgSessionRow],
+    clan_map: &HashMap<u32, String>,
+) -> Result<HashSet<u32>, String> {
+    let conn = db.connection();
+    let mut out = HashSet::new();
+    for row in rows {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT attacker,target,owner FROM damage_hits WHERE session_id=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![row.sid], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (raw_att, tgt, owner) in it.flatten() {
+            let att = resolved_attacker((raw_att.unwrap_or(0) as u32) & 0x7FFF_FFFF, owner);
+            if att == 0 || tgt == 0 || is_nonplayer(att) || is_nonplayer(tgt) {
+                continue;
+            }
+            if matches!(clan_map.get(&att).map(String::as_str), Some(OUR_CLAN) | Some(ENEMY_CLAN))
+                && matches!(clan_map.get(&tgt).map(String::as_str), Some(OUR_CLAN) | Some(ENEMY_CLAN))
+            {
+                out.insert(att);
+                out.insert(tgt);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn load_merged_hits(
     db: &Db,
     rows: &[GvgSessionRow],
     session_maps: &[HashMap<u32, String>],
+    only: Option<u32>,
 ) -> Result<Vec<Hit>, String> {
     let conn = db.connection();
     let mut per_session: Vec<(usize, usize, usize, Vec<Hit>)> = Vec::new();
@@ -6795,11 +6937,13 @@ fn load_merged_hits(
         let mut stmt = conn
             .prepare(
                 "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner,packet FROM damage_hits
-                 WHERE session_id=?1 ORDER BY \"offset\"",
+                 WHERE session_id=?1
+                   AND (?2 IS NULL OR attacker=?2 OR target=?2 OR owner=?2)
+                 ORDER BY \"offset\"",
             )
             .map_err(|e| e.to_string())?;
         let it = stmt
-            .query_map(params![row.sid], |r| {
+            .query_map(params![row.sid, only.map(|v| v as i64)], |r| {
                 let raw = (r.get::<_, Option<i64>>(0)?.unwrap_or(0) as u32) & 0x7FFF_FFFF;
                 let owner = r.get::<_, Option<i64>>(7)?;
                 Ok(Hit {
@@ -6965,7 +7109,7 @@ pub fn focus_many(
         period: period.to_string(),
         note: "Питомцы и призывы с известным владельцем учтены в уроне и лечении владельца, без владельца исключены. Цель удара — WID. Имя цели известно, только если её ID есть в базе: \
                остальные показаны номером. Урон наблюдателя по игрокам и по нему (команды 142/144) входит в обе стороны. \
-               Лечение — из команды 602. Время — от начала записи."
+               Лечение — из команды 602, применения очищения/рассеивания/контроля/баффов — из команды 139 (точный наложенный статус и активные бафы в трафике не видны). Время — от начала записи."
             .to_string(),
         ..Default::default()
     };
@@ -7005,8 +7149,10 @@ pub fn focus_many(
         let guild = clan_map.get(&cid).cloned().unwrap_or_default();
         (nick, class, guild)
     };
-    let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
-    let merged_heals = load_merged_heals(db, &rows)?;
+    let only = if id == 0 { None } else { Some(id) };
+    let merged_hits = load_merged_hits(db, &rows, &session_maps, only)?;
+    let merged_heals = load_merged_heals(db, &rows, only)?;
+    let merged_effects = load_merged_effects(db, &rows, only)?;
     let started = gvg_base_time(&rows, &merged_hits);
     {
         let mut periods: BTreeSet<u32> = BTreeSet::new();
@@ -7030,7 +7176,7 @@ pub fn focus_many(
     let mut skills_script: [HashMap<u32, u32>; 2] = Default::default();
     let mut buckets: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
     let mut outgoing_all: HashMap<u32, (u64, u64)> = HashMap::new();
-    let mut participants: HashSet<u32> = HashSet::new();
+    let mut participants: HashSet<u32> = load_merged_participants(db, &rows, &clan_map)?;
     // Границы всего боя в выбранном периоде: график рисуется на всём ГВГ,
     // а не только на отрезке активности выбранного персонажа.
     let mut span: Option<(f64, f64)> = None;
@@ -7117,6 +7263,10 @@ pub fn focus_many(
         }
     }
 
+    // Поддержка: (навык, применил ли герой, тип) → сумма, срабатывания, цели.
+    let mut support_acc: HashMap<(u32, bool, &'static str), (u64, u64, HashSet<u32>)> =
+        HashMap::new();
+    let mut support_events: Vec<FocusSupportEvent> = Vec::new();
     for h in merged_heals {
         let Some(time) = h.time else {
             if !period.trim().is_empty() {
@@ -7143,6 +7293,90 @@ pub fn focus_many(
         if h.target == id {
             out.heal_in += h.amount;
             out.heal_hits_in += 1;
+        }
+        let direction = if h.healer == id {
+            Some((true, h.target))
+        } else if h.target == id {
+            Some((false, h.healer))
+        } else {
+            None
+        };
+        if let Some((outgoing, peer)) = direction {
+            let e = support_acc.entry((h.skill, outgoing, "лечение")).or_default();
+            e.0 += h.amount;
+            e.1 += 1;
+            e.2.insert(peer);
+            support_events.push(FocusSupportEvent {
+                t: time - started,
+                skill: h.skill,
+                name: skill_name(h.skill),
+                kind: "лечение".into(),
+                outgoing,
+                peer,
+                peer_name: info(peer).0,
+                amount: h.amount,
+            });
+        }
+    }
+
+    for e in merged_effects {
+        if crate::parse::effects::is_noise(e.skill) {
+            continue;
+        }
+        let Some(time) = e.time else {
+            if !period.trim().is_empty() {
+                continue;
+            }
+            continue;
+        };
+        if !in_period(time, period) {
+            continue;
+        }
+        if !matches!(
+            clan_map.get(&e.source).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) || !matches!(
+            clan_map.get(&e.target).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        ) {
+            continue;
+        }
+        let same_side = clan_map.get(&e.source) == clan_map.get(&e.target);
+        let kind = support_kind(e.skill).or_else(|| {
+            if same_side {
+                Some(if e.source == e.target { "самоэффект" } else { "бафф" })
+            } else {
+                None
+            }
+        });
+        let Some(kind) = kind else {
+            continue;
+        };
+        // Лечение уже суммировано из команды 602.
+        if kind == "лечение" {
+            continue;
+        }
+        let direction = if e.source == id {
+            Some((true, e.target))
+        } else if e.target == id {
+            Some((false, e.source))
+        } else {
+            None
+        };
+        if let Some((outgoing, peer)) = direction {
+            let entry = support_acc.entry((e.skill, outgoing, kind)).or_default();
+            entry.1 += 1;
+            entry.2.insert(peer);
+            support_events.push(FocusSupportEvent {
+                t: time - started,
+                skill: e.skill,
+                name: skill_name(e.skill),
+                kind: kind.to_string(),
+                outgoing,
+                peer,
+                peer_name: info(peer).0,
+                amount: 0,
+            });
         }
     }
 
@@ -7225,6 +7459,33 @@ pub fn focus_many(
     };
     out.incoming_skills = make_skills(&skills_acc[0], &skills_script[0], out.total_in);
     out.outgoing_skills = make_skills(&skills_acc[1], &skills_script[1], out.total_out);
+
+    out.support_skills = support_acc
+        .into_iter()
+        .map(|((sid, outgoing, kind), (amount, hits, targets))| FocusSupportSkill {
+            id: sid,
+            name: skill_name(sid),
+            kind: kind.to_string(),
+            outgoing,
+            hits,
+            amount,
+            targets: targets.len() as u64,
+        })
+        .collect();
+    out.support_skills.sort_by(|a, b| {
+        support_rank(&a.kind)
+            .cmp(&support_rank(&b.kind))
+            .then_with(|| b.outgoing.cmp(&a.outgoing))
+            .then_with(|| b.amount.cmp(&a.amount))
+            .then_with(|| b.hits.cmp(&a.hits))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    support_events.sort_by(|a, b| {
+        a.t.partial_cmp(&b.t)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.skill.cmp(&b.skill))
+    });
+    out.support_events = support_events;
 
     if let Some((first, last)) = span {
         let min = ((first - started) / 30.0).floor().max(0.0) as i64;
@@ -7627,7 +7888,7 @@ pub fn heal_report(db: &Db, sessions: &[String], period: &str) -> Result<GvgHeal
     let mut periods: BTreeSet<u32> = BTreeSet::new();
     let mut pair_map: HashMap<(u32, u32), SupportAgg> = HashMap::new();
 
-    for h in load_merged_heals(db, &rows)? {
+    for h in load_merged_heals(db, &rows, None)? {
         let Some(time) = h.time else { continue };
         if let Some(base) = period_base(time) {
             periods.insert(base);
@@ -7653,7 +7914,7 @@ pub fn heal_report(db: &Db, sessions: &[String], period: &str) -> Result<GvgHeal
         }
         add_support(&mut pair_map, c.caster, c.target, c.skill, 0, 0, 1, 0);
     }
-    for e in load_merged_effects(db, &rows)? {
+    for e in load_merged_effects(db, &rows, None)? {
         let Some(time) = e.time else { continue };
         if let Some(base) = period_base(time) {
             periods.insert(base);
@@ -7943,6 +8204,37 @@ pub fn export_focus_many(
     crate::write_csv(&p, &head(&["Направление", "Навык", "ID", "Ударов", "Урон"]), &rows)?;
     files.push(p);
 
+    let rows = f
+        .support_skills
+        .iter()
+        .map(|s| {
+            vec![
+                if s.outgoing { "применил" } else { "получил" }.to_string(),
+                s.name.clone(),
+                s.id.to_string(),
+                s.kind.clone(),
+                s.hits.to_string(),
+                if s.amount > 0 { num(s.amount) } else { String::new() },
+                s.targets.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let p = out_dir.join("поддержка.csv");
+    crate::write_csv(
+        &p,
+        &head(&[
+            "Направление",
+            "Навык",
+            "ID",
+            "Тип",
+            "Срабатываний",
+            "Сумма лечения",
+            "Целей",
+        ]),
+        &rows,
+    )?;
+    files.push(p);
+
     let mut md = format!(
         "# ГВГ · фокус: {}\n\nПериод: {}\n\nЗапись: `{}`\n\n",
         name,
@@ -7979,6 +8271,23 @@ pub fn export_focus_many(
         .incoming_skills
         .iter()
         .map(|k| vec![k.name.clone(), k.hits.to_string(), num(k.damage)])
+        .collect::<Vec<_>>();
+    md.push_str(&md_table(&head_ref, &rows));
+    let _ = writeln!(md, "\n## Лечение и поддержка\n");
+    let head_ref = ["Направление", "Навык", "Тип", "Срабатываний", "Сумма лечения", "Целей"];
+    let rows = f
+        .support_skills
+        .iter()
+        .map(|s| {
+            vec![
+                if s.outgoing { "применил" } else { "получил" }.to_string(),
+                s.name.clone(),
+                s.kind.clone(),
+                s.hits.to_string(),
+                if s.amount > 0 { num(s.amount) } else { "—".to_string() },
+                s.targets.to_string(),
+            ]
+        })
         .collect::<Vec<_>>();
     md.push_str(&md_table(&head_ref, &rows));
     let p = out_dir.join("ГВГ_фокус.md");
@@ -8020,6 +8329,395 @@ fn merged_rows_for_md(f: &GvgFocus) -> Vec<Vec<String>> {
         .collect::<Vec<_>>();
     rows.sort_by_key(|r| std::cmp::Reverse(r[4].replace(' ', "").parse::<i64>().unwrap_or(0) + r[5].replace(' ', "").parse::<i64>().unwrap_or(0)));
     rows
+}
+
+// ─────────────────────────── единый журнал ───────────────────────────
+
+/// 30-секундная корзина журнала: время от начала записи, удары и сумма.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GvgJournalBucket {
+    pub t: f64,
+    pub hits: u64,
+    pub amount: u64,
+}
+
+/// Строка журнала: тип события и навык.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GvgJournalRow {
+    /// урон / лечение / очищение / рассеивание / контроль / бафф / самоэффект / смерть.
+    pub kind: String,
+    pub skill: u32,
+    pub skill_name: String,
+    /// Сколько разных игроков применили и сколько целей затронуто.
+    pub actors: u64,
+    pub targets: u64,
+    pub hits: u64,
+    pub amount: u64,
+    /// Секунды от начала записи.
+    pub first: f64,
+    pub last: f64,
+    pub buckets: Vec<GvgJournalBucket>,
+}
+
+/// Пара «кто → кого» в подробностях одного навыка.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GvgJournalPair {
+    pub actor: u32,
+    pub actor_name: String,
+    pub target: u32,
+    pub target_name: String,
+    pub hits: u64,
+    pub amount: u64,
+    pub first: f64,
+    pub last: f64,
+}
+
+/// Подробности одного навыка журнала.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GvgJournalPairs {
+    pub kind: String,
+    pub skill: u32,
+    pub skill_name: String,
+    pub pairs: Vec<GvgJournalPair>,
+    pub note: String,
+}
+
+/// Ответ вкладки «Журнал ГВГ»: все события одной таблицей.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GvgJournal {
+    pub rows: Vec<GvgJournalRow>,
+    pub kinds: Vec<String>,
+    pub periods: Vec<String>,
+    pub note: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JournalEvent {
+    kind: &'static str,
+    skill: u32,
+    actor: u32,
+    target: u32,
+    /// Секунды от начала записи.
+    t: f64,
+    amount: u64,
+}
+
+struct JournalData {
+    events: Vec<JournalEvent>,
+    periods: BTreeSet<u32>,
+    chars: HashMap<u32, (String, String, u32)>,
+}
+
+impl JournalData {
+    fn nick(&self, id: u32) -> String {
+        self.chars.get(&id).map(|x| x.0.clone()).unwrap_or_default()
+    }
+}
+
+fn load_merged_deaths(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<(u32, u32, f64)>, String> {
+    let conn = db.connection();
+    let mut seen: HashMap<(u32, u32), Vec<f64>> = HashMap::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let mut stmt = conn
+            .prepare("SELECT killer,victim,time FROM deaths WHERE session_id=?1 AND time IS NOT NULL ORDER BY time")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![row.sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (killer, victim, t) in it.flatten() {
+            let key = (killer, victim);
+            let times = seen.entry(key).or_default();
+            if times.iter().any(|et| (et - t).abs() <= 2.5) {
+                continue;
+            }
+            times.push(t);
+            out.push((killer, victim, t));
+        }
+    }
+    Ok(out)
+}
+
+fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<JournalData, String> {
+    let rows_src = resolve_gvg_sessions(db, sessions)?;
+    let (chars, guilds) = load_chars_guilds(db)?;
+    if rows_src.is_empty() {
+        return Ok(JournalData {
+            events: Vec::new(),
+            periods: BTreeSet::new(),
+            chars,
+        });
+    }
+    let (session_maps, clan_map) = merged_clan_maps(db, &rows_src, &chars, &guilds);
+    let merged_hits = load_merged_hits(db, &rows_src, &session_maps, None)?;
+    let merged_heals = load_merged_heals(db, &rows_src, None)?;
+    let merged_effects = load_merged_effects(db, &rows_src, None)?;
+    let merged_deaths = load_merged_deaths(db, &rows_src)?;
+    let started = gvg_base_time(&rows_src, &merged_hits);
+    let in_sides = |id: u32| {
+        matches!(
+            clan_map.get(&id).map(String::as_str),
+            Some(OUR_CLAN) | Some(ENEMY_CLAN)
+        )
+    };
+    let mut events = Vec::new();
+    let mut periods = BTreeSet::new();
+    for h in merged_hits {
+        let Some(time) = h.time else { continue };
+        if let Some(base) = period_base(time) {
+            periods.insert(base);
+        }
+        if !in_period(time, period)
+            || !in_sides(h.attacker)
+            || !in_sides(h.target)
+            || is_nonplayer(h.attacker)
+            || is_nonplayer(h.target)
+        {
+            continue;
+        }
+        events.push(JournalEvent {
+            kind: "урон",
+            skill: h.skill,
+            actor: h.attacker,
+            target: h.target,
+            t: time - started,
+            amount: h.damage,
+        });
+    }
+    for h in merged_heals {
+        let Some(time) = h.time else { continue };
+        if !in_period(time, period) || !in_sides(h.healer) || !in_sides(h.target) {
+            continue;
+        }
+        events.push(JournalEvent {
+            kind: "лечение",
+            skill: h.skill,
+            actor: h.healer,
+            target: h.target,
+            t: time - started,
+            amount: h.amount,
+        });
+    }
+    for e in merged_effects {
+        if crate::parse::effects::is_noise(e.skill) {
+            continue;
+        }
+        let Some(time) = e.time else { continue };
+        if !in_period(time, period) || !in_sides(e.source) || !in_sides(e.target) {
+            continue;
+        }
+        let same_side = clan_map.get(&e.source) == clan_map.get(&e.target);
+        let kind = support_kind(e.skill).or_else(|| {
+            if same_side {
+                Some(if e.source == e.target { "самоэффект" } else { "бафф" })
+            } else {
+                None
+            }
+        });
+        let Some(kind) = kind else { continue };
+        // Лечение уже суммировано из команды 602.
+        if kind == "лечение" {
+            continue;
+        }
+        events.push(JournalEvent {
+            kind,
+            skill: e.skill,
+            actor: e.source,
+            target: e.target,
+            t: time - started,
+            amount: 0,
+        });
+    }
+    for (killer, victim, time) in merged_deaths {
+        if !in_period(time, period)
+            || !in_sides(killer)
+            || !in_sides(victim)
+            || is_nonplayer(killer)
+            || is_nonplayer(victim)
+        {
+            continue;
+        }
+        events.push(JournalEvent {
+            kind: "смерть",
+            skill: 0,
+            actor: killer,
+            target: victim,
+            t: time - started,
+            amount: 0,
+        });
+    }
+    Ok(JournalData {
+        events,
+        periods,
+        chars,
+    })
+}
+
+#[derive(Default)]
+struct JournalAgg {
+    hits: u64,
+    amount: u64,
+    first: f64,
+    last: f64,
+    actors: HashSet<u32>,
+    targets: HashSet<u32>,
+    buckets: BTreeMap<i64, (u64, u64)>,
+}
+
+fn journal_add(agg: &mut HashMap<(u32, &'static str), JournalAgg>, e: &JournalEvent) {
+    let x = agg.entry((e.skill, e.kind)).or_insert_with(|| JournalAgg {
+        first: e.t,
+        last: e.t,
+        ..Default::default()
+    });
+    x.hits += 1;
+    x.amount += e.amount;
+    x.first = x.first.min(e.t);
+    x.last = x.last.max(e.t);
+    x.actors.insert(e.actor);
+    x.targets.insert(e.target);
+    let b = (e.t / 30.0).floor() as i64;
+    let z = x.buckets.entry(b).or_default();
+    z.0 += 1;
+    z.1 += e.amount;
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "урон" => 0,
+        "лечение" => 1,
+        "очищение" => 2,
+        "рассеивание" => 3,
+        "контроль" => 4,
+        "бафф" => 5,
+        "самоэффект" => 6,
+        "смерть" => 7,
+        _ => 8,
+    }
+}
+
+/// Единый журнал ГВГ: урон, лечение, эффекты и смерти в одной таблице.
+pub fn journal_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgJournal, String> {
+    let data = collect_journal(db, sessions, period)?;
+    let skill_names = load_skill_names(db);
+    let mut agg: HashMap<(u32, &'static str), JournalAgg> = HashMap::new();
+    for e in &data.events {
+        journal_add(&mut agg, e);
+    }
+    let mut rows: Vec<GvgJournalRow> = agg
+        .into_iter()
+        .map(|((skill, kind), a)| GvgJournalRow {
+            kind: kind.to_string(),
+            skill,
+            skill_name: if skill == 0 {
+                "авто".to_string()
+            } else {
+                skill_names
+                    .get(&skill)
+                    .cloned()
+                    .unwrap_or_else(|| format!("навык {skill}"))
+            },
+            actors: a.actors.len() as u64,
+            targets: a.targets.len() as u64,
+            hits: a.hits,
+            amount: a.amount,
+            first: a.first,
+            last: a.last,
+            buckets: a
+                .buckets
+                .into_iter()
+                .map(|(b, (hits, amount))| GvgJournalBucket {
+                    t: b as f64 * 30.0,
+                    hits,
+                    amount,
+                })
+                .collect(),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        kind_rank(&a.kind)
+            .cmp(&kind_rank(&b.kind))
+            .then_with(|| b.hits.cmp(&a.hits))
+            .then_with(|| b.amount.cmp(&a.amount))
+            .then_with(|| a.skill_name.cmp(&b.skill_name))
+    });
+    let mut kinds: Vec<String> = rows.iter().map(|r| r.kind.clone()).collect();
+    kinds.sort_by_key(|k| kind_rank(k));
+    kinds.dedup();
+    Ok(GvgJournal {
+        rows,
+        kinds,
+        periods: data.periods.into_iter().map(|h| format!("{h:02}:00")).collect(),
+        note: "Урон, лечение и эффекты сведены по одной таблице: тип, навык, число игроков/целей, срабатывания, сумма и первое/последнее время. Учитываются только Eternals/Aura и игроки (призывы с известным владельцем уже приведены к владельцу). Тип эффекта известен для очищения/рассеивания/контроля, остальные союзные эффекты помечены «бафф»/«самоэффект»: точный статус в трафике не расшифрован. Смерти — из PLAYER_DEAD. Клик по строке открывает пары «кто → кого».".to_string(),
+    })
+}
+
+/// Пары «кто → кого» для одного навыка журнала.
+pub fn journal_pairs(
+    db: &Db,
+    sessions: &[String],
+    period: &str,
+    kind: &str,
+    skill: u32,
+) -> Result<GvgJournalPairs, String> {
+    let data = collect_journal(db, sessions, period)?;
+    let skill_names = load_skill_names(db);
+    let mut agg: HashMap<(u32, u32), (u64, u64, f64, f64)> = HashMap::new();
+    for e in &data.events {
+        if e.kind != kind || e.skill != skill {
+            continue;
+        }
+        let x = agg.entry((e.actor, e.target)).or_insert((0, 0, e.t, e.t));
+        x.0 += 1;
+        x.1 += e.amount;
+        x.2 = x.2.min(e.t);
+        x.3 = x.3.max(e.t);
+    }
+    let total = agg.len();
+    let mut pairs: Vec<GvgJournalPair> = agg
+        .into_iter()
+        .map(|((actor, target), (hits, amount, first, last))| GvgJournalPair {
+            actor,
+            actor_name: data.nick(actor),
+            target,
+            target_name: data.nick(target),
+            hits,
+            amount,
+            first,
+            last,
+        })
+        .collect();
+    pairs.sort_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| b.amount.cmp(&a.amount))
+            .then_with(|| a.actor_name.cmp(&b.actor_name))
+    });
+    pairs.truncate(1000);
+    Ok(GvgJournalPairs {
+        kind: kind.to_string(),
+        skill,
+        skill_name: if skill == 0 {
+            "авто".to_string()
+        } else {
+            skill_names
+                .get(&skill)
+                .cloned()
+                .unwrap_or_else(|| format!("навык {skill}"))
+        },
+        pairs,
+        note: if total > 1000 {
+            format!("Показаны первые 1000 из {total} пар: сузьте период.")
+        } else {
+            String::new()
+        },
+    })
 }
 
 /// Один удар между двумя игроками.
@@ -8089,7 +8787,7 @@ pub fn duel_many(
     out.a_nick = nick(a);
     out.b_nick = nick(b);
     let (session_maps, _) = merged_clan_maps(db, &rows, &chars, &guilds);
-    let merged_hits = load_merged_hits(db, &rows, &session_maps)?;
+    let merged_hits = load_merged_hits(db, &rows, &session_maps, Some(a))?;
     let started = gvg_base_time(&rows, &merged_hits);
     for h in merged_hits {
         let Some(time) = h.time else { continue };
@@ -8694,13 +9392,13 @@ mod tests {
         .unwrap();
         c.execute(
             "INSERT INTO characters(id,nickname,class,guild_id) VALUES
-             (10,'Цель','Маг',5),(20,'Лекарь','Жрец',6)",
+             (10,'Цель','Маг',5),(20,'Лекарь','Жрец',6),(30,'Союзник','Жрец',6)",
             [],
         )
         .unwrap();
         c.execute(
             "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
-             (10,5,'',1,''),(20,6,'',1,'')",
+             (10,5,'',1,''),(20,6,'',1,''),(30,6,'',1,'')",
             [],
         )
         .unwrap();
@@ -8713,6 +9411,17 @@ mod tests {
             [],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO effect_events(session_id,\"offset\",time,source,target,skill,source_owner,target_owner,stream) VALUES
+             (1,5,1796577470.0,20,10,3568,NULL,NULL,0),
+             (1,6,1796577471.0,10,20,3754,NULL,NULL,0),
+             (1,7,1796577472.0,20,30,1984,NULL,NULL,0),
+             (1,8,1796577473.0,20,20,146,NULL,NULL,0),
+             (1,9,1796577474.0,20,10,4054,NULL,NULL,0),
+             (1,10,1796577475.0,20,10,2932,NULL,NULL,0)",
+            [],
+        )
+        .unwrap();
         let p = players(&db, "/rec", "").unwrap();
         let healer = p.players.iter().find(|x| x.id == 20).unwrap();
         let target = p.players.iter().find(|x| x.id == 10).unwrap();
@@ -8721,6 +9430,30 @@ mod tests {
         let f = focus(&db, "/rec", 20, "").unwrap();
         assert_eq!((f.heal_out, f.heal_hits_out), (1300, 2));
         assert_eq!((f.heal_in, f.heal_hits_in), (500, 1));
+        let sup = |id: u32, out: bool, kind: &str| {
+            f.support_skills
+                .iter()
+                .find(|x| x.id == id && x.outgoing == out && x.kind == kind)
+                .map(|x| (x.hits, x.amount, x.targets))
+        };
+        assert_eq!(sup(4054, true, "лечение"), Some((1, 1000, 1)));
+        assert_eq!(sup(3363, true, "лечение"), Some((1, 300, 1)));
+        assert_eq!(sup(4054, false, "лечение"), Some((1, 500, 1)));
+        assert_eq!(sup(3568, true, "очищение"), Some((1, 0, 1)));
+        assert_eq!(sup(3754, false, "рассеивание"), Some((1, 0, 1)));
+        assert_eq!(sup(1984, true, "бафф"), Some((1, 0, 1)));
+        assert_eq!(sup(146, true, "самоэффект"), Some((1, 0, 1)));
+        assert!(f.support_events.iter().any(|e| e.skill == 3568 && e.kind == "очищение" && e.peer == 10));
+        assert!(f.support_events.iter().any(|e| e.skill == 4054 && e.amount > 0));
+        assert!(f.support_skills.iter().all(|x| x.id != 2932));
+        let j = journal_many(&db, &["/rec".to_string()], "").unwrap();
+        assert!(j.rows.iter().any(|r| r.kind == "лечение" && r.amount > 0));
+        assert!(j.rows.iter().any(|r| r.kind == "очищение"));
+        assert!(j.rows.iter().all(|r| r.skill != 2932));
+        let jp = journal_pairs(&db, &["/rec".to_string()], "", "очищение", 3568).unwrap();
+        assert!(jp.pairs.iter().any(|p| p.actor == 20 && p.target == 10));
+        // Применение лечащего навыка из 139 не задваивает лечение из 602.
+        assert!(f.support_skills.iter().all(|x| !(x.id == 4054 && x.amount == 0)));
         let pm = players_many(&db, &["/rec".to_string()], "").unwrap();
         let healer_m = pm.players.iter().find(|x| x.id == 20).unwrap();
         assert_eq!((healer_m.heal_out, healer_m.heal_in), (1300, 500));
@@ -9283,4 +10016,5 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

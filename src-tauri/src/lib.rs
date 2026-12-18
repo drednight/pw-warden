@@ -656,6 +656,14 @@ fn chat(session: String) -> Result<TableData, String> {
     Ok(TableData { header, rows })
 }
 
+/// Последние сообщения чата из базы (обзор).
+#[tauri::command]
+fn recent_chat(state: tauri::State<DbState>, limit: Option<usize>) -> Result<TableData, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    db.recent_chat(limit.unwrap_or(8))
+}
+
 /// Слить таблицы нескольких записей по первому столбцу (обычно ID).
 ///
 /// Порядок записей задаёт приоритет: первая запись считается самой свежей,
@@ -1416,6 +1424,9 @@ fn live_rpc_db(
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     match cmd {
+        "recent_chat" => rpc_out(db.recent_chat(
+            args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize,
+        )?),
         "gvg_events" => rpc_out(gvg::event_list(db)?),
         "gvg_report" => rpc_out(gvg::build(db, &rpc_req_str(&args, "session")?)?),
         "gvg_report_many" => rpc_out(gvg::build_many(db, &rpc_strings(&args, "sessions")?)?),
@@ -1451,6 +1462,18 @@ fn live_rpc_db(
             &rpc_strings(&args, "sessions")?,
             rpc_req_u32(&args, "id")?,
             &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_journal" => rpc_out(gvg::journal_many(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_journal_pairs" => rpc_out(gvg::journal_pairs(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+            &rpc_req_str(&args, "kind")?,
+            rpc_req_u32(&args, "skill")?,
         )?),
         "gvg_duel" => rpc_out(gvg::duel_many(
             db,
@@ -3232,6 +3255,84 @@ fn merge_parses(
         2.0,
     )?;
 
+    // Эффекты навыков (команда 139): строки всех соединений, по времени.
+    let mut effect_header: Vec<String> = Vec::new();
+    let mut effect_rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rows)) = read_csv(&dir.join("effect_events.csv")) {
+            if effect_header.is_empty() {
+                effect_header = h;
+                effect_header.push("поток".into());
+            }
+            let idx = conn_of(dir);
+            effect_rows.extend(rows.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if !effect_rows.is_empty() {
+        let col = |name: &str| effect_header.iter().position(|x| x == name);
+        let propagate = |rows: &mut Vec<Vec<String>>, id_name: &str, owner_name: &str| {
+            let (Some(ii), Some(oi)) = (col(id_name), col(owner_name)) else {
+                return;
+            };
+            let mut owners: HashMap<String, String> = HashMap::new();
+            for r in rows.iter() {
+                let id = r.get(ii).cloned().unwrap_or_default();
+                let own = r.get(oi).cloned().unwrap_or_default();
+                if !id.is_empty() && !own.is_empty() {
+                    owners.entry(id).or_insert(own);
+                }
+            }
+            for r in rows.iter_mut() {
+                let id = r.get(ii).cloned().unwrap_or_default();
+                if let Some(own) = owners.get(&id) {
+                    if r.get(oi).map(String::as_str).unwrap_or_default().is_empty() {
+                        if let Some(slot) = r.get_mut(oi) {
+                            *slot = own.clone();
+                        }
+                    }
+                }
+            }
+        };
+        propagate(&mut effect_rows, "источник", "источник_владелец");
+        propagate(&mut effect_rows, "цель", "цель_владелец");
+        let key = col("время").unwrap_or(0);
+        effect_rows.sort_by(|a, b| {
+            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if let (Some(ti), Some(si), Some(gi), Some(ki), Some(pi)) =
+            (col("время"), col("источник"), col("цель"), col("навык"), col("поток"))
+        {
+            const TOL: f64 = 2.0;
+            let mut recent: HashMap<(String, String, String), Vec<(f64, String)>> = HashMap::new();
+            effect_rows.retain(|r| {
+                let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                let stream = r.get(pi).cloned().unwrap_or_default();
+                let k = (
+                    r.get(si).cloned().unwrap_or_default(),
+                    r.get(gi).cloned().unwrap_or_default(),
+                    r.get(ki).cloned().unwrap_or_default(),
+                );
+                let entries = recent.entry(k).or_default();
+                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+                let duplicate = entries.iter().any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
+                if duplicate {
+                    return false;
+                }
+                entries.push((t, stream));
+                true
+            });
+        }
+        report.effects = effect_rows.len();
+        write_csv(&dst.join("effect_events.csv"), &effect_header, &effect_rows)?;
+    } else {
+        let _ = std::fs::remove_file(dst.join("effect_events.csv"));
+    }
+
     // Смерти игроков: строки всех соединений, по времени. Повтор из другого
     // потока в пределах 2 с — тот же самый наблюдаемый бой, не складываем.
     let mut death_header: Vec<String> = Vec::new();
@@ -4821,6 +4922,34 @@ fn gvg_focus(
     gvg::focus_many(&db, &sessions, id, &event_period(period, date))
 }
 
+/// Единый журнал ГВГ: урон, лечение, эффекты и смерти одной таблицей.
+#[tauri::command]
+fn gvg_journal(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+    date: Option<String>,
+) -> Result<gvg::GvgJournal, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::journal_many(&db, &sessions, &event_period(period, date))
+}
+
+/// Пары «кто → кого» для строки журнала ГВГ.
+#[tauri::command]
+fn gvg_journal_pairs(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+    date: Option<String>,
+    kind: String,
+    skill: u32,
+) -> Result<gvg::GvgJournalPairs, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::journal_pairs(&db, &sessions, &event_period(period, date), &kind, skill)
+}
+
 /// Сводка по игрокам: урон, полученный урон, машины, убийства/смерти.
 #[tauri::command]
 fn gvg_players(
@@ -6021,7 +6150,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

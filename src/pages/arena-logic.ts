@@ -121,6 +121,127 @@ export function skillKindTag(skill: number, name = ""): string {
   return "";
 }
 
+export type SupportKind = "лечение" | "бафф" | "дебафф";
+
+/** Одно событие поддержки: лечение, бафф или дебафф во времени. */
+export interface ArenaSupportEvent {
+  t: number | null;
+  skill: number;
+  name: string;
+  kind: SupportKind;
+  /** Сумма лечения (у применений из 85 может быть 0). */
+  amount: number;
+}
+
+/** Событие поддержки с игроком и направлением для окна подробностей. */
+export interface ArenaSupportEventDetail extends ArenaSupportEvent {
+  peer: string;
+  outgoing: boolean;
+}
+
+/** Строка поддержки по одному игроку: кому/от кого и сколько. */
+export interface ArenaSupportRow {
+  key: string;
+  name: string;
+  heal: number;
+  buffs: number;
+  debuffs: number;
+  events: ArenaSupportEvent[];
+}
+
+function nearTime(a: number | null, b: number | null): boolean {
+  if (a == null || b == null) return a == null && b == null;
+  return Math.abs(a - b) <= 2;
+}
+
+/**
+ * Поддержка выбранного персонажа: лечение (602/85) и эффекты (139)
+ * в направлении `out` (применил он) или `in` (применили к нему).
+ */
+export function supportRows(m: ArenaMatch, idx: number, direction: "out" | "in"): ArenaSupportRow[] {
+  const rows = new Map<string, ArenaSupportRow>();
+  const add = (peer: number | null, peerName: string, ev: ArenaSupportEvent) => {
+    // В «Поддержка по» не дублируем самого персонажа: это уже в «Поддержка от».
+    if (direction === "in" && peer === idx) return;
+    const key = peer != null ? `p:${peer}` : `id:${peerName}`;
+    const row = rows.get(key) ?? {
+      key,
+      name: peerName || (peer != null ? `#${peer}` : "?"),
+      heal: 0,
+      buffs: 0,
+      debuffs: 0,
+      events: [],
+    };
+    if (ev.kind === "лечение") row.heal += ev.amount;
+    else if (ev.kind === "бафф") row.buffs += 1;
+    else row.debuffs += 1;
+    row.events.push(ev);
+    rows.set(key, row);
+  };
+
+  const healEvents = (m.heal_events ?? []).filter((h) =>
+    direction === "out" ? h.caster === idx : h.target === idx,
+  );
+  for (const h of healEvents) {
+    add(
+      direction === "out" ? h.target : h.caster,
+      direction === "out" ? h.target_name : h.caster_name,
+      { t: h.t, skill: h.skill, name: h.name, kind: "лечение", amount: h.amount },
+    );
+  }
+  // Применения из 85 без парного числового события 602: показываем без суммы.
+  const used = new Set<number>();
+  for (const c of m.heal_casts ?? []) {
+    if (direction === "out" ? c.caster !== idx : c.target !== idx) continue;
+    const dup = healEvents.findIndex(
+      (h, i) => !used.has(i) && h.skill === c.skill && h.target === c.target && nearTime(h.t, c.t),
+    );
+    if (dup >= 0) {
+      used.add(dup);
+      continue;
+    }
+    add(
+      direction === "out" ? c.target : c.caster,
+      direction === "out" ? c.target_name : c.caster_name,
+      { t: c.t, skill: c.skill, name: c.name, kind: "лечение", amount: 0 },
+    );
+  }
+  for (const e of m.effects ?? []) {
+    if (direction === "out" ? e.caster !== idx : e.target !== idx) continue;
+    // Лечение уже учтено из 602/85.
+    if (skillKindTag(e.skill, e.name) === "лечение") continue;
+    const casterSide = e.caster != null ? m.participants[e.caster]?.side ?? 0 : 0;
+    const targetSide = e.target != null ? m.participants[e.target]?.side ?? 0 : 0;
+    const kind: SupportKind = casterSide && targetSide && casterSide !== targetSide ? "дебафф" : "бафф";
+    add(
+      direction === "out" ? e.target : e.caster,
+      direction === "out" ? e.target_name : e.caster_name,
+      { t: e.t, skill: e.skill, name: e.name, kind, amount: 0 },
+    );
+  }
+  for (const row of rows.values()) {
+    row.events.sort((a, b) => (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY));
+  }
+  return [...rows.values()].sort(
+    (a, b) =>
+      b.heal + b.buffs + b.debuffs - (a.heal + a.buffs + a.debuffs) ||
+      a.name.localeCompare(b.name, "ru"),
+  );
+}
+
+/** Все события одного навыка в обе стороны: кто применил/получил и когда. */
+export function supportSkillEvents(m: ArenaMatch, idx: number, skill: number): ArenaSupportEventDetail[] {
+  const collect = (direction: "out" | "in") =>
+    supportRows(m, idx, direction).flatMap((row) =>
+      row.events
+        .filter((e) => e.skill === skill)
+        .map((e) => ({ ...e, peer: row.name, outgoing: direction === "out" })),
+    );
+  return [...collect("out"), ...collect("in")].sort(
+    (a, b) => (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY),
+  );
+}
+
 /** Бой начался вне обычного окна Арены 19:00–23:30 МСК. */
 export function outsideArenaWindow(ts?: number | null): boolean {
   if (!ts) return false;

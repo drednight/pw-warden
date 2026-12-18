@@ -17,15 +17,19 @@ import {
   periodBreakdown,
   skillKindTag,
   sortMatchesNewestFirst,
+  supportRows,
+  supportSkillEvents,
   summonKindName,
   teamSummary,
   uniqueCharacters,
   uniqueTeams,
   weekSummary,
   type ArenaConfig,
+  type ArenaSupportRow,
   type GearKind,
   type PeriodKind,
   type PeriodRange,
+  type SupportKind,
 } from "./arena-logic";
 
 const CONFIG_KEY = "pw-arena-config-v1";
@@ -281,6 +285,96 @@ function hitTableHtml(events: ArenaHit[]): string {
   </table></div>`;
 }
 
+function supportKindHtml(kind: SupportKind): string {
+  const color = kind === "лечение" ? "var(--good)" : kind === "бафф" ? "var(--accent)" : "var(--bad)";
+  return `<span class="skill-tag" style="color:${color}">${kind}</span>`;
+}
+
+function supportSkillsText(row: ArenaSupportRow): string {
+  const by = new Map<number, { skill: number; name: string; count: number; amount: number }>();
+  for (const e of row.events) {
+    const x = by.get(e.skill) ?? { skill: e.skill, name: e.name, count: 0, amount: 0 };
+    x.count += 1;
+    x.amount += e.amount;
+    by.set(e.skill, x);
+  }
+  return [...by.values()]
+    .sort((a, b) => b.amount - a.amount || b.count - a.count || a.name.localeCompare(b.name, "ru"))
+    .slice(0, 6)
+    .map((x) => `<span data-arena-support-skill="${x.skill}" title="Показать, кто и когда применял навык" style="cursor:pointer;text-decoration:underline dotted">${skillIconHtml(x.skill)}${esc(x.name)}${x.amount ? ` ${num(x.amount)}` : ""}${x.count > 1 ? ` ×${x.count}` : ""}</span>`)
+    .join(", ");
+}
+
+function supportHitTableHtml(events: ArenaSupportRow["events"]): string {
+  if (!events.length) {
+    return `<div class="muted arena-hit-empty">Нет записанных событий поддержки.</div>`;
+  }
+  const rows = events
+    .slice()
+    .sort((a, b) => (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY))
+    .map(
+      (e) => `<tr>
+        <td class="num">${fmtClock(e.t)}</td>
+        <td>${skillIconHtml(e.skill)}${esc(e.name)}</td>
+        <td>${supportKindHtml(e.kind)}</td>
+        <td class="num">${e.amount ? num(e.amount) : "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<div class="arena-hit-wrap"><table class="gvg-table arena-table arena-hit-table">
+    <thead><tr><th>Время от начала боя</th><th>Навык</th><th>Тип</th><th>Сумма</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+/** Подробности одного навыка поддержки: время, направление, игрок, тип и сумма. */
+function supportSkillTableHtml(events: ReturnType<typeof supportSkillEvents>): string {
+  if (!events.length) {
+    return `<div class="muted" style="font-size:12px">Событий нет.</div>`;
+  }
+  const rows = events
+    .map(
+      (e) => `<tr>
+        <td class="num">${fmtClock(e.t)}</td>
+        <td>${e.outgoing ? "применил" : "получил"}</td>
+        <td>${esc(e.peer)}</td>
+        <td>${supportKindHtml(e.kind)}</td>
+        <td class="num">${e.amount ? num(e.amount) : "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<div class="arena-hit-wrap"><table class="gvg-table arena-table arena-hit-table">
+    <thead><tr><th>Время от начала боя</th><th>Направление</th><th>Игрок</th><th>Тип</th><th>Сумма</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+function supportTable(title: string, rows: ArenaSupportRow[], direction: "out" | "in"): string {
+  const heal = rows.reduce((s, r) => s + r.heal, 0);
+  const buffs = rows.reduce((s, r) => s + r.buffs, 0);
+  const debuffs = rows.reduce((s, r) => s + r.debuffs, 0);
+  const body = rows.length
+    ? rows
+        .map(
+          (r) => `<tr class="arena-pair" data-arena-support-pair="${direction}:${esc(r.key)}" style="cursor:pointer" title="Нажмите, чтобы увидеть время событий">
+            <td class="nm">${esc(r.name)} <span class="arena-pair-arrow">▸</span></td>
+            <td class="num">${r.heal ? num(r.heal) : "—"}</td>
+            <td class="num">${r.buffs || "—"}</td>
+            <td class="num">${r.debuffs || "—"}</td>
+            <td class="cl">${supportSkillsText(r) || "—"}</td>
+          </tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="5" class="muted">нет записанных событий</td></tr>`;
+  return `<div class="arena-part">
+    <div class="arena-part-hd"><b>${esc(title)}</b> <span class="muted">${heal ? `— лечение ${num(heal)} · ` : "— "}баффы ${buffs} · дебаффы ${debuffs}</span></div>
+    <div class="arena-scroll"><table class="gvg-table arena-table">
+      <thead><tr><th>Игрок</th><th>Лечение</th><th>Баффы</th><th>Дебаффы</th><th>Навыки</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>
+  </div>`;
+}
+
 function damageTable(title: string, rows: DamageRow[], direction: "out" | "in"): string {
   const total = rows.reduce((s, r) => s + r.damage, 0);
   const hits = rows.reduce((s, r) => s + r.hits, 0);
@@ -520,13 +614,17 @@ function selectedDamagePanel(m: ArenaMatch, idx: number): string {
   const hasHeal = healOut.length > 0 || healIn.length > 0;
   const timeline = m.duration > 0 ? ` <span class="muted">· бой 00:00–${fmtClock(m.duration)}</span>` : "";
   const note = p.local
-    ? `<div class="muted arena-matrix-note">Для наблюдателя — детализация из команд 142/144; итоговый урон в верхней таблице из пакета 446 и может немного отличаться (часть автоатак в 142/144 не входит). Нажмите на строку цели/атакующего, чтобы раскрыть время ударов.</div>`
-    : `<div class="muted arena-matrix-note">Нажмите на строку цели/атакующего, чтобы раскрыть время ударов от начала боя.</div>`;
+    ? `<div class="muted arena-matrix-note">Для наблюдателя — детализация из команд 142/144; итоговый урон в верхней таблице из пакета 446 и может немного отличаться (часть автоатак в 142/144 не входит). Нажмите на строку цели/атакующего, чтобы раскрыть время ударов. Бафф/дебафф в таблицах поддержки определяется по стороне цели (союзник или сам — бафф, противник — дебафф), точный статус в трафике не расшифрован.</div>`
+    : `<div class="muted arena-matrix-note">Нажмите на строку цели/атакующего, чтобы раскрыть время ударов. Бафф/дебафф в таблицах поддержки определяется по стороне цели (союзник или сам — бафф, противник — дебафф), точный статус в трафике не расшифрован.</div>`;
   return `<div class="arena-obs" data-arena-player="${idx}">
     <div class="arena-obs-title">Урон выбранного персонажа: <b>${esc(p.name)}</b>${timeline}</div>
     <div class="arena-parts">
       ${damageTable(`${p.name} бил по целям`, out, "out")}
       ${damageTable(`По ${p.name} били`, inc, "in")}
+    </div>
+    <div class="arena-parts arena-detail-parts">
+      ${supportTable(`Поддержка от ${p.name}`, supportRows(m, idx, "out"), "out")}
+      ${supportTable(`Поддержка по ${p.name}`, supportRows(m, idx, "in"), "in")}
     </div>
     ${note}
     ${hasHeal
@@ -829,6 +927,50 @@ function bindArenaClicks(container: HTMLElement, matches: ArenaMatch[]): void {
       tr.innerHTML = `<td colspan="5">${healTimelineHtml(row?.timeline ?? [])}</td>`;
       healPairTr.after(tr);
       healPairTr.classList.add("arena-pair-open");
+      return;
+    }
+    const skillEl = target.closest<HTMLElement>("[data-arena-support-skill]");
+    if (skillEl) {
+      const card = skillEl.closest<HTMLElement>(".arena-match");
+      const playerEl = skillEl.closest<HTMLElement>("[data-arena-player]");
+      if (!card || !playerEl) return;
+      const m = matches[Number(card.dataset.arenaMatch)];
+      const idx = Number(playerEl.dataset.arenaPlayer);
+      if (!m) return;
+      const sid = Number(skillEl.dataset.arenaSupportSkill) || 0;
+      const events = supportSkillEvents(m, idx, sid);
+      const name = events[0]?.name ?? `#${sid}`;
+      openArenaDialog(
+        `${esc(name)} <span class="muted">· событий ${events.length}</span>`,
+        supportSkillTableHtml(events),
+      );
+      return;
+    }
+    const supTr = target.closest<HTMLElement>("[data-arena-support-pair]");
+    if (supTr) {
+      const wrap = supTr.closest<HTMLElement>(".arena-match");
+      const detail = supTr.closest<HTMLElement>("[data-arena-detail]");
+      const playerEl = supTr.closest<HTMLElement>("[data-arena-player]");
+      if (!wrap || !detail || !playerEl) return;
+      const m = matches[Number(wrap.dataset.arenaMatch)];
+      const idx = Number(playerEl.dataset.arenaPlayer);
+      const raw = supTr.dataset.arenaSupportPair || "";
+      const colon = raw.indexOf(":");
+      const direction = raw.slice(0, colon) as "out" | "in";
+      const key = raw.slice(colon + 1);
+      if (!m) return;
+      const next = supTr.nextElementSibling;
+      if (next?.classList.contains("arena-hit-row")) {
+        next.remove();
+        supTr.classList.remove("arena-pair-open");
+        return;
+      }
+      const row = supportRows(m, idx, direction).find((r) => r.key === key);
+      const tr = document.createElement("tr");
+      tr.className = "arena-hit-row";
+      tr.innerHTML = `<td colspan="5">${supportHitTableHtml(row?.events ?? [])}</td>`;
+      supTr.after(tr);
+      supTr.classList.add("arena-pair-open");
       return;
     }
     const pairTr = target.closest<HTMLElement>("[data-arena-pair]");
@@ -1259,7 +1401,8 @@ function exportDetailsHtml(m: ArenaMatch, forPdf: boolean): string {
       const healBlock = healOut.length || healIn.length
         ? `<div class="arena-parts arena-detail-parts">${staticHealTable(`${p.name} лечил цели`, healOut)}${staticHealTable(`Лечили ${p.name}`, healIn)}</div>`
         : "";
-      const inner = `<div class="arena-parts arena-detail-parts">${staticDamageTable(`${p.name} бил по целям`, out)}${staticDamageTable(`По ${p.name} били`, inc)}</div>${healBlock}`;
+      const supportBlock = `<div class="arena-parts arena-detail-parts">${supportTable(`Поддержка от ${p.name}`, supportRows(m, idx, "out"), "out")}${supportTable(`Поддержка по ${p.name}`, supportRows(m, idx, "in"), "in")}</div>`;
+      const inner = `<div class="arena-parts arena-detail-parts">${staticDamageTable(`${p.name} бил по целям`, out)}${staticDamageTable(`По ${p.name} били`, inc)}</div>${healBlock}${supportBlock}`;
       if (forPdf) {
         return `<div class="arena-player-block">
           <div class="arena-player-title"><b>${esc(p.name)}</b>${p.local ? " (вы)" : ""} — нанёс ${num(p.damage_out)}, получил ${num(p.damage_in)}</div>

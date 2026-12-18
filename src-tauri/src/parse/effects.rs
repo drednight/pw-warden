@@ -7,6 +7,13 @@
 
 use super::frame::Pkt;
 
+/// Эффекты-шум: вешаются при каждой атаке и не показываются в разборах.
+pub const NOISE_SKILLS: &[u32] = &[2932]; // «Эффекты навыка 'Проклятие русалки'»
+
+pub fn is_noise(skill: u32) -> bool {
+    NOISE_SKILLS.contains(&skill)
+}
+
 #[derive(Clone, Debug)]
 pub struct SkillEffect {
     pub offset: usize,
@@ -93,33 +100,74 @@ pub fn parse_flags_hex(text: &str) -> [u8; 7] {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reads_skill_effect_139() {
-        let mut s2c = vec![0, 0];
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&139u16.to_le_bytes());
-        payload.extend_from_slice(&0x7b60e130u32.to_le_bytes());
-        payload.extend_from_slice(&0x7b60e130u32.to_le_bytes());
-        payload.extend_from_slice(&3568u32.to_le_bytes());
-        payload.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]);
+    fn packet(payload: &[u8], ts: f64) -> (Vec<u8>, Pkt) {
         let mut body = Vec::new();
         pwcap::protocol::write_cuint(payload.len() as u32, &mut body);
-        body.extend_from_slice(&payload);
+        body.extend_from_slice(payload);
+        let mut s2c = vec![0, 0];
         s2c.extend_from_slice(&body);
-        let pkt = Pkt {
-            offset: 0,
-            opcode: 34,
-            body: 2,
-            len: body.len(),
-            ts: Some(10.0),
-            depth: 1,
-        };
+        (
+            s2c,
+            Pkt {
+                offset: 0,
+                opcode: 34,
+                body: 2,
+                len: body.len(),
+                ts: Some(ts),
+                depth: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn reads_skill_effect_139() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&139u16.to_le_bytes());
+        payload.extend_from_slice(&641456u32.to_le_bytes());
+        payload.extend_from_slice(&933140u32.to_le_bytes());
+        payload.extend_from_slice(&3568u32.to_le_bytes());
+        payload.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]);
+        let (s2c, pkt) = packet(&payload, 100.0);
+        let out = extract(&s2c, &[pkt]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source, 641456);
+        assert_eq!(out[0].target, 933140);
+        assert_eq!(out[0].skill, 3568);
+        assert_eq!(out[0].time, Some(100.0));
+        assert_eq!(flags_hex(&out[0].flags), "01000000000000");
+        assert_eq!(parse_flags_hex("01000000000000"), out[0].flags);
+
+        // Другая команда и цель-заглушка отбрасываются.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&602u16.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&3568u32.to_le_bytes());
+        payload.extend_from_slice(&[0; 7]);
+        let (s2c, pkt) = packet(&payload, 101.0);
+        assert!(extract(&s2c, &[pkt]).is_empty());
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&139u16.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        payload.extend_from_slice(&3568u32.to_le_bytes());
+        payload.extend_from_slice(&[0; 7]);
+        let (s2c, pkt) = packet(&payload, 102.0);
+        assert!(extract(&s2c, &[pkt]).is_empty());
+    }
+
+    #[test]
+    fn passive_source_falls_back_to_target_and_noise_is_known() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&139u16.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0x7b60e130u32.to_le_bytes());
+        payload.extend_from_slice(&3568u32.to_le_bytes());
+        payload.extend_from_slice(&[0; 7]);
+        let (s2c, pkt) = packet(&payload, 10.0);
         let out = extract(&s2c, &[pkt]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].source, 0x7b60e130);
-        assert_eq!(out[0].target, 0x7b60e130);
-        assert_eq!(out[0].skill, 3568);
-        assert_eq!(flags_hex(&out[0].flags), "01000000000000");
-        assert_eq!(parse_flags_hex("01000000000000"), out[0].flags);
+        assert!(is_noise(2932));
     }
 }

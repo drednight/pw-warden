@@ -155,6 +155,33 @@ export interface FocusSkill {
   script_hits?: number;
 }
 
+/** Лечение или положительный навык в фокусе ГВГ. */
+export interface FocusSupportSkill {
+  id: number;
+  name: string;
+  /** лечение / очищение / рассеивание / контроль / бафф. */
+  kind: string;
+  /** true — применил выбранный игрок, false — применили к нему. */
+  outgoing: boolean;
+  hits: number;
+  /** Сумма лечения (только для kind = «лечение»). */
+  amount: number;
+  targets: number;
+}
+
+/** Событие поддержки: когда, каким навыком, на кого и сколько. */
+export interface FocusSupportEvent {
+  /** Секунды от начала записи. */
+  t: number;
+  skill: number;
+  name: string;
+  kind: string;
+  outgoing: boolean;
+  peer: number;
+  peer_name: string;
+  amount: number;
+}
+
 /** Точка графика урона по времени. */
 export interface FocusPoint {
   t: number;
@@ -237,14 +264,71 @@ export interface GvgFocus {
   outgoing: FocusPeer[];
   incoming_skills: FocusSkill[];
   outgoing_skills: FocusSkill[];
+  /** Лечение и положительные навыки по навыкам (602 + 139). */
+  support_skills?: FocusSupportSkill[];
+  /** События поддержки: время, навык, цель и сумма. */
+  support_events?: FocusSupportEvent[];
   timeline: FocusPoint[];
   players: FocusPeer[];
   periods: string[];
   note: string;
 }
 
-/** Кандидат при поиске персонажа для ассиста. */
-export interface GvgAssistCandidate {
+/** 30-секундная корзина журнала ГВГ. */
+export interface GvgJournalBucket {
+  /** Секунды от начала записи. */
+  t: number;
+  hits: number;
+  amount: number;
+}
+
+/** Строка журнала: тип события и навык. */
+export interface GvgJournalRow {
+  /** урон / лечение / очищение / рассеивание / контроль / бафф / самоэффект / смерть. */
+  kind: string;
+  skill: number;
+  skill_name: string;
+  /** Сколько разных игроков применили и сколько целей затронуто. */
+  actors: number;
+  targets: number;
+  hits: number;
+  amount: number;
+  /** Секунды от начала записи. */
+  first: number;
+  last: number;
+  buckets: GvgJournalBucket[];
+}
+
+/** Пара «кто → кого» в подробностях одного навыка. */
+export interface GvgJournalPair {
+  actor: number;
+  actor_name: string;
+  target: number;
+  target_name: string;
+  hits: number;
+  amount: number;
+  first: number;
+  last: number;
+}
+
+/** Подробности одного навыка журнала. */
+export interface GvgJournalPairs {
+  kind: string;
+  skill: number;
+  skill_name: string;
+  pairs: GvgJournalPair[];
+  note: string;
+}
+
+/** Единый журнал ГВГ: все события одной таблицей. */
+export interface GvgJournal {
+  rows: GvgJournalRow[];
+  kinds: string[];
+  periods: string[];
+  note: string;
+}
+
+/** Кандидат при поиске персонажа для ассиста. */export interface GvgAssistCandidate {
   id: number;
   nick: string;
   class: string;
@@ -403,6 +487,7 @@ export interface ArenaSupportCast {
   kind: string;
 }
 
+/** Эффект навыка на цели (команда 139): очищение, рассеивание, бафф/дебафф. */
 export interface ArenaEffectEvent {
   t: number | null;
   caster: number | null;

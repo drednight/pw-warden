@@ -11,6 +11,8 @@ import {
   outsideArenaWindow,
   skillKindTag,
   sortMatchesNewestFirst,
+  supportRows,
+  supportSkillEvents,
   summonKindName,
   teamSide,
   teamSummary,
@@ -69,6 +71,44 @@ describe("arena-logic: шмот и недели", () => {
     expect(summonKindName({ ...base, skills: [{ skill: 3278, name: "Бог пустоты", damage: 50, hits: 1 }] })).toContain("Бог пустоты");
     expect(summonKindName({ ...base, skills: [{ skill: 8645, name: "Пань Гу·Заросли", damage: 50, hits: 1 }] })).toContain("Растения");
     expect(summonKindName({ ...base, skills: [{ skill: 0, name: "авто", damage: 50, hits: 1 }] })).toBe("Призыв #1");
+  });
+
+  it("собирает поддержку: лечение и эффекты по направлениям", () => {
+    const m = match({
+      participants: [player(1, "Я"), player(1, "Союзник"), player(2, "Враг")],
+      heal_events: [
+        { t: 10, caster: 0, caster_name: "Я", target: 1, target_name: "Союзник", skill: 4054, name: "Великий целительный свет", amount: 5000 },
+      ],
+      heal_casts: [
+        { t: 10.5, caster: 0, caster_name: "Я", target: 1, target_name: "Союзник", skill: 4054, name: "Великий целительный свет" },
+        { t: 20, caster: 0, caster_name: "Я", target: 1, target_name: "Союзник", skill: 4052, name: "Исцеляющий свет" },
+      ],
+      effects: [
+        { t: 11, caster: 0, caster_name: "Я", target: 1, target_name: "Союзник", skill: 3568, name: "Великое рассеивание", kind: "", duration: 0, flags: "" },
+        { t: 13, caster: 2, caster_name: "Враг", target: 0, target_name: "Я", skill: 1826, name: "Колдовство", kind: "", duration: 0, flags: "" },
+        { t: 14, caster: 0, caster_name: "Я", target: 2, target_name: "Враг", skill: 3754, name: "Великое изгнание", kind: "", duration: 0, flags: "" },
+        { t: 15, caster: 0, caster_name: "Я", target: 0, target_name: "Я", skill: 3568, name: "Великое рассеивание", kind: "", duration: 0, flags: "" },
+      ],
+    });
+    const out = supportRows(m, 0, "out");
+    const ally = out.find((r) => r.name === "Союзник")!;
+    expect(ally.heal).toBe(5000);
+    expect(ally.buffs).toBe(1);
+    // Событие 602 + неприменённый 85 + эффект; парное применение 85 не задваивается.
+    expect(ally.events.length).toBe(3);
+    const enemy = out.find((r) => r.name === "Враг")!;
+    expect(enemy.debuffs).toBe(1);
+    const inc = supportRows(m, 0, "in");
+    expect(inc.find((r) => r.name === "Враг")!.debuffs).toBe(1);
+    // Себя в «Поддержка по» не дублируем.
+    expect(inc.some((r) => r.name === "Я")).toBe(false);
+    const evs = supportSkillEvents(m, 0, 3568);
+    expect(evs.every((e) => e.outgoing)).toBe(true);
+    expect(evs.map((e) => e.peer)).toContain("Союзник");
+    const incEv = supportSkillEvents(m, 0, 1826);
+    expect(incEv).toHaveLength(1);
+    expect(incEv[0]).toMatchObject({ outgoing: false, peer: "Враг" });
+    expect(supportRows(m, 1, "out").length).toBe(0);
   });
 
   it("неделя наград считается со среды", () => {

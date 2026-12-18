@@ -884,6 +884,9 @@ fn analyze_stream(
 
     let mut effect_events: Vec<ArenaEffectEvent> = Vec::new();
     for e in effects::extract(&buf, &packets) {
+        if effects::is_noise(e.skill) {
+            continue;
+        }
         let caster = entity_part(e.source);
         let target = entity_part(e.target);
         let caster_name = caster

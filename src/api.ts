@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgJournal, GvgJournalPairs, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -195,6 +195,13 @@ export async function tableMany(sessions: string[], name: string): Promise<Table
 
 export async function chat(session: string): Promise<TableData> {
   return inTauri() ? invoke<TableData>("chat", { session }) : DEMO_CHAT;
+}
+
+/** Последние сообщения чата из базы (обзор). */
+export async function recentChat(limit = 8): Promise<TableData> {
+  if (liveBridge()) return liveRpc<TableData>("recent_chat", { limit });
+  if (!inTauri()) return DEMO_CHAT;
+  return invoke<TableData>("recent_chat", { limit });
 }
 
 /** Чат, слитый из нескольких записей, с колонкой «Запись». */
@@ -546,6 +553,30 @@ export async function gvgEffects(
   const args = { sessions, id, period: period ?? null, date: date ?? null };
   if (liveBridge()) return liveRpc<GvgEffects>("gvg_effects", args);
   return invoke<GvgEffects>("gvg_effects", args);
+}
+
+/** Единый журнал ГВГ: урон, лечение, эффекты и смерти одной таблицей. */
+export async function gvgJournal(
+  sessions: string[],
+  period?: string,
+  date?: string,
+): Promise<GvgJournal> {
+  if (liveBridge()) return liveRpc<GvgJournal>("gvg_journal", { sessions, period: period ?? null, date: date ?? null });
+  if (!inTauri()) return { rows: [], kinds: [], periods: [], note: "журнал доступен только в приложении PW Warden" };
+  return invoke<GvgJournal>("gvg_journal", { sessions, period: period ?? null, date: date ?? null });
+}
+
+/** Пары «кто → кого» для строки журнала ГВГ. */
+export async function gvgJournalPairs(
+  sessions: string[],
+  kind: string,
+  skill: number,
+  period?: string,
+  date?: string,
+): Promise<GvgJournalPairs> {
+  if (liveBridge()) return liveRpc<GvgJournalPairs>("gvg_journal_pairs", { sessions, kind, skill, period: period ?? null, date: date ?? null });
+  if (!inTauri()) return { kind, skill, skill_name: "", pairs: [], note: "только в приложении PW Warden" };
+  return invoke<GvgJournalPairs>("gvg_journal_pairs", { sessions, kind, skill, period: period ?? null, date: date ?? null });
 }
 
 /** Выгрузить разбор фокуса ГВГ в CSV + Markdown. */

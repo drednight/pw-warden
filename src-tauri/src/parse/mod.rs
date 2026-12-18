@@ -781,8 +781,8 @@ pub fn summary(report: &ParseReport) -> String {
         report.s2c.lost,
         report.c2s.percent()
     ) + &format!(
-        "; ударов {}; точек позиции {}; обновлений строений {}",
-        report.damage, report.positions, report.structures
+        "; ударов {}; эффектов {}; точек позиции {}; обновлений строений {}",
+        report.damage, report.effects, report.positions, report.structures
     )
 }
 
