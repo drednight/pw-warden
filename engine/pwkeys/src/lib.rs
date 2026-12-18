@@ -7,12 +7,12 @@
 //! где `crand` — первые 16 байт расшифрованного клиентского потока после
 //! рукопожатия (начало `02 12 10`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
 use pwcap::crypto::Rc4;
-use pwcap::net::{parse_frame, ConnKey};
+use pwcap::net::{parse_frame, ConnKey, Segment};
 use pwcap::stream::Reassembler;
 
 pub struct DerivedKey {
@@ -155,6 +155,134 @@ struct Session {
     s2c: Reassembler,
     cli: Vec<u8>,
     srv: Vec<u8>,
+}
+
+/// Инкрементальный вывод ключей из живого потока сегментов.
+///
+/// В отличие от `derive`, не перечитывает pcap: держит состояние TCP-сборки
+/// и отдаёт ключи сразу, как только в записываемом трафике появилось
+/// рукопожатие (или новая сессия после перезахода). Используется живой
+/// расшифровкой во время записи.
+pub struct LiveDeriver {
+    sessions: HashMap<([u8; 4], u16, [u8; 4], u16), Session>,
+    /// Для каких соединений уже выведен собственный ключ.
+    own_derived: HashSet<([u8; 4], u16, [u8; 4], u16)>,
+    derived: Vec<(f64, [u8; 16], [u8; 16], String)>,
+    emitted: HashMap<String, ([u8; 16], [u8; 16])>,
+}
+
+impl Default for LiveDeriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveDeriver {
+    pub fn new() -> Self {
+        LiveDeriver {
+            sessions: HashMap::new(),
+            own_derived: HashSet::new(),
+            derived: Vec::new(),
+            emitted: HashMap::new(),
+        }
+    }
+
+    /// Принять один TCP-сегмент; вернуть новые/изменившиеся ключи соединений.
+    pub fn feed(&mut self, seg: &Segment) -> Vec<DerivedKey> {
+        let to_server = seg.dport == 29000;
+        if !to_server && seg.sport != 29000 {
+            return Vec::new();
+        }
+        let conn = if to_server {
+            ConnKey {
+                server_ip: seg.dst,
+                server_port: seg.dport,
+                client_ip: seg.src,
+                client_port: seg.sport,
+            }
+        } else {
+            ConnKey {
+                server_ip: seg.src,
+                server_port: seg.sport,
+                client_ip: seg.dst,
+                client_port: seg.dport,
+            }
+        };
+        let key = (
+            conn.server_ip,
+            conn.server_port,
+            conn.client_ip,
+            conn.client_port,
+        );
+        // Тот же клиентский порт после нового SYN — это новое соединение.
+        if let Some(old) = self.sessions.get(&key) {
+            let new_syn = to_server && seg.flags & pwcap::net::SYN != 0 && seg.flags & pwcap::net::ACK == 0;
+            if new_syn && !old.c2s.same_connection_syn(seg.seq) {
+                self.sessions.remove(&key);
+                self.own_derived.remove(&key);
+            }
+        }
+        let is_new = !self.sessions.contains_key(&key);
+        let s = self.sessions.entry(key).or_insert_with(|| Session {
+            conn,
+            first_ts: seg.ts,
+            c2s: Reassembler::new(),
+            s2c: Reassembler::new(),
+            cli: Vec::new(),
+            srv: Vec::new(),
+        });
+        let (out, _) = if to_server {
+            s.c2s
+                .add(seg.seq, &seg.payload, seg.flags & pwcap::net::SYN != 0)
+        } else {
+            s.s2c
+                .add(seg.seq, &seg.payload, seg.flags & pwcap::net::SYN != 0)
+        };
+        if to_server {
+            extend_capped(&mut s.cli, &out);
+        } else {
+            extend_capped(&mut s.srv, &out);
+        }
+        let mut changed = false;
+        if !self.own_derived.contains(&key) {
+            if let Some((kc, ks, ident)) = derive_one(&s.cli, &s.srv) {
+                self.own_derived.insert(key);
+                let first_ts = s.first_ts;
+                self.derived.push((first_ts, kc, ks, ident));
+                self.derived.sort_by(|a, b| a.0.total_cmp(&b.0));
+                changed = true;
+            }
+        }
+        if !changed && !is_new {
+            return Vec::new();
+        }
+        let mut out_keys = Vec::new();
+        for sess in self.sessions.values() {
+            let pick = self
+                .derived
+                .iter()
+                .rev()
+                .find(|(t, _, _, _)| *t <= sess.first_ts + 0.001)
+                .or_else(|| self.derived.first());
+            let Some((_, kc, ks, ident)) = pick else {
+                continue;
+            };
+            let conn_str = conn_str(&sess.conn);
+            if let Some((ekc, eks)) = self.emitted.get(&conn_str) {
+                if ekc == kc && eks == ks {
+                    continue;
+                }
+            }
+            self.emitted.insert(conn_str.clone(), (*kc, *ks));
+            out_keys.push(DerivedKey {
+                conn: conn_str,
+                kc: *kc,
+                ks: *ks,
+                ident: ident.clone(),
+            });
+        }
+        out_keys
+    }
 }
 
 /// Для вывода ключей достаточно начала потока (рукопожатие и первый

@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -509,6 +509,45 @@ export async function gvgFocus(
   return invoke<GvgFocus>("gvg_focus", { sessions, id, period: period ?? null, date: date ?? null });
 }
 
+/** Подробный разбор лечения и поддержки ГВГ. */
+export async function gvgHeal(
+  sessions: string[],
+  period?: string,
+  date?: string,
+): Promise<GvgHealReport> {
+  if (liveBridge()) return liveRpc<GvgHealReport>("gvg_heal", { sessions, period: period ?? null, date: date ?? null });
+  if (!inTauri()) {
+    return {
+      session: sessions.join(" | "),
+      period: period ?? "",
+      note: "разбор лечения доступен только в приложении PW Warden",
+      periods: [],
+      total_heal: 0,
+      total_events: 0,
+      total_casts: 0,
+      total_effects: 0,
+      players: [],
+      pairs: [],
+    };
+  }
+  return invoke<GvgHealReport>("gvg_heal", { sessions, period: period ?? null, date: date ?? null });
+}
+
+/** События эффектов на персонаже для таймлайна бафов/дебафов. */
+export async function gvgEffects(
+  sessions: string[],
+  id: number,
+  period?: string,
+  date?: string,
+): Promise<GvgEffects> {
+  if (!inTauri() && !liveBridge()) {
+    return { id, nick: "", class: "", guild: "", base: 0, span: 0, events: [], note: "только в приложении PW Warden" };
+  }
+  const args = { sessions, id, period: period ?? null, date: date ?? null };
+  if (liveBridge()) return liveRpc<GvgEffects>("gvg_effects", args);
+  return invoke<GvgEffects>("gvg_effects", args);
+}
+
 /** Выгрузить разбор фокуса ГВГ в CSV + Markdown. */
 export async function gvgFocusExport(
   sessions: string[],
@@ -924,11 +963,13 @@ export interface CaptureStatus {
   handshakes: number;
   /** Сколько ключей выведено из pcap. */
   keys: number;
+  /** Сколько пакетов уже расшифровано в файлы во время записи. */
+  decoded_packets?: number;
 }
 
 /** Текущее состояние записи. */
 export async function captureStatus(): Promise<CaptureStatus> {
-  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, skipped: 0, seconds: 0, handshakes: 0, keys: 0 };
+  if (!inTauri()) return { running: false, pcap: "", packets: 0, bytes: 0, skipped: 0, seconds: 0, handshakes: 0, keys: 0, decoded_packets: 0 };
   return invoke<CaptureStatus>("capture_status");
 }
 

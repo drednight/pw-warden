@@ -113,6 +113,68 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
     out
 }
 
+/// Урон, который сервер присылает «скриптом» отдельной командой 603.
+///
+/// Формат payload совпадает с 602: `источник WID`, `цель WID`, `значение`,
+/// `0`, `навык`. Значение — нанесённый урон (DoT/скриптовые удары, машины,
+/// башни и т.п.). Такие удары не приходят маркерами 0x78/0x8f и раньше
+/// терялись; помечаем их `packet = 603`.
+pub fn extract_script(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
+    let mut out = Vec::new();
+    for p in packets {
+        if p.opcode != 34 || p.len < 6 {
+            continue;
+        }
+        let Some(body) = s2c.get(p.body..p.body + p.len) else {
+            continue;
+        };
+        let Some((plen, pos)) = pwcap::protocol::read_cuint(body, 0) else {
+            continue;
+        };
+        let plen = plen as usize;
+        if plen < 22 || pos.checked_add(plen).map_or(true, |end| end > body.len()) {
+            continue;
+        }
+        let payload = &body[pos..pos + plen];
+        let cmd = u16::from_le_bytes([payload[0], payload[1]]);
+        if cmd != 603 {
+            continue;
+        }
+        let source = read_u32(payload, 2);
+        let target = read_u32(payload, 6);
+        let amount = read_u32(payload, 10);
+        let skill = read_u32(payload, 18);
+        if source == 0 || source == u32::MAX || target == 0 || target == u32::MAX || amount == 0 {
+            continue;
+        }
+        out.push(Hit {
+            offset: p.offset,
+            time: p.ts,
+            attacker: Some(source & 0x7FFF_FFFF),
+            target,
+            packet_target: target,
+            skill,
+            damage: amount,
+            flag: 0,
+            extra: 0,
+            variant: 0,
+            direction: 2,
+            packet: 603,
+            owner: None,
+        });
+    }
+    out.sort_by_key(|h| h.offset);
+    out
+}
+
+/// Все удары потока: обычные маркеры 0x78/0x8f и скриптовые 603.
+pub fn extract_all(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
+    let mut out = extract(s2c, packets);
+    out.extend(extract_script(s2c, packets));
+    out.sort_by_key(|h| h.offset);
+    out
+}
+
 fn cmd34_payload<'a>(body: &'a [u8]) -> Option<(u16, &'a [u8])> {
     let (plen, pos) = pwcap::protocol::read_cuint(body, 0)?;
     let plen = plen as usize;
@@ -220,6 +282,37 @@ mod tests {
                 depth: 1,
             },
         )
+    }
+
+    #[test]
+    fn script_damage_603() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&603u16.to_le_bytes());
+        payload.extend_from_slice(&0x27f00001u32.to_le_bytes());
+        payload.extend_from_slice(&0x7c000002u32.to_le_bytes());
+        payload.extend_from_slice(&1500u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&3731u32.to_le_bytes());
+        let mut body = Vec::new();
+        pwcap::protocol::write_cuint(payload.len() as u32, &mut body);
+        body.extend_from_slice(&payload);
+        let mut s2c = vec![0, 0];
+        s2c.extend_from_slice(&body);
+        let pkt = Pkt {
+            offset: 0,
+            opcode: 34,
+            body: 2,
+            len: body.len(),
+            ts: Some(3.5),
+            depth: 1,
+        };
+        let hits = extract_all(&s2c, &[pkt]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].packet, 603);
+        assert_eq!(hits[0].attacker, Some(0x27f00001));
+        assert_eq!(hits[0].target, 0x7c000002);
+        assert_eq!(hits[0].skill, 3731);
+        assert_eq!(hits[0].damage, 1500);
     }
 
     #[test]

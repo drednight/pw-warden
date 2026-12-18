@@ -1,4 +1,4 @@
-//! Числовые эффекты навыков из команды 602 (`ProcessGameData`).
+﻿//! Числовые эффекты навыков из команды 602 (`ProcessGameData`).
 //!
 //! Внутри пакета 34 лежит `single_data`: `[cuint размер][u16le cmd][поля]`.
 //! Для cmd 602 поля: `источник WID: u32`, `цель WID: u32`, `значение: u32`,
@@ -7,6 +7,7 @@
 //! Команда общая для разных эффектов, поэтому оставляем только навыки лечения.
 
 use super::frame::Pkt;
+use super::meta;
 
 #[derive(Clone, Debug)]
 pub struct HealEvent {
@@ -19,8 +20,12 @@ pub struct HealEvent {
 }
 
 /// Навыки, у которых значение команды 602 является лечением/восстановлением ЖС.
+///
+/// Базовый список подтверждён на записях; дополнительно учитываются навыки,
+/// у которых описание клиента (`skill_meta.json`) говорит о восстановлении HP.
 pub fn is_heal_skill(skill: u32) -> bool {
-    matches!(
+    meta::is_heal(skill)
+        || matches!(
         skill,
         15 | 16 | 44 | 113 | 114 | 115 | 116 | 122 | 192 | 231 | 258 | 307 | 329 | 330 | 366
             | 370 | 462 | 463 | 542 | 543 | 544 | 545 | 546 | 547 | 552 | 553 | 554 | 555 | 568
@@ -61,12 +66,16 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<HealEvent> {
         if cmd != 602 {
             continue;
         }
-        let source = u32_at(payload, 2);
+        let mut source = u32_at(payload, 2);
         let target = u32_at(payload, 6);
         let amount = u32_at(payload, 10);
         let skill = u32_at(payload, 18);
-        if amount == 0 || !is_heal_skill(skill) || target == u32::MAX {
+        if amount == 0 || !is_heal_skill(skill) || target == u32::MAX || target == 0 {
             continue;
+        }
+        // Пассивное срабатывание/самолечение: сервер может не указывать источник.
+        if source == 0 || source == u32::MAX {
+            source = target;
         }
         out.push(HealEvent {
             offset: p.offset,

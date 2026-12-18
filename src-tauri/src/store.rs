@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 20;
@@ -44,7 +44,7 @@ pub struct NewInfoRows {
 }
 
 fn ingest_version() -> String {
-    format!("{} / store 4", crate::parse::PARSER_VERSION)
+    format!("{} / store 5", crate::parse::PARSER_VERSION)
 }
 
 fn now_iso() -> String {    // Для БД достаточно Unix-времени строкой; форматирование — задача UI.
@@ -256,6 +256,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
     if version < 17 {
         // Таблица heal_events создаётся идемпотентно в основной схеме.
         version = 17;
+    }
+    if version < 18 {
+        // Таблицы skill_casts и effect_events создаются идемпотентно в основной схеме.
+        version = 18;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -640,6 +644,34 @@ impl Db {
                     stream INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS heal_events_session ON heal_events(session_id, time);
+                 CREATE TABLE IF NOT EXISTS skill_casts (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL DEFAULT 0,
+                    time REAL,
+                    source INTEGER NOT NULL DEFAULT 0,
+                    target INTEGER NOT NULL DEFAULT 0,
+                    skill INTEGER NOT NULL DEFAULT 0,
+                    source_owner INTEGER,
+                    target_owner INTEGER,
+                    stream INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS skill_casts_session ON skill_casts(session_id, time);
+                 CREATE TABLE IF NOT EXISTS effect_events (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL DEFAULT 0,
+                    time REAL,
+                    source INTEGER NOT NULL DEFAULT 0,
+                    target INTEGER NOT NULL DEFAULT 0,
+                    skill INTEGER NOT NULL DEFAULT 0,
+                    flags TEXT NOT NULL DEFAULT '',
+                    source_owner INTEGER,
+                    target_owner INTEGER,
+                    stream INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS effect_events_session ON effect_events(session_id, time);
+                 CREATE INDEX IF NOT EXISTS effect_events_target ON effect_events(session_id, target, time);
                  CREATE TABLE IF NOT EXISTS positions (
                     id INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -916,6 +948,8 @@ impl Db {
                  DELETE FROM diplomacy;
                  DELETE FROM damage_hits;
                  DELETE FROM heal_events;
+                 DELETE FROM skill_casts;
+                 DELETE FROM effect_events;
                  DELETE FROM deaths;
                  DELETE FROM positions;
                  DELETE FROM structures;
@@ -1313,6 +1347,8 @@ impl Db {
             "diplomacy",
             "damage_hits",
             "heal_events",
+            "skill_casts",
+            "effect_events",
             "deaths",
             "positions",
             "structures",
@@ -1643,6 +1679,70 @@ impl Db {
                     cell(r, c_tgt).parse::<i64>().unwrap_or(0),
                     cell(r, c_skill).parse::<i64>().unwrap_or(0),
                     cell(r, c_amount).parse::<i64>().unwrap_or(0),
+                    cell(r, c_sown).parse::<i64>().ok(),
+                    cell(r, c_town).parse::<i64>().ok(),
+                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("skill_casts.csv")) {
+            let c_off = col(&h, "смещение");
+            let c_time = col(&h, "время");
+            let c_src = col(&h, "источник");
+            let c_tgt = col(&h, "цель");
+            let c_skill = col(&h, "навык");
+            let c_sown = col(&h, "источник_владелец");
+            let c_town = col(&h, "цель_владелец");
+            let c_stream = col(&h, "поток");
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO skill_casts(session_id,offset,time,source,target,skill,source_owner,target_owner,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                stmt.execute(params![
+                    sid,
+                    cell(r, c_off).parse::<i64>().unwrap_or(0),
+                    cell(r, c_time).parse::<f64>().ok(),
+                    cell(r, c_src).parse::<i64>().unwrap_or(0),
+                    cell(r, c_tgt).parse::<i64>().unwrap_or(0),
+                    cell(r, c_skill).parse::<i64>().unwrap_or(0),
+                    cell(r, c_sown).parse::<i64>().ok(),
+                    cell(r, c_town).parse::<i64>().ok(),
+                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("effect_events.csv")) {
+            let c_off = col(&h, "смещение");
+            let c_time = col(&h, "время");
+            let c_src = col(&h, "источник");
+            let c_tgt = col(&h, "цель");
+            let c_skill = col(&h, "навык");
+            let c_flags = col(&h, "флаги");
+            let c_sown = col(&h, "источник_владелец");
+            let c_town = col(&h, "цель_владелец");
+            let c_stream = col(&h, "поток");
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO effect_events(session_id,offset,time,source,target,skill,flags,source_owner,target_owner,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in &rows {
+                stmt.execute(params![
+                    sid,
+                    cell(r, c_off).parse::<i64>().unwrap_or(0),
+                    cell(r, c_time).parse::<f64>().ok(),
+                    cell(r, c_src).parse::<i64>().unwrap_or(0),
+                    cell(r, c_tgt).parse::<i64>().unwrap_or(0),
+                    cell(r, c_skill).parse::<i64>().unwrap_or(0),
+                    text(r, c_flags),
                     cell(r, c_sown).parse::<i64>().ok(),
                     cell(r, c_town).parse::<i64>().ok(),
                     cell(r, c_stream).parse::<i64>().unwrap_or(0)

@@ -17,7 +17,7 @@ export function renderCapture(): PageResult {
               <input id="cap-dir" style="flex:1" placeholder="стандартная папка проекта" />
               <button class="btn" id="cap-pick">Выбрать папку…</button>
             </div>
-            <div class="muted" style="font-size:11px">Старт записи создаёт внутри папку с датой и временем по МСК.</div>
+            <div class="muted" style="font-size:11px">Старт записи создаёт внутри папку с датой и временем по МСК. Расшифровка идёт сразу во время записи: потоки пишутся в <code>расшифровка\\</code>, а завершённые бои Арены видны на странице «Арена» (автообновление каждые 3 с).</div>
           </div>
           <div class="field"><label>Сетевой адаптер</label>
             <select id="cap-adapter"><option value="">Все адаптеры</option></select>
@@ -60,7 +60,8 @@ export function renderCapture(): PageResult {
           const keysText = root.querySelector<HTMLElement>("#cap-keys");
           if (st.running) {
             const skipped = st.skipped > 0 ? ` · отфильтровано ${st.skipped}` : "";
-            statusEl.textContent = `● запись: ${st.packets} пакетов · ${(st.bytes / 1024 / 1024).toFixed(1)} МБ · ${Math.floor(st.seconds)} с${skipped}`;
+            const live = st.decoded_packets != null ? ` · расшифровка live: ${st.decoded_packets} пакетов` : "";
+            statusEl.textContent = `● запись: ${st.packets} пакетов · ${(st.bytes / 1024 / 1024).toFixed(1)} МБ · ${Math.floor(st.seconds)} с${skipped}${live}`;
             statusEl.className = "ok-text";
           } else {
             statusEl.textContent = "запись не идёт";
@@ -127,6 +128,7 @@ export function renderCapture(): PageResult {
         try {
           const file = await startCapture(dir, sel.value ? [sel.value] : []);
           log("запись начата: " + file);
+          log("расшифровка идёт во время записи: потоки пишутся в расшифровка\\, Арена обновляется автоматически");
           startPoll();
         } catch (e) {
           log(String(e));

@@ -151,6 +151,8 @@ export interface FocusSkill {
   hits: number;
   damage: number;
   share: number;
+  /** Сколько ударов пришло скриптовой командой 603. */
+  script_hits?: number;
 }
 
 /** Точка графика урона по времени. */
@@ -193,6 +195,7 @@ export interface PlayerSummary {
   guild: string;
   damage_out: number;
   damage_in: number;
+  script_damage?: number;
   heal_out: number;
   heal_in: number;
   kills: number;
@@ -216,6 +219,10 @@ export interface GvgFocus {
   period?: string;
   total_in: number;
   total_out: number;
+  script_in?: number;
+  script_out?: number;
+  script_hits_in?: number;
+  script_hits_out?: number;
   heal_out?: number;
   heal_in?: number;
   heal_hits_out?: number;
@@ -303,6 +310,8 @@ export interface ArenaHit {
   skill: number;
   name: string;
   damage: number;
+  /** Удар из скриптовой команды 603. */
+  script?: boolean;
 }
 
 export interface ArenaDeath {
@@ -327,6 +336,7 @@ export interface ArenaSkillDamage {
   name: string;
   damage: number;
   hits: number;
+  script_hits?: number;
 }
 
 export interface ArenaObserverDamage {
@@ -382,6 +392,30 @@ export interface ArenaSummonCast {
   kind: string;
 }
 
+export interface ArenaSupportCast {
+  t: number | null;
+  caster: number | null;
+  caster_name: string;
+  target: number | null;
+  target_name: string;
+  skill: number;
+  name: string;
+  kind: string;
+}
+
+export interface ArenaEffectEvent {
+  t: number | null;
+  caster: number | null;
+  caster_name: string;
+  target: number | null;
+  target_name: string;
+  skill: number;
+  name: string;
+  kind: string;
+  duration: number;
+  flags: string;
+}
+
 export interface ArenaMatch {
   session: string;
   session_path: string;
@@ -402,7 +436,11 @@ export interface ArenaMatch {
   summon_damage: ArenaSummonDamage[];
   heal_casts: ArenaHealCast[];
   heal_events: ArenaHealEvent[];
+  support_casts?: ArenaSupportCast[];
+  effects?: ArenaEffectEvent[];
   summon_casts: ArenaSummonCast[];
+  script_damage?: number;
+  script_hits?: number;
   hits: number;
   local_out: number | null;
   local_in: number | null;
@@ -841,4 +879,89 @@ export interface GvgEventRef {
   sessions: string[];
   sessions_names: string[];
   deaths: number;
+}
+
+/** Событие эффекта навыка на персонаже (команда 139). */
+export interface GvgEffectEvent {
+  t: number;
+  time: string;
+  source_id: number;
+  source_nick: string;
+  source_class: string;
+  source_guild: string;
+  skill: number;
+  name: string;
+  kind: string;
+  duration: number;
+  flags: string;
+}
+
+export interface GvgEffects {
+  id: number;
+  nick: string;
+  class: string;
+  guild: string;
+  base: number;
+  span: number;
+  events: GvgEffectEvent[];
+  note: string;
+}
+
+export interface GvgSupportSkill {
+  id: number;
+  name: string;
+  kind: string;
+  amount: number;
+  events: number;
+  casts: number;
+  effects: number;
+  targets: number;
+}
+
+export interface GvgHealPair {
+  healer: number;
+  healer_nick: string;
+  healer_class: string;
+  healer_guild: string;
+  target: number;
+  target_nick: string;
+  target_class: string;
+  target_guild: string;
+  amount: number;
+  events: number;
+  casts: number;
+  effects: number;
+  skills: GvgSupportSkill[];
+}
+
+export interface GvgHealPlayer {
+  id: number;
+  nick: string;
+  class: string;
+  guild: string;
+  heal_out: number;
+  heal_in: number;
+  heal_events_out: number;
+  heal_events_in: number;
+  casts_out: number;
+  effects_out: number;
+  cleanse: number;
+  dispel: number;
+  save: number;
+  control: number;
+  targets: number;
+  skills: GvgSupportSkill[];
+}
+
+export interface GvgHealReport {
+  session: string;
+  period: string;
+  note: string;
+  periods: string[];
+  total_heal: number;
+  total_events: number;
+  total_casts: number;
+  total_effects: number;
+  players: GvgHealPlayer[];
+  pairs: GvgHealPair[];
 }

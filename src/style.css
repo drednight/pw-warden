@@ -458,3 +458,22 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .arena-char-team b { color: var(--accent); }
 .skill-tag { display: inline-block; font-size: 9px; line-height: 1.2; padding: 1px 4px; border-radius: 8px; border: 1px solid var(--border); color: var(--accent); vertical-align: 1px; white-space: nowrap; }
 .arena-export-extra-summon { margin: 8px 0 12px; break-inside: auto; }
+
+/* --- таблицы навыков и эффектов (Арена/ГВГ) --- */
+.skill-lines { display: flex; flex-direction: column; gap: 1px; align-items: flex-start; }
+.skill-line { display: block; white-space: nowrap; }
+.skill-script { color: var(--warn); border-color: rgba(240, 186, 98, .55); }
+.arena-table td.cl:has(.skill-lines), .gvg-table td.cl:has(.skill-lines), .grid td.cl:has(.skill-lines) { max-width: none; overflow: visible; white-space: nowrap; }
+.effect-timeline-card { margin-top: 10px; }
+.effect-slider-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.effect-slider-row input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); }
+.effect-status { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 6px; }
+.effect-group { background: var(--tile); border: 1px solid var(--border); border-radius: 8px; padding: 5px 7px; min-width: 0; }
+.effect-group-title { font-size: 10.5px; color: var(--muted); margin-bottom: 4px; }
+.effect-line { font-size: 11px; line-height: 1.35; margin: 2px 0; white-space: normal; }
+.effect-log { max-height: 260px; overflow: auto; margin-top: 5px; }
+.gvg-heal-detail { margin-top: 8px; }
+.gvg-heal-pick { cursor: pointer; }
+.gvg-heal-pick:hover td { background: rgba(106, 160, 240, .08); }
+.gvg-heal-pick.sel td { background: rgba(106, 160, 240, .2) !important; }
+@media (max-width: 900px) { .effect-status { grid-template-columns: 1fr; } }

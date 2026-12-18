@@ -1,4 +1,4 @@
-//! Применение навыков из маркера `22 12 11 55 00`.
+﻿//! Применение навыков из маркера `22 12 11 55 00`.
 //!
 //! Внутри потока s2c после маркера идут три little-endian u32:
 //! `caster WID`, `target WID`, `skill ID`. Для лечения это даёт применения
@@ -10,6 +10,7 @@ const CAST_MARKER: [u8; 5] = [0x22, 0x12, 0x11, 0x55, 0x00];
 
 #[derive(Clone, Debug)]
 pub struct SkillCast {
+    pub offset: usize,
     pub time: Option<f64>,
     pub caster: u32,
     pub target: u32,
@@ -56,6 +57,7 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<SkillCast> {
         };
         if caster != 0 && target != 0 && skill != 0 {
             out.push(SkillCast {
+                offset: i,
                 time: packet_for(i).and_then(|p| p.ts),
                 caster,
                 target,

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::parse::{casts, damage, heals, spawns};
+use crate::parse::{casts, damage, effects, heals, meta, spawns};
 use crate::parse::frame::{PacketTimes, Pkt};
 
 const CLASSES: [&str; 17] = [
@@ -60,8 +60,15 @@ pub struct ArenaMatch {
     pub heal_casts: Vec<ArenaHealCast>,
     /// Числовое лечение (из команды 602): сумма по каждому срабатыванию.
     pub heal_events: Vec<ArenaHealEvent>,
+    /// Применения очищения/рассеивания/спасения/контроля (из команды 85).
+    pub support_casts: Vec<ArenaSupportCast>,
+    /// Эффекты навыков на цели (из команды 139) для таймлайна бафов/дебафов.
+    pub effects: Vec<ArenaEffectEvent>,
     /// Применения навыков призыва.
     pub summon_casts: Vec<ArenaSummonCast>,
+    /// Урон скриптовых эффектов (команда 603) и число таких ударов.
+    pub script_damage: u64,
+    pub script_hits: u32,
     /// Всего записанных ударов по игрокам (без нулевого урона).
     pub hits: u32,
     /// Урон наблюдателя по игрокам (восстановлен из итога команды).
@@ -88,6 +95,8 @@ pub struct ArenaHit {
     pub skill: u32,
     pub name: String,
     pub damage: u32,
+    /// Удар из скриптовой команды 603 (DoT/скрипт/периодический эффект).
+    pub script: bool,
 }
 
 /// Отметка смерти на таймлайне боя.
@@ -106,6 +115,8 @@ pub struct ArenaSkillDamage {
     pub name: String,
     pub damage: u64,
     pub hits: u32,
+    /// Сколько из этих ударов пришло скриптовой командой 603.
+    pub script_hits: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -141,6 +152,33 @@ pub struct ArenaHealEvent {
     pub skill: u32,
     pub name: String,
     pub amount: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaSupportCast {
+    pub t: Option<f64>,
+    pub caster: Option<usize>,
+    pub caster_name: String,
+    pub target: Option<usize>,
+    pub target_name: String,
+    pub skill: u32,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaEffectEvent {
+    pub t: Option<f64>,
+    pub caster: Option<usize>,
+    pub caster_name: String,
+    pub target: Option<usize>,
+    pub target_name: String,
+    pub skill: u32,
+    pub name: String,
+    pub kind: String,
+    /// Длительность по описанию навыка (сек); 0 — неизвестна.
+    pub duration: f64,
+    pub flags: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -667,7 +705,11 @@ fn analyze_stream(
             summon_damage: Vec::new(),
             heal_casts: Vec::new(),
             heal_events: Vec::new(),
+            support_casts: Vec::new(),
+            effects: Vec::new(),
             summon_casts: Vec::new(),
+            script_damage: 0,
+            script_hits: 0,
             hits: 0,
             local_out: None,
             local_in: None,
@@ -770,6 +812,7 @@ fn analyze_stream(
     };
 
     let mut heal_casts: Vec<ArenaHealCast> = Vec::new();
+    let mut support_casts: Vec<ArenaSupportCast> = Vec::new();
     let mut summon_casts: Vec<ArenaSummonCast> = Vec::new();
     for c in casts::extract(&buf, &packets) {
         let caster = entity_part(c.caster);
@@ -787,6 +830,18 @@ fn analyze_stream(
                 t,
                 caster,
                 caster_name: caster_name.clone(),
+                skill: c.skill,
+                name: name.clone(),
+                kind: kind.to_string(),
+            });
+        }
+        if let Some(kind) = meta::support_kind(c.skill) {
+            support_casts.push(ArenaSupportCast {
+                t,
+                caster,
+                caster_name: caster_name.clone(),
+                target,
+                target_name: target_name.clone(),
                 skill: c.skill,
                 name: name.clone(),
                 kind: kind.to_string(),
@@ -826,6 +881,36 @@ fn analyze_stream(
             amount: h.amount as u64,
         });
     }
+
+    let mut effect_events: Vec<ArenaEffectEvent> = Vec::new();
+    for e in effects::extract(&buf, &packets) {
+        let caster = entity_part(e.source);
+        let target = entity_part(e.target);
+        let caster_name = caster
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", e.source));
+        let target_name = target
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", e.target));
+        effect_events.push(ArenaEffectEvent {
+            t: relative_time(e.time, started_abs),
+            caster,
+            caster_name,
+            target,
+            target_name,
+            skill: e.skill,
+            name: skill_label(e.skill, skill_names),
+            kind: meta::kind(e.skill).to_string(),
+            duration: meta::duration(e.skill).unwrap_or(0.0),
+            flags: effects::flags_hex(&e.flags),
+        });
+    }
+    effect_events.sort_by(|a, b| {
+        a.t.unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.skill.cmp(&b.skill))
+    });
 
     let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)
         .into_iter()
@@ -883,9 +968,9 @@ fn analyze_stream(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Урон из маркеров этого потока.
+    // Урон из маркеров этого потока и скриптовой команды 603.
     let mut matrix: HashMap<(usize, usize), (u64, u32)> = HashMap::new();
-    let mut pair_skills: HashMap<(usize, usize), HashMap<u32, (u64, u32)>> = HashMap::new();
+    let mut pair_skills: HashMap<(usize, usize), HashMap<u32, (u64, u32, u32)>> = HashMap::new();
     let mut pair_events: HashMap<(usize, usize), Vec<ArenaHit>> = HashMap::new();
     struct SummonAgg {
         owner: Option<usize>,
@@ -893,14 +978,17 @@ fn analyze_stream(
         side: u8,
         damage: u64,
         hits: u32,
-        skills: HashMap<u32, (u64, u32)>,
+        skills: HashMap<u32, (u64, u32, u32)>,
         events: Vec<ArenaHit>,
     }
     let mut summon_agg: HashMap<u32, SummonAgg> = HashMap::new();
     let mut rec_out = vec![0u64; res.records.len()];
     let mut rec_in = vec![0u64; res.records.len()];
     let mut hits_total = 0u32;
-    for h in damage::extract(&buf, &packets) {
+    let mut script_damage = 0u64;
+    let mut script_hits = 0u32;
+    for h in damage::extract_all(&buf, &packets) {
+        let script = h.packet == 603;
         let Some(a) = h.attacker else { continue };
         let Some(&ti) = eid2part.get(&h.target) else { continue };
         let Some(&ai) = eid2part.get(&a) else {
@@ -925,6 +1013,10 @@ fn analyze_stream(
             let owner_name = owner
                 .map(|i| res.records[i].name.clone())
                 .unwrap_or_default();
+            if script {
+                script_damage = script_damage.saturating_add(dmg);
+                script_hits = script_hits.saturating_add(1);
+            }
             let e = summon_agg.entry(a).or_insert_with(|| SummonAgg {
                 owner,
                 owner_name: owner_name.clone(),
@@ -939,14 +1031,18 @@ fn analyze_stream(
             e.side = summon_side;
             e.damage = e.damage.saturating_add(dmg);
             e.hits = e.hits.saturating_add(1);
-            let se = e.skills.entry(h.skill).or_insert((0, 0));
+            let se = e.skills.entry(h.skill).or_insert((0, 0, 0));
             se.0 = se.0.saturating_add(dmg);
             se.1 = se.1.saturating_add(1);
+            if script {
+                se.2 = se.2.saturating_add(1);
+            }
             e.events.push(ArenaHit {
                 t: relative_time(h.time, started_abs),
                 skill: h.skill,
                 name: skill_label(h.skill, skill_names),
                 damage: h.damage,
+                script,
             });
             // Урон призыва засчитываем владельцу, чтобы таблицы игроков и
             // матрица учитывали его как урон игрока.
@@ -954,14 +1050,18 @@ fn analyze_stream(
                 let e = matrix.entry((oi, ti)).or_insert((0, 0));
                 e.0 = e.0.saturating_add(dmg);
                 e.1 = e.1.saturating_add(1);
-                let se = pair_skills.entry((oi, ti)).or_default().entry(h.skill).or_insert((0, 0));
+                let se = pair_skills.entry((oi, ti)).or_default().entry(h.skill).or_insert((0, 0, 0));
                 se.0 = se.0.saturating_add(dmg);
                 se.1 = se.1.saturating_add(1);
+                if script {
+                    se.2 = se.2.saturating_add(1);
+                }
                 pair_events.entry((oi, ti)).or_default().push(ArenaHit {
                     t: relative_time(h.time, started_abs),
                     skill: h.skill,
                     name: skill_label(h.skill, skill_names),
                     damage: h.damage,
+                    script,
                 });
                 rec_out[oi] = rec_out[oi].saturating_add(dmg);
                 rec_in[ti] = rec_in[ti].saturating_add(dmg);
@@ -976,14 +1076,20 @@ fn analyze_stream(
         let e = matrix.entry((ai, ti)).or_insert((0, 0));
         e.0 = e.0.saturating_add(dmg);
         e.1 = e.1.saturating_add(1);
-        let se = pair_skills.entry((ai, ti)).or_default().entry(h.skill).or_insert((0, 0));
+        let se = pair_skills.entry((ai, ti)).or_default().entry(h.skill).or_insert((0, 0, 0));
         se.0 = se.0.saturating_add(dmg);
         se.1 = se.1.saturating_add(1);
+        if script {
+            se.2 = se.2.saturating_add(1);
+            script_damage = script_damage.saturating_add(dmg);
+            script_hits = script_hits.saturating_add(1);
+        }
         pair_events.entry((ai, ti)).or_default().push(ArenaHit {
             t: relative_time(h.time, started_abs),
             skill: h.skill,
             name: skill_label(h.skill, skill_names),
             damage: h.damage,
+            script,
         });
         rec_out[ai] = rec_out[ai].saturating_add(dmg);
         rec_in[ti] = rec_in[ti].saturating_add(dmg);
@@ -996,11 +1102,12 @@ fn analyze_stream(
             let mut sk: Vec<ArenaSkillDamage> = agg
                 .skills
                 .into_iter()
-                .map(|(skill, (damage, n))| ArenaSkillDamage {
+                .map(|(skill, (damage, n, script_n))| ArenaSkillDamage {
                     skill,
                     name: skill_label(skill, skill_names),
                     damage,
                     hits: n,
+                    script_hits: script_n,
                 })
                 .collect();
             sk.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
@@ -1102,7 +1209,7 @@ fn analyze_stream(
             let e = matrix.entry((li, ti)).or_insert((0, 0));
             e.0 = e.0.saturating_add(dmg);
             e.1 = e.1.saturating_add(1);
-            let se = pair_skills.entry((li, ti)).or_default().entry(skill).or_insert((0, 0));
+            let se = pair_skills.entry((li, ti)).or_default().entry(skill).or_insert((0, 0, 0));
             se.0 = se.0.saturating_add(dmg);
             se.1 = se.1.saturating_add(1);
             pair_events.entry((li, ti)).or_default().push(ArenaHit {
@@ -1110,6 +1217,7 @@ fn analyze_stream(
                 skill,
                 name: skill_label(skill, skill_names),
                 damage: dmg as u32,
+                script: false,
             });
         }
         for &(id, skill, dmg, ts) in &obs_in_raw {
@@ -1121,7 +1229,7 @@ fn analyze_stream(
             let e = matrix.entry((ai, li)).or_insert((0, 0));
             e.0 = e.0.saturating_add(dmg);
             e.1 = e.1.saturating_add(1);
-            let se = pair_skills.entry((ai, li)).or_default().entry(skill).or_insert((0, 0));
+            let se = pair_skills.entry((ai, li)).or_default().entry(skill).or_insert((0, 0, 0));
             se.0 = se.0.saturating_add(dmg);
             se.1 = se.1.saturating_add(1);
             pair_events.entry((ai, li)).or_default().push(ArenaHit {
@@ -1129,6 +1237,7 @@ fn analyze_stream(
                 skill,
                 name: skill_label(skill, skill_names),
                 damage: dmg as u32,
+                script: false,
             });
         }
     }
@@ -1141,11 +1250,12 @@ fn analyze_stream(
                 .remove(&(attacker, target))
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(skill, (damage, n))| ArenaSkillDamage {
+                .map(|(skill, (damage, n, script_n))| ArenaSkillDamage {
                     skill,
                     name: skill_label(skill, skill_names),
                     damage,
                     hits: n,
+                    script_hits: script_n,
                 })
                 .collect();
             skills.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
@@ -1203,7 +1313,11 @@ fn analyze_stream(
         summon_damage,
         heal_casts,
         heal_events,
+        support_casts,
+        effects: effect_events,
         summon_casts,
+        script_damage,
+        script_hits,
         hits: hits_total,
         local_out,
         local_in,
@@ -1247,6 +1361,7 @@ fn build_observer_details(
             skill,
             name: skill_label(skill, skill_names),
             damage: dmg,
+            script: false,
         });
     }
     let mut out: Vec<ArenaObserverDamage> = by
@@ -1264,6 +1379,7 @@ fn build_observer_details(
                     name: skill_label(skill, skill_names),
                     damage,
                     hits: hits as u32,
+                    script_hits: 0,
                 })
                 .collect();
             sk.sort_by(|a, b| b.damage.cmp(&a.damage).then(a.skill.cmp(&b.skill)));
@@ -1520,7 +1636,16 @@ pub fn build_report(skill_names: &HashMap<u32, String>) -> ArenaReport {
             used_sessions.insert(session);
         }
     }
-    let matches = dedupe_matches(matches);
+    let mut matches = dedupe_matches(matches);
+    // Новые бои сверху, самый старый — внизу.
+    matches.sort_by(|a, b| {
+        let ta = a.started_at.unwrap_or(f64::NEG_INFINITY);
+        let tb = b.started_at.unwrap_or(f64::NEG_INFINITY);
+        tb.partial_cmp(&ta)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.session.cmp(&a.session))
+            .then_with(|| b.stream.cmp(&a.stream))
+    });
     ArenaReport {
         matches,
         sessions: used_sessions.len(),
@@ -1599,6 +1724,7 @@ mod tests {
                         skill: 0,
                         name: "авто".into(),
                         damage: 100,
+                        script: false,
                     };
                     hits
                 ],
@@ -1626,7 +1752,11 @@ mod tests {
             summon_damage: Vec::new(),
             heal_casts: Vec::new(),
             heal_events: Vec::new(),
+            support_casts: Vec::new(),
+            effects: Vec::new(),
             summon_casts: Vec::new(),
+            script_damage: 0,
+            script_hits: 0,
             hits: hits as u32,
             local_out: Some(0),
             local_in: Some(0),

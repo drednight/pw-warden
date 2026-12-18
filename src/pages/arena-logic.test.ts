@@ -10,6 +10,7 @@ import {
   matchPeriodKind,
   outsideArenaWindow,
   skillKindTag,
+  sortMatchesNewestFirst,
   summonKindName,
   teamSide,
   teamSummary,
@@ -239,6 +240,14 @@ describe("arena-logic: шмот и недели", () => {
     expect(csv).toContain("Альфа;Герой;Дух меча (Страж);500;3");
     expect(csv).toContain("Молитва о ясности;1500;1;1;1");
     expect(csv).toContain("Дух меча (Страж);Зов меча;1");
+  });
+
+  it("сортирует бои: новые сверху, старые снизу", () => {
+    const old = match({ session: "old", started_at: msk(2026, 12, 16, 19, 0) });
+    const mid = match({ session: "mid", started_at: msk(2026, 12, 16, 21, 0) });
+    const fresh = match({ session: "fresh", started_at: msk(2026, 12, 16, 23, 0) });
+    const sorted = sortMatchesNewestFirst([old, fresh, mid]);
+    expect(sorted.map((m) => m.session)).toEqual(["fresh", "mid", "old"]);
   });
 
   it("ставит бейджи типов навыков", () => {

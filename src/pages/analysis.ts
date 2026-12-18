@@ -1,8 +1,8 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
@@ -25,6 +25,7 @@ const VIEWS = [  ["summary", "◈", "Сводка"],
   ["gvg_structures", "▥", "Строения ГВГ"],
   ["gvg_map", "⌖", "Карта ГВГ"],
   ["gvg_focus", "☄", "ГВГ · по игроку"],
+  ["gvg_heal", "♨", "ГВГ · лечение"],
   ["gvg_assist", "⚑", "ГВГ · ассист"],
   ["gvg_deaths", "☠", "ГВГ · смерти"],
   ["players", "★", "Итоги игроков"],
@@ -44,6 +45,7 @@ const GVG_VIEW_IDS: ViewId[] = [
   "gvg_structures",
   "gvg_map",
   "gvg_focus",
+  "gvg_heal",
   "gvg_assist",
   "gvg_deaths",
   "players",
@@ -142,6 +144,13 @@ interface State {
   playersPeriod?: string;
   focusDuel?: FocusDuel;
   focusDuelKey?: string;
+  focusEffects?: GvgEffects;
+  focusEffectsKey?: string;
+  focusPeerEffects?: GvgEffects;
+  focusPeerEffectsKey?: string;
+  healData?: GvgHealReport;
+  healKey?: string;
+  healQuery?: string;
   assistData?: GvgAssist;
   assistKey?: string;
   assistQuery?: string;
@@ -297,8 +306,9 @@ function viewAvailable(rec: Recording, view: ViewId): boolean {
       return rec.has_chat;
     case "gvg":
     case "gvg_focus":
+    case "gvg_heal":
     case "players":
-      return has("damage.csv");
+      return has("damage.csv", "heal_events.csv", "skill_casts.csv", "effect_events.csv");
     case "gvg_structures":
       return hasStruct;
     case "gvg_map":
@@ -326,6 +336,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     "gvg_structures",
     "gvg_map",
     "gvg_focus",
+    "gvg_heal",
     "gvg_assist",
     "gvg_deaths",
     "players",
@@ -957,7 +968,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         const rec = t.closest<HTMLElement>("[data-rec]");
         if (rec) {
           state.rec = Number(rec.dataset.rec);
-          if (state.view === "gvg" || state.view === "gvg_map" || state.view === "gvg_structures" || state.view === "gvg_focus" || state.view === "gvg_assist" || state.view === "gvg_deaths" || state.view === "players") {
+          if (state.view === "gvg" || state.view === "gvg_map" || state.view === "gvg_structures" || state.view === "gvg_focus" || state.view === "gvg_heal" || state.view === "gvg_assist" || state.view === "gvg_deaths" || state.view === "players") {
             const cur = state.recs[state.rec];
             state.gvgPick = cur ? [cur.path] : [];
             dropGvgCaches(state);
@@ -1320,6 +1331,8 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
       await drawMap(s, rec, list, pane, insp);
     } else if (s.view === "gvg_focus") {
       await drawGvgFocus(root, s, rec, list, pane, insp);
+    } else if (s.view === "gvg_heal") {
+      await drawGvgHeal(s, rec, list, pane, insp);
     } else if (s.view === "gvg_assist") {
       await drawGvgAssist(s, rec, list, pane, insp);
     } else if (s.view === "gvg_deaths") {
@@ -1361,6 +1374,13 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
 
 /** Текст элемента в одну строку. */
 function mdText(el: Element): string {
+  const lines = el.querySelectorAll(".skill-line");
+  if (lines.length > 1) {
+    return Array.from(lines)
+      .map((x) => (x.textContent ?? "").replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join(", ");
+  }
   return (el.textContent ?? "").replace(/\s+/g, " ").trim();
 }
 
@@ -1677,6 +1697,14 @@ function dropGvgCaches(s: State): void {
   s.gvgRec = undefined;
   s.gvgAll = undefined;
   s.gvgAllKey = undefined;
+  s.healData = undefined;
+  s.healKey = undefined;
+  s.focusData = undefined;
+  s.focusRec = undefined;
+  s.focusEffects = undefined;
+  s.focusEffectsKey = undefined;
+  s.focusPeerEffects = undefined;
+  s.focusPeerEffectsKey = undefined;
 }
 
 function recListPick(s: State, picked: Set<string>): string {
@@ -2421,6 +2449,104 @@ function focusChart(points: FocusPoint[]): string {
   </svg>`;
 }
 
+function gvgClock(t: number): string {
+  const s = Math.max(0, Math.floor(t || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+function gvgEffectCardHtml(title: string, effects: GvgEffects, ownerKey: string): string {
+  const events = effects.events ?? [];
+  if (!events.length) {
+    return `<div class="card effect-timeline-card"><div class="hd"><span class="t">${esc(title)}</span><span class="right"><span class="chip">событий 0</span></span></div>
+      <div class="bd muted arena-matrix-note">Событий эффектов (команда 139) по этому персонажу в записи нет. Активного списка статусов сервер не присылает — показаны только подтверждённые применения эффектов.</div></div>`;
+  }
+  const maxT = Math.max(0.1, effects.span || 0, ...events.map((e) => e.t));
+  return `<div class="card effect-timeline-card" data-gvg-effect-card="${esc(ownerKey)}">
+    <div class="hd"><span class="t">${esc(title)}</span>
+      <span class="right"><span class="chip">событий 139: ${events.length}</span><span class="chip" data-gvg-effect-clock>${gvgClock(maxT)}</span></span></div>
+    <div class="bd">
+      <div class="effect-slider-row"><span class="muted">Время:</span><input type="range" min="0" max="${maxT.toFixed(2)}" step="0.5" value="${maxT.toFixed(2)}" data-gvg-effect-slider /></div>
+      <div class="effect-status" data-gvg-effect-status></div>
+      <div class="muted arena-matrix-note">События — команда 139. Длительность взята из описания навыка; если длительность неизвестна, эффект остаётся в последнем состоянии (в том числе когда персонаж пропал из обзора наблюдателя). Очищение/рассеивание/лечение показаны в журнале событий.</div>
+      <details class="arena-details"><summary>Все полученные эффекты до выбранного времени</summary><div class="effect-log" data-gvg-effect-log></div></details>
+    </div>
+  </div>`;
+}
+
+function renderGvgEffectStatus(card: HTMLElement, events: GvgEffectEvent[], t: number): void {
+  const status = card.querySelector<HTMLElement>("[data-gvg-effect-status]");
+  const log = card.querySelector<HTMLElement>("[data-gvg-effect-log]");
+  const clock = card.querySelector<HTMLElement>("[data-gvg-effect-clock]");
+  if (clock) clock.textContent = gvgClock(t);
+  const upTo = events.filter((e) => e.t <= t + 0.001);
+  const persistentKinds = new Set(["бафф", "дебафф", "контроль", "спасение"]);
+  const active = new Map<string, { e: GvgEffectEvent; since: number }>();
+  for (const e of upTo) {
+    if (!persistentKinds.has(e.kind)) continue;
+    if (e.duration > 0 && t > e.t + e.duration) continue;
+    const key = `${e.source_nick}\u0001${e.skill}`;
+    const prev = active.get(key);
+    if (!prev || e.t >= prev.since) active.set(key, { e, since: e.t });
+  }
+  if (status) {
+    const buffs = [...active.values()].filter((x) => x.e.kind === "бафф" || x.e.kind === "спасение");
+    const debuffs = [...active.values()].filter((x) => x.e.kind === "дебафф" || x.e.kind === "контроль");
+    const line = (x: { e: GvgEffectEvent; since: number }) => {
+      const until = x.e.duration > 0 ? ` · до ${gvgClock(x.since + x.e.duration)}` : " · до конца (длительность неизвестна)";
+      return `<div class="effect-line"><span class="skill-tag">${esc(x.e.kind)}</span> ${skillIconHtml(x.e.skill)}<b>${esc(x.e.name)}</b> <span class="muted">${x.e.source_nick ? `от ${esc(x.e.source_nick)} · ` : ""}${gvgClock(x.since)}${until}</span></div>`;
+    };
+    const list = (items: { e: GvgEffectEvent; since: number }[]) =>
+      items.slice().sort((a, b) => b.since - a.since).slice(0, 60).map(line).join("") +
+      (items.length > 60 ? `<div class="muted">… ещё ${items.length - 60}</div>` : "");
+    status.innerHTML = active.size
+      ? `<div class="effect-group"><div class="effect-group-title">Баффы / спасение · ${buffs.length}</div>${list(buffs) || `<div class="muted">нет</div>`}</div>
+         <div class="effect-group"><div class="effect-group-title">Дебаффы / контроль · ${debuffs.length}</div>${list(debuffs) || `<div class="muted">нет</div>`}</div>`
+      : `<div class="muted">На это время активных бафов/дебафов нет.</div>`;
+  }
+  if (log) {
+    const rows = upTo
+      .slice()
+      .sort((a, b) => a.t - b.t)
+      .slice(-500)
+      .map(
+        (e) => `<tr><td class="num">${gvgClock(e.t)}</td><td>${skillIconHtml(e.skill)}${esc(e.name)}</td><td>${esc(e.kind)}</td><td>${esc(e.source_nick || "—")}</td><td>${e.duration > 0 ? `${e.duration.toFixed(1)} с` : "—"}</td></tr>`,
+      )
+      .join("");
+    log.innerHTML = rows
+      ? `<table class="gvg-table arena-table"><thead><tr><th>Время</th><th>Эффект</th><th>Тип</th><th>Источник</th><th>Длит.</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="muted">Событий до этого времени нет.</div>`;
+  }
+}
+
+function bindGvgEffectCards(root: HTMLElement, data: Record<string, GvgEffects | undefined>): void {
+  root.querySelectorAll<HTMLElement>("[data-gvg-effect-card]").forEach((card) => {
+    const key = card.dataset.gvgEffectCard || "";
+    const effects = data[key];
+    const slider = card.querySelector<HTMLInputElement>("[data-gvg-effect-slider]");
+    if (!effects || !slider) return;
+    const apply = () => renderGvgEffectStatus(card, effects.events ?? [], Number(slider.value) || 0);
+    slider.oninput = apply;
+    apply();
+  });
+}
+
+function gvgHealSkillLines(skills: GvgSupportSkill[]): string {
+  if (!skills.length) return "—";
+  return `<div class="skill-lines">${skills
+    .map((s) => {
+      const bits: string[] = [];
+      if (s.amount) bits.push(num(s.amount));
+      if (s.events) bits.push(`${s.events} событ.`);
+      if (s.casts) bits.push(`${s.casts} прим.`);
+      if (s.effects) bits.push(`${s.effects} эфф.`);
+      return `<div class="skill-line">${skillIconHtml(s.id)}${esc(s.name)} <span class="skill-tag">${esc(s.kind)}</span>${s.targets > 1 ? ` <span class="muted">· ${s.targets} целей</span>` : ""} — ${bits.join(" · ") || "—"}</div>`;
+    })
+    .join("")}</div>`;
+}
+
 /** Разбор ГВГ вокруг выбранного персонажа. */
 async function drawGvgFocus(
   root: HTMLElement,
@@ -2441,9 +2567,23 @@ async function drawGvgFocus(
     s.focusRec = focusKey;
     s.focusDuel = undefined;
     s.focusDuelKey = undefined;
+    s.focusEffects = undefined;
+    s.focusEffectsKey = undefined;
+    s.focusPeerEffects = undefined;
+    s.focusPeerEffectsKey = undefined;
   }
   if (!s.focusData) s.focusData = await gvgFocus(picked, s.focusId ?? 0, period || undefined, gvgDate(s));
   const f = s.focusData;
+  if (f.id) {
+    const effKey = `${focusKey}|${f.id}`;
+    if (s.focusEffectsKey !== effKey) {
+      s.focusEffects = await gvgEffects(picked, f.id, period || undefined, gvgDate(s)).catch(() => undefined);
+      s.focusEffectsKey = effKey;
+    }
+  } else {
+    s.focusEffects = undefined;
+    s.focusEffectsKey = undefined;
+  }
   const peersList = () => {
     const q = (s.focusQuery ?? "").trim().toLowerCase();
     return f.players.filter(
@@ -2506,16 +2646,18 @@ async function drawGvgFocus(
         ? `<div class="tiles">
              <div class="tile w"><div class="k">Умер</div><div class="v">${f.deaths ?? 0}</div><div class="s">смертей (PLAYER_DEAD)</div></div>
              <div class="tile t"><div class="k">Убил</div><div class="v">${f.kills ?? 0}</div><div class="s">убийств (PLAYER_DEAD)</div></div>
-             <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов</div></div>
-             <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов</div></div>
+             <div class="tile w"><div class="k">Урон по нему</div><div class="v">${num(f.total_in)}</div><div class="s">${f.hits_in} ударов${(f.script_in ?? 0) > 0 ? ` · скрипт ${num(f.script_in ?? 0)} (${f.script_hits_in ?? 0})` : ""}</div></div>
+             <div class="tile t"><div class="k">Урон от него</div><div class="v">${num(f.total_out)}</div><div class="s">${f.hits_out} ударов${(f.script_out ?? 0) > 0 ? ` · скрипт ${num(f.script_out ?? 0)} (${f.script_hits_out ?? 0})` : ""}</div></div>
              <div class="tile t"><div class="k">Вылечил</div><div class="v">${num(f.heal_out ?? 0)}</div><div class="s">${f.heal_hits_out ?? 0} срабатываний</div></div>
              <div class="tile w"><div class="k">Получено лечения</div><div class="v">${num(f.heal_in ?? 0)}</div><div class="s">${f.heal_hits_in ?? 0} срабатываний</div></div>
              <div class="tile"><div class="k">Осадная машина</div><div class="v">${spanDur(f.machine_seconds ?? 0)}</div><div class="s">окон владения: ${f.machine_count ?? 0} · время</div></div>
-             <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">—</div><div class="s">пока не разбираются</div></div>
+             <div class="tile"><div class="k">Бафы / дебафы</div><div class="v">${s.focusEffects?.events?.length ?? 0}</div><div class="s">событий 139 · таймлайн ниже</div></div>
+             ${((f.script_out ?? 0) + (f.script_in ?? 0)) > 0 ? `<div class="tile"><div class="k">Скрипт-урон</div><div class="v">${num((f.script_out ?? 0) + (f.script_in ?? 0))}</div><div class="s">нанесено ${num(f.script_out ?? 0)} · получено ${num(f.script_in ?? 0)}</div></div>` : ""}
            </div>
            <div class="card"><div class="hd"><span class="t">Урон по времени · ${esc(f.nick || "#" + f.id)}</span>
              <span class="right"><span class="chip" style="color:#f87171">■ били его</span><span class="chip" style="color:#6aa0f0">■ бил он</span></span></div>
              <div class="bd">${focusChart(f.timeline)}</div></div>
+           ${s.focusEffects ? gvgEffectCardHtml(`Бафы и дебафы · ${f.nick || "#" + f.id}`, s.focusEffects, "hero") : ""}
            <div class="card"><div class="hd"><span class="t">Игроки · ${peers.length}</span>
              <span class="right"><span class="chip" style="color:#6aa0f0">■ мой урон</span><span class="chip" style="color:#f87171">■ его урон</span></span></div>
              <div data-gridbox="focus-peers"></div>
@@ -2529,6 +2671,7 @@ async function drawGvgFocus(
                   <div class="foot"><span>Записанная автоатака может являться уроном от шипов, а не обычным ударом.</span></div></div>`
                : ""
            }
+           ${s.focusPeerEffects ? gvgEffectCardHtml(`Бафы и дебафы · ${s.focusPeerEffects.nick || "#" + s.focusPeerEffects.id}`, s.focusPeerEffects, "peer") : ""}
            <div style="display:flex;flex-direction:column;gap:10px">
              <div class="card"><div class="hd"><span class="t">Навыки по нему</span></div><div data-gridbox="focus-in-skills"></div></div>
              <div class="card"><div class="hd"><span class="t">Его навыки</span></div><div data-gridbox="focus-out-skills"></div></div>
@@ -2541,6 +2684,11 @@ async function drawGvgFocus(
       s.focusId = Number(sel.value) || 0;
       s.focusData = undefined;
       s.focusDuel = undefined;
+      s.focusDuelKey = undefined;
+      s.focusPeerEffects = undefined;
+      s.focusPeerEffectsKey = undefined;
+      s.focusEffects = undefined;
+      s.focusEffectsKey = undefined;
       void drawView(root, s);
     };
   }
@@ -2574,13 +2722,20 @@ async function drawGvgFocus(
         if (s.focusDuelKey === key) {
           s.focusDuelKey = undefined;
           s.focusDuel = undefined;
+          s.focusPeerEffects = undefined;
+          s.focusPeerEffectsKey = undefined;
           void drawView(root, s);
           return;
         }
-        void gvgDuel(picked, f.id, peer.peer.id, period || undefined, gvgDate(s))
-          .then((d) => {
+        void Promise.all([
+          gvgDuel(picked, f.id, peer.peer.id, period || undefined, gvgDate(s)),
+          gvgEffects(picked, peer.peer.id, period || undefined, gvgDate(s)).catch(() => undefined),
+        ])
+          .then(([d, eff]) => {
             s.focusDuel = d;
             s.focusDuelKey = key;
+            s.focusPeerEffects = eff;
+            s.focusPeerEffectsKey = key;
             void drawView(root, s);
           })
           .catch((e) => alert(String(e)));
@@ -2609,7 +2764,10 @@ async function drawGvgFocus(
     const skillRows = (list: FocusSkill[]) =>
       list.map((k) => {
         const tag = skillKindTag(k.id, k.name);
-        return [tag ? `${k.name} · ${tag}` : k.name, String(k.hits), num(k.damage), k.share.toFixed(1) + "%"];
+        const bits = [k.name];
+        if (tag) bits.push(tag);
+        if ((k.script_hits ?? 0) > 0) bits.push(`скрипт ×${k.script_hits}`);
+        return [bits.join(" · "), String(k.hits), num(k.damage), k.share.toFixed(1) + "%"];
       });
     mountGrid(pane, "focus-in-skills", ["Навык", "Ударов", "Урон", "Доля"], skillRows(f.incoming_skills), {
       title: `Фокус ГВГ · ${who} · ${per} · входящие навыки`,
@@ -2619,6 +2777,7 @@ async function drawGvgFocus(
       title: `Фокус ГВГ · ${who} · ${per} · исходящие навыки`,
       cellPrefix: (ri, ci) => (ci === 0 ? skillIconHtml(f.outgoing_skills[ri]?.id ?? 0) : ""),
     });
+    bindGvgEffectCards(pane, { hero: s.focusEffects, peer: s.focusPeerEffects });
   }
   insp.innerHTML = `
     <h3>${f.id ? esc(f.nick || "#" + f.id) : "Фокус ГВГ"}</h3>
@@ -2633,6 +2792,206 @@ async function drawGvgFocus(
         : `<div class="muted" style="font-size:12px">Выберите персонажа, чтобы увидеть, кто его бил и кого бил он.</div>`
     }
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(f.note)}</div>`;
+}
+
+function gvgHealPlayerDetailHtml(r: GvgHealReport, id: number): string {
+  const p = r.players.find((x) => x.id === id);
+  if (!p) return "";
+  const out = r.pairs.filter((x) => x.healer === id);
+  const inc = r.pairs.filter((x) => x.target === id);
+  const pairTable = (title: string, list: GvgHealPair[], targetMode: "out" | "in") => {
+    const total = list.reduce((s, x) => s + x.amount, 0);
+    const rows = list
+      .map((x) => {
+        const otherNick = targetMode === "out" ? x.target_nick : x.healer_nick;
+        const otherClass = targetMode === "out" ? x.target_class : x.healer_class;
+        const otherGuild = targetMode === "out" ? x.target_guild : x.healer_guild;
+        return `<tr>
+          <td class="nm">${esc(otherNick || "—")}</td>
+          <td class="cl">${esc(otherClass || "—")}</td>
+          <td class="cl">${esc(otherGuild || "—")}</td>
+          <td class="num">${x.amount ? num(x.amount) : "—"}</td>
+          <td class="num">${x.events || "—"}</td>
+          <td class="num">${x.casts || "—"}</td>
+          <td class="num">${x.effects || "—"}</td>
+          <td class="cl">${gvgHealSkillLines(x.skills)}</td>
+        </tr>`;
+      })
+      .join("");
+    if (!list.length) return "";
+    return `<div class="card" style="margin:0 0 8px"><div class="hd"><span class="t">${esc(title)}</span><span class="right"><span class="chip">пар: ${list.length}</span><span class="chip">лечение: ${num(total)}</span></span></div>
+      <div class="gvg-sum-scroll"><table class="gvg-table">
+        <thead><tr><th>Игрок</th><th>Класс</th><th>Клан</th><th>Лечение</th><th>Событий (602)</th><th>Применений (85)</th><th>Эффектов (139)</th><th>Навыки</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div></div>`;
+  };
+  return `
+    <div class="card" style="margin:8px 0" data-heal-detail-card="${p.id}">
+      <div class="hd"><span class="t">${esc(p.nick)} · лечение и поддержка</span>
+        <span class="right"><span class="chip">вылечил: ${num(p.heal_out)}</span><span class="chip">получено: ${num(p.heal_in)}</span><span class="chip">целей: ${p.targets}</span></span></div>
+      <div class="bd">
+        <div class="muted" style="font-size:11px;margin-bottom:6px">Применений 85: ${p.casts_out} · эффектов 139: ${p.effects_out} · очищение: ${p.cleanse} · рассеивание: ${p.dispel} · спасение: ${p.save} · контроль: ${p.control}</div>
+        ${pairTable(`${p.nick} лечил и поддерживал цели`, out, "out") || `<div class="muted" style="font-size:12px">Исходящих пар нет.</div>`}
+        ${pairTable(`Кто лечил и поддерживал ${p.nick}`, inc, "in")}
+      </div>
+    </div>`;
+}
+
+/** ГВГ · лечение и поддержка: точный разбор по персонажам и целям. */
+async function drawGvgHeal(
+  s: State,
+  rec: Recording,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick.length ? s.gvgPick : [rec.path];
+  list.innerHTML = recListPick(s, new Set(picked));
+  const period = s.eventMode ? s.gvgEventPeriod ?? "" : "";
+  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
+  if (!s.healData || s.healKey !== key) {
+    s.healData = await gvgHeal(picked, period || undefined, gvgDate(s));
+    s.healKey = key;
+  }
+  const r = s.healData;
+  if (!r.players.length && !r.pairs.length) {
+    pane.innerHTML = `<div class="empty"><b>Данных лечения и поддержки нет</b>Если запись старая — переразберите её текущим парсером: нужны heal_events.csv, skill_casts.csv и effect_events.csv. ${esc(r.note ?? "")}</div>`;
+    insp.innerHTML = `<h3>ГВГ · лечение</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
+    return;
+  }
+  const query = (s.healQuery ?? "").trim().toLowerCase();
+  const visiblePlayers = r.players.filter((p) =>
+    !query ||
+    `${p.nick} ${p.class} ${p.guild} ${p.skills.map((k) => k.name).join(" ")}`.toLowerCase().includes(query),
+  );
+  const playerRows = r.players
+    .map((p) => {
+      const search = `${p.nick} ${p.class} ${p.guild} ${p.skills.map((k) => k.name).join(" ")}`.toLowerCase();
+      return `<tr class="gvg-heal-pick" data-heal-player="${p.id}" data-heal-search="${esc(search)}" title="Нажмите, чтобы увидеть лечение и поддержку по целям">
+        <td class="nm">${esc(p.nick)}</td>
+        <td class="cl">${esc(p.class || "—")}</td>
+        <td class="cl">${esc(p.guild || "—")}</td>
+        <td class="num">${num(p.heal_out)}</td>
+        <td class="num">${num(p.heal_in)}</td>
+        <td class="num">${p.heal_events_out}</td>
+        <td class="num">${p.casts_out}</td>
+        <td class="num">${p.effects_out}</td>
+        <td class="num">${p.cleanse || "—"}</td>
+        <td class="num">${p.dispel || "—"}</td>
+        <td class="num">${p.save || "—"}</td>
+        <td class="num">${p.control || "—"}</td>
+        <td class="num">${p.targets}</td>
+        <td class="cl">${gvgHealSkillLines(p.skills)}</td>
+      </tr>`;
+    })
+    .join("");
+  const topPairs = r.pairs.slice(0, 500);
+  pane.innerHTML = `
+    <div class="tiles">
+      <div class="tile t"><div class="k">Вылечено</div><div class="v">${num(r.total_heal)}</div><div class="s">событий 602: ${num(r.total_events)}</div></div>
+      <div class="tile"><div class="k">Применений 85</div><div class="v">${num(r.total_casts)}</div><div class="s">лечение, очищение, рассеивание, спасение, контроль</div></div>
+      <div class="tile"><div class="k">Эффектов 139</div><div class="v">${num(r.total_effects)}</div><div class="s">подтверждённые применения на целях</div></div>
+      <div class="tile"><div class="k">Персонажей</div><div class="v">${r.players.length}</div><div class="s">лечили или поддерживали · пар: ${r.pairs.length}</div></div>
+    </div>
+    <div class="card" style="margin:0 0 10px"><div class="hd"><span class="t">Лечение и поддержка · персонажи</span>
+      <span class="right"><span class="chip" id="heal-count">${visiblePlayers.length} из ${r.players.length}</span>
+      <button class="btn sm" data-heal-csv title="Выгрузить таблицу лечения и пар в CSV">⇩ CSV</button></span></div>
+      <div class="bd" style="display:flex;flex-direction:column;gap:7px">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input id="heal-filter" value="${esc(s.healQuery ?? "")}" placeholder="фильтр: ник, класс, клан, навык" style="flex:1;min-width:200px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px" />
+          <span class="muted" style="font-size:11px">Нажмите на персонажа, чтобы увидеть, кого он лечил и кому применял очищение/рассеивание/спасение.</span>
+        </div>
+        <div class="gvg-sum-scroll"><table class="gvg-table" id="gvg-heal-players">
+          <thead><tr><th>Персонаж</th><th>Класс</th><th>Клан</th><th>Вылечил</th><th>Получено лечения</th><th>Событий (602)</th><th>Применений (85)</th><th>Эффектов (139)</th><th>Очищение</th><th>Рассеивание</th><th>Спасение</th><th>Контроль</th><th>Целей</th><th>Навыки</th></tr></thead>
+          <tbody>${playerRows}</tbody>
+        </table></div>
+        <div class="muted" style="font-size:11px">Сумма лечения — команда 602 (фактические срабатывания, включая тики); применения — 85; эффекты на цели — 139. Вид поддержки определяется по навыку (skill_meta.json).</div>
+      </div>
+    </div>
+    <div data-heal-detail></div>
+    <details class="arena-details"><summary>Пары «кто → кого» · показаны первые ${Math.min(500, r.pairs.length)} из ${r.pairs.length}</summary>
+      <div class="gvg-sum-scroll" style="max-height:420px;overflow:auto"><table class="gvg-table">
+        <thead><tr><th>Лекарь / поддержка</th><th>Цель</th><th>Лечение</th><th>Событий (602)</th><th>Применений (85)</th><th>Эффектов (139)</th><th>Навыки</th></tr></thead>
+        <tbody>${topPairs
+          .map(
+            (x) => `<tr><td class="nm">${esc(x.healer_nick)} <span class="muted">${esc(x.healer_class || "")}${x.healer_guild ? ` · ${esc(x.healer_guild)}` : ""}</span></td>
+              <td class="nm">${esc(x.target_nick)} <span class="muted">${esc(x.target_class || "")}${x.target_guild ? ` · ${esc(x.target_guild)}` : ""}</span></td>
+              <td class="num">${x.amount ? num(x.amount) : "—"}</td>
+              <td class="num">${x.events || "—"}</td>
+              <td class="num">${x.casts || "—"}</td>
+              <td class="num">${x.effects || "—"}</td>
+              <td class="cl">${gvgHealSkillLines(x.skills)}</td></tr>`,
+          )
+          .join("")}</tbody>
+      </table></div>
+    </details>
+    <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(r.note)}</div>`;
+  insp.innerHTML = `
+    <h3>ГВГ · лечение и поддержка</h3>
+    <div class="kv">
+      <span class="k">Запись</span><span class="v">${picked.length > 1 ? `объединённый · ${picked.length}` : esc(rec.name)}</span>
+      <span class="k">Период</span><span class="v">${esc(period || "всё ГВГ")}</span>
+      <span class="k">Персонажей</span><span class="v">${r.players.length}</span>
+      <span class="k">Пар</span><span class="v">${r.pairs.length}</span>
+      <span class="k">Периоды</span><span class="v">${esc(r.periods.join(", ") || "—")}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">${esc(r.note)}</div>`;
+  const filter = pane.querySelector<HTMLInputElement>("#heal-filter");
+  if (filter) {
+    filter.oninput = () => {
+      s.healQuery = filter.value;
+      const q = filter.value.trim().toLowerCase();
+      let shown = 0;
+      pane.querySelectorAll<HTMLElement>("#gvg-heal-players tbody tr[data-heal-player]").forEach((tr) => {
+        const ok = !q || (tr.dataset.healSearch ?? "").includes(q);
+        tr.style.display = ok ? "" : "none";
+        if (ok) shown += 1;
+      });
+      const count = pane.querySelector("#heal-count");
+      if (count) count.textContent = `${shown} из ${r.players.length}`;
+    };
+  }
+  const detail = pane.querySelector<HTMLElement>("[data-heal-detail]");
+  pane.querySelectorAll<HTMLElement>("#gvg-heal-players tbody tr[data-heal-player]").forEach((tr) => {
+    tr.onclick = () => {
+      const id = Number(tr.dataset.healPlayer) || 0;
+      pane.querySelectorAll<HTMLElement>("#gvg-heal-players tr.sel").forEach((x) => x.classList.remove("sel"));
+      tr.classList.add("sel");
+      if (detail) {
+        detail.innerHTML = gvgHealPlayerDetailHtml(r, id);
+        detail.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    };
+  });
+  const csvBtn = pane.querySelector<HTMLElement>("[data-heal-csv]");
+  if (csvBtn) {
+    csvBtn.onclick = async () => {
+      const escCsv = (v: string | number) => {
+        const s = String(v ?? "");
+        return /[";\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const line = (cells: (string | number)[]) => cells.map(escCsv).join(";");
+      const lines: string[] = [];
+      lines.push(line(["ПЕРСОНАЖИ"]));
+      lines.push(line(["Персонаж", "Класс", "Клан", "Вылечил", "Получено лечения", "Событий 602", "Применений 85", "Эффектов 139", "Очищение", "Рассеивание", "Спасение", "Контроль", "Целей", "Навыки"]));
+      for (const p of r.players) {
+        lines.push(line([p.nick, p.class, p.guild, p.heal_out, p.heal_in, p.heal_events_out, p.casts_out, p.effects_out, p.cleanse, p.dispel, p.save, p.control, p.targets, p.skills.map((k) => `${k.name} [${k.kind}]`).join("; ")]));
+      }
+      lines.push("");
+      lines.push(line(["ПАРЫ"]));
+      lines.push(line(["Лекарь", "Цель", "Лечение", "Событий 602", "Применений 85", "Эффектов 139", "Навыки"]));
+      for (const x of r.pairs) {
+        lines.push(line([x.healer_nick, x.target_nick, x.amount, x.events, x.casts, x.effects, x.skills.map((k) => `${k.name} [${k.kind}]`).join("; ")]));
+      }
+      try {
+        const path = await saveTextFile("\uFEFF" + lines.join("\r\n") + "\r\n", `ГВГ_лечение_${period || "всё"}`, "csv");
+        if (path) alert("Сохранено:\n" + path);
+      } catch (e) {
+        alert(String(e));
+      }
+    };
+  }
 }
 
 /** «Владение катами»: раздел зарезервирован, данных пока нет. */
@@ -3410,6 +3769,7 @@ async function drawPlayers(
       p.guild,
       num(p.damage_out),
       num(p.damage_in),
+      num(p.script_damage ?? 0),
       num(p.heal_out),
       num(p.heal_in),
       String(p.kills),
@@ -3429,7 +3789,7 @@ async function drawPlayers(
   mountGrid(
     pane,
     "players-grid",
-    ["Персонаж", "Класс", "Клан", "Итоговый урон", "Полученный урон", "Вылечил", "Получено лечения", "Убил", "Умер", "K/D", "Машина, с", "Подхватов (окон)"],
+    ["Персонаж", "Класс", "Клан", "Итоговый урон", "Полученный урон", "Скрипт-урон", "Вылечил", "Получено лечения", "Убил", "Умер", "K/D", "Машина, с", "Подхватов (окон)"],
     rows,
     {
       sortColumns: {
@@ -3437,9 +3797,10 @@ async function drawPlayers(
         4: (x) => Number((x[4] || "").replace(/\s/g, "")) || 0,
         5: (x) => Number((x[5] || "").replace(/\s/g, "")) || 0,
         6: (x) => Number((x[6] || "").replace(/\s/g, "")) || 0,
-        9: (x) => Number(x[9]) || 0,
-        10: (x) => Number((x[10] || "").replace(/\s/g, "")) || 0,
+        7: (x) => Number((x[7] || "").replace(/\s/g, "")) || 0,
+        10: (x) => Number(x[10]) || 0,
         11: (x) => Number((x[11] || "").replace(/\s/g, "")) || 0,
+        12: (x) => Number((x[12] || "").replace(/\s/g, "")) || 0,
       },
     },
   );

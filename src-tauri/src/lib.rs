@@ -3,7 +3,7 @@
 //! Интерфейс на TypeScript вызывает эти команды через Tauri. Свои данные
 //! лежат в `Данные`, записи — в `Данные\Записи`; PWtool читается только для импорта.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::io::BufWriter;
 use std::process::{Child, Command, Stdio};
@@ -1480,6 +1480,17 @@ fn live_rpc_db(
             &rpc_strings(&args, "sessions")?,
             &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
         )?),
+        "gvg_heal" => rpc_out(gvg::heal_report(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
+        "gvg_effects" => rpc_out(gvg::effects(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            rpc_req_u32(&args, "id")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
         other => Err(format!("RPC: неизвестная команда {other}")),
     }
 }
@@ -1907,34 +1918,114 @@ fn pick_files(filters: Vec<String>) -> Vec<String> {
 struct LiveKeys {
     /// Сколько разных ключевых пар выведено (новые после перезахода растут).
     keys: usize,
-    /// Фоновый поиск ключей уже запущен: второй раз не запускаем.
-    scanning: bool,
-    last_size: u64,
-    last_check: Instant,
-    /// Пауза до следующего поиска: зависит от размера pcap (10–60 с).
-    interval: f64,
-}
-
-/// Число уникальных ключевых пар среди выведенных ключей.
-fn distinct_key_count(derived: &[pwkeys::DerivedKey]) -> usize {
-    derived
-        .iter()
-        .map(|k| (k.kc, k.ks))
-        .collect::<BTreeSet<_>>()
-        .len()
 }
 
 struct CaptureHandle {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// Поток живой расшифровки: пишет потоки в `расшифровка\` во время записи.
+    live_thread: JoinHandle<()>,
     writer: Arc<Mutex<pwcap::pcapio::PcapWriter<BufWriter<std::fs::File>>>>,
     pcap: PathBuf,
     packets: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     /// Сколько пакетов отброшено фильтром чужих протоколов/портов.
     skipped: Arc<AtomicU64>,
+    /// Расшифровано пакетов живым декодером.
+    decoded_packets: Arc<Mutex<u64>>,
     started: Instant,
     live: Arc<Mutex<LiveKeys>>,
+}
+
+/// Фоновый живой декодер: принимает сырые IP-пакеты во время записи,
+/// сразу выводит ключи из рукопожатий и пишет расшифрованные потоки в
+/// `<запись>\расшифровка\` + `времена.json`.
+#[allow(clippy::too_many_arguments)]
+fn live_decoder_loop(
+    live_rx: std::sync::mpsc::Receiver<(f64, Vec<u8>)>,
+    keys_path: PathBuf,
+    streams_dir: PathBuf,
+    stop_live: Arc<AtomicBool>,
+    live: Arc<Mutex<LiveKeys>>,
+    decoded_packets: Arc<Mutex<u64>>,
+    live_times: Arc<Mutex<BTreeMap<usize, PacketTimes>>>,
+) {
+    let store = pwcap::KeyStore::new(Some(&keys_path.display().to_string()));
+    let mut engine = pwcap::Engine::new(Some(store), 29000);
+    engine.add_sink(Box::new(StreamSink {
+        dir: streams_dir.clone(),
+        files: BTreeMap::new(),
+        conns: BTreeMap::new(),
+        packets: decoded_packets,
+        times: live_times.clone(),
+    }));
+    let mut deriver = pwkeys::LiveDeriver::new();
+    let mut key_pairs: HashSet<([u8; 16], [u8; 16])> = HashSet::new();
+    let mut frames = 0u64;
+    let mut last_times = Instant::now();
+    let write_times = |times: &Arc<Mutex<BTreeMap<usize, PacketTimes>>>, dir: &Path| {
+        let Ok(t) = times.lock() else { return };
+        if t.is_empty() {
+            return;
+        }
+        let Ok(json) = serde_json::to_string(&*t) else { return };
+        let tmp = dir.join("времена.json.tmp");
+        let dst = dir.join("времена.json");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&dst);
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    };
+    loop {
+        if stop_live.load(Ordering::SeqCst) {
+            break;
+        }
+        match live_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok((ts, data)) => {
+                frames += 1;
+                if let Some(seg) = pwcap::net::parse_frame(&data, 101, ts) {
+                    let fresh = deriver.feed(&seg);
+                    if !fresh.is_empty() {
+                        let mut lines = Vec::new();
+                        for k in &fresh {
+                            if key_pairs.insert((k.kc, k.ks)) {
+                                if let Ok(mut l) = live.lock() {
+                                    l.keys = key_pairs.len();
+                                }
+                            }
+                            lines.push(format!(
+                                "conn={}|kc={}|ks={}",
+                                k.conn,
+                                pwkeys::hex(&k.kc),
+                                pwkeys::hex(&k.ks)
+                            ));
+                        }
+                        let _ = merge_key_lines(&keys_path, lines.clone());
+                        if let Some(ks) = engine.keystore_mut() {
+                            for line in &lines {
+                                ks.add_line(line);
+                            }
+                        }
+                        engine.poll();
+                    }
+                    engine.feed_segment(&seg);
+                    if frames % 256 == 0 {
+                        engine.poll();
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                engine.poll();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if last_times.elapsed() >= Duration::from_millis(500) {
+            write_times(&live_times, &streams_dir);
+            last_times = Instant::now();
+        }
+    }
+    engine.close();
+    write_times(&live_times, &streams_dir);
 }
 
 /// Состояние записи для индикатора в интерфейсе.
@@ -1949,6 +2040,8 @@ struct CaptureStatus {
     seconds: f64,
     handshakes: usize,
     keys: usize,
+    /// Сколько пакетов уже расшифровано в файлы во время записи.
+    decoded_packets: u64,
 }
 
 /// Общее состояние записи: одновременно идёт не более одной.
@@ -2335,6 +2428,33 @@ fn start_capture(
     let bytes = Arc::new(AtomicU64::new(0));
     let skipped = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
+    // Живая расшифровка: часовой поток пакетов сразу идёт в движок, а
+    // расшифрованные потоки пишутся в `расшифровка\` ещё до остановки записи.
+    let streams_dir = dir.join("расшифровка");
+    std::fs::create_dir_all(&streams_dir).map_err(|e| e.to_string())?;
+    let decoded_packets = Arc::new(Mutex::new(0u64));
+    let live_times = Arc::new(Mutex::new(BTreeMap::<usize, PacketTimes>::new()));
+    let live = Arc::new(Mutex::new(LiveKeys { keys: 0 }));
+    let (live_tx, live_rx) = std::sync::mpsc::channel::<(f64, Vec<u8>)>();
+    let live_thread = {
+        let keys_path = paths::keys_path();
+        let streams_dir = streams_dir.clone();
+        let stop_live = stop.clone();
+        let live = live.clone();
+        let decoded_packets = decoded_packets.clone();
+        let live_times = live_times.clone();
+        std::thread::spawn(move || {
+            live_decoder_loop(
+                live_rx,
+                keys_path,
+                streams_dir,
+                stop_live,
+                live,
+                decoded_packets,
+                live_times,
+            );
+        })
+    };
     let mut threads = Vec::new();
     for mut cap in caps {
         let writer = writer.clone();
@@ -2342,6 +2462,7 @@ fn start_capture(
         let packets = packets.clone();
         let bytes = bytes.clone();
         let skipped = skipped.clone();
+        let live_tx = live_tx.clone();
         threads.push(std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
             while !stop.load(Ordering::SeqCst) {
@@ -2355,9 +2476,11 @@ fn start_capture(
                         }
                         packets.fetch_add(1, Ordering::Relaxed);
                         bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        let ts = now_ts();
                         if let Ok(mut w) = writer.lock() {
-                            let _ = w.write_packet(now_ts(), &buf[..n]);
+                            let _ = w.write_packet(ts, &buf[..n]);
                         }
+                        let _ = live_tx.send((ts, buf[..n].to_vec()));
                     }
                     Ok(None) => continue,
                     Err(_) => break,
@@ -2365,22 +2488,19 @@ fn start_capture(
             }
         }));
     }
+    drop(live_tx);
     *guard = Some(CaptureHandle {
         stop,
         threads,
+        live_thread,
         writer,
         pcap: pcap.clone(),
         packets,
         bytes,
         skipped,
+        decoded_packets,
         started,
-        live: Arc::new(Mutex::new(LiveKeys {
-            keys: 0,
-            scanning: false,
-            last_size: 0,
-            last_check: Instant::now(),
-            interval: 10.0,
-        })),
+        live,
     });
     Ok(pcap.display().to_string())
 }
@@ -2422,6 +2542,7 @@ fn stop_capture_inner(state: &CaptureState) -> Result<Option<String>, String> {
         if let Ok(mut w) = h.writer.lock() {
             let _ = w.flush();
         }
+        let _ = h.live_thread.join();
         return Ok(Some(h.pcap.display().to_string()));
     }
     Ok(None)
@@ -2432,48 +2553,13 @@ fn stop_capture(state: tauri::State<CaptureState>) -> Result<Option<String>, Str
     stop_capture_inner(&state)
 }
 
-/// Текущее состояние записи: пакеты, байты, секунды, ключи.
+/// Текущее состояние записи: пакеты, байты, секунды, ключи, живая расшифровка.
 #[tauri::command]
 fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(h) = guard.as_ref() {
-        let mut live = h.live.lock().map_err(|e| e.to_string())?;
-        // Рукопожатие может случиться в любой момент: долгий вход, перезаход
-        // в игру или смена персонажа открывают новое соединение с новыми
-        // ключами. Поэтому ищем ключи на протяжении всей записи, а не только
-        // пока ключей ещё нет. Чтение идёт в отдельном потоке, с растущей
-        // паузой (зависит от размера файла), чтобы не тормозить окно.
-        if !live.scanning && live.last_check.elapsed().as_secs_f64() >= live.interval {
-            if let Ok(mut w) = h.writer.lock() {
-                let _ = w.flush();
-            }
-            let size = std::fs::metadata(&h.pcap).map(|m| m.len()).unwrap_or(0);
-            if size > 24 && size > live.last_size {
-                live.scanning = true;
-                live.last_size = size;
-                live.last_check = Instant::now();
-                // Маленькие записи перепроверяем каждые 10 с, большие — реже.
-                let max_interval = (size as f64 / (10.0 * 1024.0 * 1024.0)).clamp(10.0, 60.0);
-                live.interval = (live.interval * 1.5).clamp(10.0, max_interval);
-                let pcap = h.pcap.clone();
-                let live2 = h.live.clone();
-                std::thread::spawn(move || {
-                    let derived = pwkeys::derive(&pcap);
-                    let unique = distinct_key_count(&derived);
-                    if let Ok(mut l) = live2.lock() {
-                        // Новые ключи после перезахода: сбрасываем паузу,
-                        // чтобы следующие проверки шли чаще.
-                        if unique > l.keys {
-                            l.interval = 10.0;
-                        }
-                        l.keys = unique;
-                        l.scanning = false;
-                        l.last_check = Instant::now();
-                    }
-                });
-            }
-        }
-        let keys = live.keys;
+        let keys = h.live.lock().map(|l| l.keys).unwrap_or(0);
+        let decoded_packets = h.decoded_packets.lock().map(|n| *n).unwrap_or(0);
         Ok(CaptureStatus {
             running: true,
             pcap: h.pcap.display().to_string(),
@@ -2483,6 +2569,7 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             seconds: h.started.elapsed().as_secs_f64(),
             handshakes: keys,
             keys,
+            decoded_packets,
         })
     } else {
         Ok(CaptureStatus {
@@ -2494,6 +2581,7 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             seconds: 0.0,
             handshakes: 0,
             keys: 0,
+            decoded_packets: 0,
         })
     }
 }
@@ -2781,6 +2869,97 @@ fn concat_tables(items: Vec<TableData>) -> TableData {
     TableData { header, rows }
 }
 
+/// Слить простой событийный CSV (применения навыков/эффекты) из нескольких
+/// потоков: владельцы призывов переносятся, строки сортируются по времени,
+/// дубли из разных потоков в пределах `tol` секунд отбрасываются.
+fn merge_event_csv(
+    dst: &Path,
+    reports: &[(PathBuf, parse::ParseReport)],
+    file: &str,
+    key_names: &[&str],
+    tol: f64,
+) -> Result<usize, String> {
+    let mut header: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for (dir, _) in reports {
+        if let Ok((h, rs)) = read_csv(&dir.join(file)) {
+            if header.is_empty() {
+                header = h;
+                header.push("поток".into());
+            }
+            let idx = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(".conn"))
+                .unwrap_or("0")
+                .to_string();
+            rows.extend(rs.into_iter().map(|mut r| {
+                r.push(idx.clone());
+                r
+            }));
+        }
+    }
+    if rows.is_empty() {
+        let _ = std::fs::remove_file(dst.join(file));
+        return Ok(0);
+    }
+    let col = |name: &str| header.iter().position(|x| x == name);
+    for (id_name, owner_name) in [("источник", "источник_владелец"), ("цель", "цель_владелец")] {
+        let (Some(ii), Some(oi)) = (col(id_name), col(owner_name)) else {
+            continue;
+        };
+        let mut owners: HashMap<String, String> = HashMap::new();
+        for r in &rows {
+            let id = r.get(ii).cloned().unwrap_or_default();
+            let own = r.get(oi).cloned().unwrap_or_default();
+            if !id.is_empty() && !own.is_empty() {
+                owners.entry(id).or_insert(own);
+            }
+        }
+        for r in &mut rows {
+            let id = r.get(ii).cloned().unwrap_or_default();
+            if let Some(own) = owners.get(&id) {
+                if r.get(oi).map(String::as_str).unwrap_or_default().is_empty() {
+                    if let Some(slot) = r.get_mut(oi) {
+                        *slot = own.clone();
+                    }
+                }
+            }
+        }
+    }
+    let ti = col("время").unwrap_or(0);
+    rows.sort_by(|a, b| {
+        let av: f64 = a.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        let bv: f64 = b.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let pi = col("поток");
+    let keys: Vec<usize> = key_names.iter().filter_map(|n| col(n)).collect();
+    if let (Some(ti), Some(pi), Some(_)) = (col("время"), pi, keys.first()) {
+        let mut recent: HashMap<Vec<String>, Vec<(f64, String)>> = HashMap::new();
+        rows.retain(|r| {
+            let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let stream = r.get(pi).cloned().unwrap_or_default();
+            let k: Vec<String> = keys
+                .iter()
+                .map(|&i| r.get(i).cloned().unwrap_or_default())
+                .collect();
+            let entries = recent.entry(k).or_default();
+            entries.retain(|(et, _)| t - *et <= tol + 0.5);
+            let duplicate = entries
+                .iter()
+                .any(|(et, es)| es != &stream && (t - *et).abs() <= tol);
+            if duplicate {
+                return false;
+            }
+            entries.push((t, stream));
+            true
+        });
+    }
+    write_csv(&dst.join(file), &header, &rows)?;
+    Ok(rows.len())
+}
+
 /// Свести разборы отдельных соединений в общую папку.
 fn merge_parses(
     dst: &Path,
@@ -3038,6 +3217,20 @@ fn merge_parses(
     } else {
         let _ = std::fs::remove_file(dst.join("heal_events.csv"));
     }
+    report.casts = merge_event_csv(
+        dst,
+        reports,
+        "skill_casts.csv",
+        &["источник", "цель", "навык"],
+        2.0,
+    )?;
+    report.effects = merge_event_csv(
+        dst,
+        reports,
+        "effect_events.csv",
+        &["источник", "цель", "навык", "флаги"],
+        2.0,
+    )?;
 
     // Смерти игроков: строки всех соединений, по времени. Повтор из другого
     // потока в пределах 2 с — тот же самый наблюдаемый бой, не складываем.
@@ -4687,6 +4880,33 @@ fn gvg_focus_export(
         .collect::<Vec<_>>())
 }
 
+/// Подробный разбор лечения и поддержки ГВГ по выбранным записям.
+#[tauri::command]
+fn gvg_heal(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+    date: Option<String>,
+) -> Result<gvg::GvgHealReport, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::heal_report(&db, &sessions, &event_period(period, date))
+}
+
+/// Эффекты навыков на выбранном персонаже для таймлайна бафов/дебафов.
+#[tauri::command]
+fn gvg_effects(
+    state: tauri::State<DbState>,
+    sessions: Vec<String>,
+    id: u32,
+    period: Option<String>,
+    date: Option<String>,
+) -> Result<gvg::GvgEffects, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    db.ensure_synced()?;
+    gvg::effects(&db, &sessions, id, &event_period(period, date))
+}
+
 /// Удары между двумя персонажами: A по B и B по A.
 #[tauri::command]
 fn gvg_duel(
@@ -5801,7 +6021,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -5839,6 +6059,200 @@ mod tests {
             ) {
                 Ok(msg) => println!("   {msg}"),
                 Err(e) => println!("   ОШИБКА: {e}"),
+            }
+        }
+    }
+
+    /// Диагностика лечения/поддержки и эффектов ГВГ:
+    /// `PW_GVG_HEAL=1 PW_GVG_SESSION="...\13.12 ГВГ объединенный" cargo test --lib print_gvg_heal_if_requested -- --nocapture`.
+    #[test]
+    fn print_gvg_heal_if_requested() {
+        if std::env::var_os("PW_GVG_HEAL").is_none() {
+            return;
+        }
+        let session = std::env::var("PW_GVG_SESSION").expect("PW_GVG_SESSION");
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        let r = gvg::heal_report(&db, std::slice::from_ref(&session), "").unwrap();
+        println!(
+            "лечение: {} · событий 602: {} · применений 85: {} · эффектов 139: {} · игроков: {} · пар: {}",
+            r.total_heal, r.total_events, r.total_casts, r.total_effects, r.players.len(), r.pairs.len()
+        );
+        for p in r.players.iter().take(12) {
+            println!(
+                "  {} ({}) · вылечил {} · принял {} · событ. {} · прим. {} · эфф. {} · очист {} · рассеив {} · спас {} · контроль {} · целей {} · навыков {}",
+                p.nick, p.class, p.heal_out, p.heal_in, p.heal_events_out, p.casts_out, p.effects_out,
+                p.cleanse, p.dispel, p.save, p.control, p.targets, p.skills.len()
+            );
+        }
+        let dispellers: Vec<&gvg::GvgHealPlayer> = r.players.iter().filter(|p| p.dispel > 0).collect();
+        println!(
+            "рассеиватели ({}): {}",
+            dispellers.len(),
+            dispellers.iter().take(8).map(|p| format!("{}:{}", p.nick, p.dispel)).collect::<Vec<_>>().join(", ")
+        );
+        if let Some(first) = r.players.first() {
+            let e = gvg::effects(&db, std::slice::from_ref(&session), first.id, "").unwrap();
+            println!(
+                "эффекты {}: событий {}, span {:.1}, первые: {:?}",
+                first.nick,
+                e.events.len(),
+                e.span,
+                e.events.iter().take(5).map(|x| format!("{:.1} {} [{}] от {}", x.t, x.name, x.kind, x.source_nick)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Проверка живой расшифровки на готовом pcap:
+    /// `PW_LIVE_REPLAY=1 PW_LIVE_PCAP="...\запись.pcap" cargo test --lib live_decode_replay_if_requested -- --nocapture`.
+    #[test]
+    fn live_decode_replay_if_requested() {
+        if std::env::var_os("PW_LIVE_REPLAY").is_none() {
+            return;
+        }
+        let pcap = std::env::var("PW_LIVE_PCAP").expect("PW_LIVE_PCAP");
+        let dir = std::env::temp_dir().join(format!(
+            "pw-live-replay-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        let streams = dir.join("расшифровка");
+        std::fs::create_dir_all(&streams).unwrap();
+        // Пустой файл ключей: проверяем, что живой анализатор сам выводит
+        // ключи из рукопожатия в потоке.
+        let keys = dir.join("keys.txt");
+        std::fs::write(&keys, "").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<(f64, Vec<u8>)>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(LiveKeys { keys: 0 }));
+        let decoded = Arc::new(Mutex::new(0u64));
+        let times = Arc::new(Mutex::new(BTreeMap::<usize, PacketTimes>::new()));
+        let streams2 = streams.clone();
+        let keys2 = keys.clone();
+        let stop2 = stop.clone();
+        let live2 = live.clone();
+        let decoded2 = decoded.clone();
+        let times2 = times.clone();
+        let handle = std::thread::spawn(move || {
+            live_decoder_loop(rx, keys2, streams2, stop2, live2, decoded2, times2);
+        });
+        let mut rd = PcapInput::open(&pcap).unwrap();
+        let linktype = rd.linktype();
+        let mut n = 0usize;
+        while let Ok(Some((ts, data))) = rd.next() {
+            if linktype == 101 {
+                tx.send((ts, data)).unwrap();
+                n += 1;
+            }
+        }
+        drop(tx);
+        handle.join().unwrap();
+        println!(
+            "live replay: кадров {}, ключей {}, пакетов {}, файлов потоков {}, времена: {}",
+            n,
+            live.lock().unwrap().keys,
+            *decoded.lock().unwrap(),
+            std::fs::read_dir(&streams).map(|rd| rd.flatten().count()).unwrap_or(0),
+            streams.join("времена.json").is_file()
+        );
+        if linktype == 101 {
+            assert!(streams.join("времена.json").is_file(), "нет времена.json");
+            assert!(
+                std::fs::read_dir(&streams)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with("s2c")),
+                "нет расшифрованного s2c"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Диагностика Арены: `PW_ARENA_CHECK=1 cargo test --lib print_arena_check_if_requested -- --nocapture`.
+    #[test]
+    fn print_arena_check_if_requested() {
+        if std::env::var_os("PW_ARENA_CHECK").is_none() {
+            return;
+        }
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        let mut names: HashMap<u32, String> = HashMap::new();
+        if let Ok(mut stmt) = db.connection().prepare("SELECT id,name FROM skill_names") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))) {
+                for (id, name) in rows.flatten() {
+                    names.insert(id, name);
+                }
+            }
+        }
+        let report = arena::build_report(&names);
+        println!("матчей: {}, записей: {}", report.matches.len(), report.sessions);
+        let session_filter =
+            std::env::var("PW_ARENA_SESSION").unwrap_or_else(|_| "16-12-2026 22-30".into());
+        let name_filter = std::env::var("PW_ARENA_NAME").unwrap_or_default();
+        let mut selected: Vec<&arena::ArenaMatch> = report
+            .matches
+            .iter()
+            .filter(|m| m.session.contains(&session_filter))
+            .collect();
+        if !name_filter.is_empty() {
+            selected.retain(|m| {
+                m.participants
+                    .iter()
+                    .any(|p| p.name.to_lowercase().contains(&name_filter.to_lowercase()))
+            });
+        }
+        for m in &selected {
+            println!(
+                "БОЙ {} поток {} · команды {:?} · счёт {:?} · начало {:?} · время {} · урон {} · скрипт {} ({} уд.) · лечение {} событ. · прим. 85: {} · эффектов 139: {} · поддержка: {}",
+                m.session, m.stream, m.teams, m.score, m.started_at, m.duration, m.hits,
+                m.script_damage, m.script_hits,
+                m.heal_events.len(), m.heal_casts.len(), m.effects.len(),
+                m.support_casts.len()
+            );
+            for p in &m.participants {
+                let heal_out: u64 = m
+                    .heal_events
+                    .iter()
+                    .filter(|h| h.caster_name == p.name)
+                    .map(|h| h.amount)
+                    .sum();
+                let heal_in: u64 = m
+                    .heal_events
+                    .iter()
+                    .filter(|h| h.target_name == p.name)
+                    .map(|h| h.amount)
+                    .sum();
+                println!(
+                    "  ИГРОК {} [{}] {} · урон {}/{} · лечение {}/{}",
+                    p.name, p.class, p.clan, p.damage_out, p.damage_in, heal_out, heal_in
+                );
+            }
+            let mut heals: Vec<_> = m.heal_events.iter().collect();
+            heals.sort_by(|a, b| {
+                a.t.unwrap_or(f64::INFINITY)
+                    .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for h in heals {
+                println!(
+                    "  ЛЕЧЕНИЕ t={:?} {} -> {} · {} ({}) · +{}",
+                    h.t, h.caster_name, h.target_name, h.name, h.skill, h.amount
+                );
+            }
+            for c in &m.heal_casts {
+                println!(
+                    "  ПРИМЕНЕНИЕ t={:?} {} -> {} · {} ({})",
+                    c.t, c.caster_name, c.target_name, c.name, c.skill
+                );
+            }
+        }
+        if std::env::var_os("PW_ARENA_DUMP").is_some() {
+            let dir = data_root().join("отчёты").join("Арена");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("debug_matches.json");
+            if let Ok(text) = serde_json::to_string_pretty(&selected) {
+                let _ = std::fs::write(&path, text);
+                println!("дамп: {}", path.display());
             }
         }
     }
