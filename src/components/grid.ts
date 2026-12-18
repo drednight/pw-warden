@@ -77,6 +77,31 @@ function multiSummary(sel: SelectFilter, raw: string): string {
 }
 
 const KEY = (id: string) => `pwgrid:${id}`;
+const VIEWS_KEY = (id: string) => `pwgrid:${id}:views`;
+
+/** Именованный вид: сохранённые фильтры, сортировка, колонки и поиск. */
+interface SavedView {
+  prefs: Prefs;
+  query: string;
+}
+
+function loadViews(id: string): Record<string, SavedView> {
+  try {
+    const raw = localStorage.getItem(VIEWS_KEY(id));
+    if (raw) return JSON.parse(raw) as Record<string, SavedView>;
+  } catch {
+    /* повреждённые виды сбрасываются */
+  }
+  return {};
+}
+
+function saveViews(id: string, views: Record<string, SavedView>): void {
+  try {
+    localStorage.setItem(VIEWS_KEY(id), JSON.stringify(views));
+  } catch {
+    /* нет доступа к localStorage */
+  }
+}
 
 function loadPrefs(id: string, defaultWrap = false): Prefs {
   try {
@@ -161,7 +186,13 @@ function autoSelectFilters(
   return out;
 }
 
-function toolbarHtml(header: string[], p: Prefs, actions: Action[], expand: boolean): string {
+function toolbarHtml(
+  header: string[],
+  p: Prefs,
+  actions: Action[],
+  expand: boolean,
+  viewNames: string[],
+): string {
   return `<div class="toolbar">
     <input type="search" placeholder="поиск по строкам…" data-gsearch />
     <span class="grow"></span>
@@ -172,6 +203,22 @@ function toolbarHtml(header: string[], p: Prefs, actions: Action[], expand: bool
             .join("")}</select></label>`
       : ""}
     ${expand ? `<button class="btn sm" data-gact="expand" title="Открыть таблицу в большом окне">⤢</button>` : ""}
+    <details class="colmenu"><summary class="btn sm">Виды ▾</summary>
+      <div class="pop">
+        <div style="display:flex;gap:4px;margin-bottom:6px">
+          <input data-view-name placeholder="название вида" style="flex:1;min-width:110px;background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--text);font-size:12px;padding:3px 6px" />
+          <button class="btn sm" data-view-save title="Сохранить текущие фильтры как вид">＋</button>
+        </div>
+        ${viewNames.length
+          ? viewNames
+              .map(
+                (n) =>
+                  `<div style="display:flex;gap:4px;align-items:center;margin:2px 0"><button class="btn sm" data-view-load="${esc(n)}" style="flex:1;text-align:left">${esc(n)}</button><button class="btn sm danger" data-view-del="${esc(n)}" title="Удалить вид">×</button></div>`,
+              )
+              .join("")
+          : `<div class="muted" style="font-size:11px">нет сохранённых видов</div>`}
+      </div>
+    </details>
     <button class="btn sm" data-gact="reset" title="Сбросить поиск, фильтры и сортировку">Сброс</button>
     <button class="btn sm ${p.wrap ? "pri" : ""}" data-gact="wrap">Перенос</button>
     <button class="btn sm ${p.dense ? "pri" : ""}" data-gact="dense">Плотно</button>
@@ -320,6 +367,7 @@ export function mountGrid(
   const box = root.querySelector<HTMLElement>(`[data-gridbox="${id}"]`);
   if (!box) return;
   const prefs = loadPrefs(id, opts.defaultWrap);
+  let savedViews = loadViews(id);
   const noFilter = opts.noFilter ?? [];
   const numeric = numericColumns(rows);
   const numericKey = (i: number) => (r: string[]) =>
@@ -469,7 +517,9 @@ export function mountGrid(
 
   const draw = () => {
     closeMulti?.();
-    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, sortColumns, numeric, ranges, sort);
+    savedViews = loadViews(id);
+    const viewNames = Object.keys(savedViews).sort((a, b) => a.localeCompare(b, "ru"));
+    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false, viewNames) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, sortColumns, numeric, ranges, sort);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
@@ -586,6 +636,39 @@ export function mountGrid(
         const i = Number(cb.dataset.gcol);
         prefs.hidden = cb.checked ? prefs.hidden.filter((x) => x !== i) : [...prefs.hidden, i];
         savePrefs(id, prefs);
+        draw();
+      };
+    });
+    box.querySelectorAll<HTMLElement>("[data-view-save]").forEach((b) => {
+      b.onclick = () => {
+        const input = box.querySelector<HTMLInputElement>("[data-view-name]");
+        const name = input?.value.trim();
+        if (!name) {
+          input?.focus();
+          return;
+        }
+        savedViews[name] = { prefs: JSON.parse(JSON.stringify(prefs)), query };
+        saveViews(id, savedViews);
+        draw();
+      };
+    });
+    box.querySelectorAll<HTMLElement>("[data-view-load]").forEach((b) => {
+      b.onclick = () => {
+        const v = savedViews[b.dataset.viewLoad || ""];
+        if (!v) return;
+        Object.assign(prefs, JSON.parse(JSON.stringify(v.prefs)));
+        filters = { ...(prefs.filters ?? {}) };
+        ranges = { ...(prefs.ranges ?? {}) };
+        sort = prefs.sort;
+        query = v.query ?? "";
+        savePrefs(id, prefs);
+        draw();
+      };
+    });
+    box.querySelectorAll<HTMLElement>("[data-view-del]").forEach((b) => {
+      b.onclick = () => {
+        delete savedViews[b.dataset.viewDel || ""];
+        saveViews(id, savedViews);
         draw();
       };
     });

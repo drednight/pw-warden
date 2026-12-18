@@ -158,4 +158,20 @@ describe("mountGrid", () => {
     (box2.querySelector('[data-gact="reset"]') as HTMLElement).click();
     expect((box2.querySelector('[data-filter="1"]') as HTMLInputElement).value).toBe("");
   });
+
+  it("именованный вид возвращает сохранённые фильтры", () => {
+    const box = host("t");
+    mountGrid(box, "t", ["id", "Ник", "Статус"], rows(20));
+    const f = box.querySelector('[data-filter="1"]') as HTMLInputElement;
+    f.value = "Игрок 3";
+    f.dispatchEvent(new Event("input"));
+    const name = box.querySelector("[data-view-name]") as HTMLInputElement;
+    name.value = "мой вид";
+    (box.querySelector("[data-view-save]") as HTMLElement).click();
+    const f2 = box.querySelector('[data-filter="1"]') as HTMLInputElement;
+    f2.value = "";
+    f2.dispatchEvent(new Event("input"));
+    (box.querySelector('[data-view-load="мой вид"]') as HTMLElement).click();
+    expect((box.querySelector('[data-filter="1"]') as HTMLInputElement).value).toBe("игрок 3");
+  });
 });

@@ -1,8 +1,8 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgHistoryMany, gvgHistoryPdf, gvgJournal, gvgJournalPairs, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
-import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, FocusSupportEvent, FocusSupportSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
+import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, FocusSupportEvent, FocusSupportSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEvent, GvgEventRef, GvgFocus, GvgHistory, GvgJournal, GvgJournalPairs, GvgJournalRow, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport } from "../types";
 import { mountGrid } from "../components/grid";
 import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
@@ -34,8 +34,14 @@ interface InfoTab {
   html: string;
 }
 
+interface InfoHandle {
+  close: () => void;
+  /** Заменить содержимое вкладки (в т.ч. после асинхронной загрузки). */
+  setTab: (id: string, html: string) => void;
+}
+
 /** Небольшое модальное окно с вкладками. */
-function openInfoModal(title: string, tabs: InfoTab[]): void {
+function openInfoModal(title: string, tabs: InfoTab[]): InfoHandle {
   const list = tabs.length ? tabs : [{ id: "empty", label: "Нет данных", html: "" }];
   const overlay = document.createElement("div");
   overlay.className = "grid-modal";
@@ -68,6 +74,13 @@ function openInfoModal(title: string, tabs: InfoTab[]): void {
     document.removeEventListener("keydown", onKey);
   };
   document.addEventListener("keydown", onKey);
+  const setTab = (id: string, html: string) => {
+    const tab = list.find((t) => t.id === id);
+    if (tab) tab.html = html;
+    const btn = overlay.querySelector<HTMLElement>(`[data-info-tab="${id}"]`);
+    if (btn?.classList.contains("on")) body.innerHTML = html;
+  };
+  return { close, setTab };
 }
 
 /** Таблица событий одного навыка: время, направление, цель и сумма. */
@@ -142,6 +155,7 @@ const VIEWS = [  ["summary", "◈", "Сводка"],
   ["gvg_focus", "☄", "ГВГ · по игроку"],
   ["gvg_assist", "⚑", "ГВГ · ассист"],
   ["gvg_deaths", "☠", "ГВГ · смерти"],
+  ["journal", "▤", "Журнал ГВГ"],
   ["players", "★", "Итоги игроков"],
   ["zone", "◎", "Монитор зоны"],
   ["history", "♜", "История гильдии"],
@@ -160,6 +174,7 @@ const GVG_VIEW_IDS: ViewId[] = [
   "gvg_focus",
   "gvg_assist",
   "gvg_deaths",
+  "journal",
   "players",
 ];
 
@@ -250,6 +265,8 @@ interface State {
   focusId?: number;
   focusPeriod?: string;
   focusQuery?: string;
+  journal?: GvgJournal;
+  journalKey?: string;
   playersReport?: PlayersReport;
   playersKey?: string;
   playersPeriod?: string;
@@ -441,6 +458,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     "gvg_focus",
     "gvg_assist",
     "gvg_deaths",
+    "journal",
     "players",
   ]);
   let views = opts?.gvgOnly ? VIEWS.filter(([id]) => gvgIds.has(id as ViewId)) : VIEWS;
@@ -1436,6 +1454,8 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
       await drawGvgAssist(s, rec, list, pane, insp);
     } else if (s.view === "gvg_deaths") {
       await drawGvgDeaths(s, rec, list, pane, insp);
+    } else if (s.view === "journal") {
+      await drawGvgJournal(s, rec, list, pane, insp);
     } else if (s.view === "players") {
       await drawPlayers(s, rec, list, pane, insp);
     } else if (s.view === "cats") {
@@ -1789,6 +1809,8 @@ function dropGvgCaches(s: State): void {
   s.gvgRec = undefined;
   s.gvgAll = undefined;
   s.gvgAllKey = undefined;
+  s.journal = undefined;
+  s.journalKey = undefined;
 }
 
 function recListPick(s: State, picked: Set<string>): string {
@@ -2807,6 +2829,139 @@ async function drawGvgFocus(
         : `<div class="muted" style="font-size:12px">Выберите персонажа, чтобы увидеть, кто его бил и кого бил он.</div>`
     }
     <div class="muted" style="font-size:12px;margin-top:8px">${esc(f.note)}</div>`;
+}
+
+/** Модалка строки журнала: сводка и распределение по 30-секундным корзинам. */
+function journalPairsHtml(x: GvgJournalPairs): string {
+  if (!x.pairs.length) return `<div class="muted" style="font-size:12px">Пар нет.</div>`;
+  const rows = x.pairs
+    .map(
+      (p) => `<tr>
+        <td class="nm">${esc(p.actor_name || "#" + p.actor)}</td>
+        <td class="nm">${esc(p.target_name || "#" + p.target)}</td>
+        <td class="num">${p.hits}</td>
+        <td class="num">${p.amount ? num(p.amount) : "—"}</td>
+        <td class="num">${clockSec(p.first)}</td>
+        <td class="num">${clockSec(p.last)}</td>
+      </tr>`,
+    )
+    .join("");
+  return `${x.note ? `<div class="muted" style="font-size:11px;margin-bottom:5px">${esc(x.note)}</div>` : ""}
+    <table class="gvg-table"><thead><tr><th>Кто</th><th>Кого</th><th>Срабатываний</th><th>Сумма</th><th>Первое</th><th>Последнее</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+/** Модалка строки журнала: сводка, корзины по времени и пары «кто → кого». */
+function journalRowDetails(r: GvgJournalRow, sessions: string[], period: string, date?: string): void {
+  const bucketRows = r.buckets
+    .map(
+      (b) => `<tr>
+        <td class="num">${clockSec(b.t)}</td>
+        <td class="num">${b.hits}</td>
+        <td class="num">${b.amount ? num(b.amount) : "—"}</td>
+      </tr>`,
+    )
+    .join("");
+  const dlg = openInfoModal(`${r.kind} · ${r.skill_name}`, [
+    {
+      id: "summary",
+      label: "Сводка",
+      html: `<div class="info-kv">
+        <span class="k">Тип</span><span>${esc(r.kind)}</span>
+        <span class="k">Навык</span><span>${skillIconHtml(r.skill)}${esc(r.skill_name)} <span class="muted">#${r.skill}</span></span>
+        <span class="k">Игроков / целей</span><span>${r.actors} / ${r.targets}</span>
+        <span class="k">Срабатываний</span><span>${r.hits}</span>
+        <span class="k">Сумма</span><span>${r.amount ? num(r.amount) : "—"}</span>
+        <span class="k">Первое / последнее</span><span>${clockSec(r.first)} – ${clockSec(r.last)}</span>
+      </div>`,
+    },
+    {
+      id: "time",
+      label: "По времени",
+      html: r.buckets.length
+        ? `<table class="gvg-table"><thead><tr><th>Время</th><th>Срабатываний</th><th>Сумма</th></tr></thead><tbody>${bucketRows}</tbody></table>`
+        : `<div class="muted" style="font-size:12px">Нет данных по времени.</div>`,
+    },
+    { id: "pairs", label: "Пары", html: `<div class="muted" style="font-size:12px">Загрузка…</div>` },
+  ]);
+  void gvgJournalPairs(sessions, r.kind, r.skill, period || undefined, date)
+    .then((x) => dlg.setTab("pairs", journalPairsHtml(x)))
+    .catch((e) => dlg.setTab("pairs", `<div class="muted" style="font-size:12px">${esc(String(e))}</div>`));
+}
+
+async function drawGvgJournal(
+  s: State,
+  rec: Recording | undefined,
+  list: HTMLElement,
+  pane: HTMLElement,
+  insp: HTMLElement,
+): Promise<void> {
+  if (s.gvgPick === undefined) s.gvgPick = rec ? [rec.path] : [];
+  const picked = s.gvgPick.length ? s.gvgPick : rec ? [rec.path] : [];
+  list.innerHTML = recListPick(s, new Set(picked));
+  const period = s.eventMode ? s.gvgEventPeriod ?? "" : "";
+  const key = `${picked.join("|")}|${period}|${gvgDate(s) ?? ""}`;
+  if (s.journalKey !== key) {
+    s.journal = undefined;
+    s.journalKey = key;
+  }
+  if (!s.journal) s.journal = await gvgJournal(picked, period || undefined, gvgDate(s));
+  const j = s.journal;
+  const kinds = j.kinds.map((k) => `<span class="chip">${esc(k)}</span>`).join("");
+  pane.innerHTML = `<div class="card" style="margin:0">
+    <div class="hd"><span class="t">Журнал ГВГ · все события</span><span class="right"><span class="chip">${j.rows.length} строк</span>${kinds}</span></div>
+    <div class="bd">
+      ${
+        j.rows.length
+          ? `<div data-gridbox="gvg-journal"></div>`
+          : `<div class="empty"><b>Событий нет</b>Выберите записи с уроном, лечением или эффектами.</div>`
+      }
+      <div class="foot"><span>${esc(j.note)}</span></div>
+    </div>
+  </div>`;
+  insp.innerHTML = `<h3>Журнал ГВГ</h3>
+    <div class="muted" style="font-size:12px">Одна таблица: урон, лечение, очищение/рассеивание/контроль, баффы и смерти. Клик по строке открывает сводку и распределение по времени; фильтры и сортировка работают как в остальных таблицах.</div>`;
+  if (!j.rows.length) return;
+  const clockVal = (v: string): number => {
+    const parts = v.split(":").map(Number);
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return 0;
+  };
+  const rows = j.rows.map((r) => [
+    r.kind,
+    r.skill_name,
+    String(r.actors),
+    String(r.targets),
+    String(r.hits),
+    r.amount ? num(r.amount) : "—",
+    clockSec(r.first),
+    clockSec(r.last),
+  ]);
+  mountGrid(
+    pane,
+    "gvg-journal",
+    ["Тип", "Навык", "Игроков", "Целей", "Срабатываний", "Сумма", "Первое", "Последнее"],
+    rows,
+    {
+      title: "Журнал ГВГ · все события",
+      cellHtml: (ri, ci, cell) =>
+        ci === 1
+          ? `<span>${skillIconHtml(j.rows[ri]?.skill ?? 0)}${esc(cell)}</span>`
+          : undefined,
+      onSelect: (ri) => {
+        const r = j.rows[ri];
+        if (r) journalRowDetails(r, picked, period, gvgDate(s));
+      },
+      sortColumns: {
+        2: (r) => Number(r[2]) || 0,
+        3: (r) => Number(r[3]) || 0,
+        4: (r) => Number(r[4]) || 0,
+        5: (r) => Number((r[5] || "").replace(/\s/g, "")) || 0,
+        6: (r) => clockVal(r[6]),
+        7: (r) => clockVal(r[7]),
+      },
+    },
+  );
 }
 
 /** «Владение катами»: раздел зарезервирован, данных пока нет. */
