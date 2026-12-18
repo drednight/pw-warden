@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::parse::{casts, damage, heals, spawns};
+use crate::parse::{casts, damage, effects, heals, spawns};
 use crate::parse::frame::{PacketTimes, Pkt};
 
 const CLASSES: [&str; 17] = [
@@ -60,6 +60,8 @@ pub struct ArenaMatch {
     pub heal_casts: Vec<ArenaHealCast>,
     /// Числовое лечение (из команды 602): сумма по каждому срабатыванию.
     pub heal_events: Vec<ArenaHealEvent>,
+    /// Эффекты навыков на цели (из команды 139): баффы/дебаффы/очищение.
+    pub effect_events: Vec<ArenaEffectEvent>,
     /// Применения навыков призыва.
     pub summon_casts: Vec<ArenaSummonCast>,
     /// Всего записанных ударов по игрокам (без нулевого урона).
@@ -143,9 +145,20 @@ pub struct ArenaHealEvent {
     pub amount: u64,
 }
 
+/// Эффект навыка на цели (команда 139): очищение, рассеивание, бафф/дебафф.
 #[derive(Clone, Debug, Serialize)]
-pub struct ArenaSummonCast {
+pub struct ArenaEffectEvent {
     pub t: Option<f64>,
+    pub caster: Option<usize>,
+    pub caster_name: String,
+    pub target: Option<usize>,
+    pub target_name: String,
+    pub skill: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaSummonCast {    pub t: Option<f64>,
     pub caster: Option<usize>,
     pub caster_name: String,
     pub skill: u32,
@@ -667,6 +680,7 @@ fn analyze_stream(
             summon_damage: Vec::new(),
             heal_casts: Vec::new(),
             heal_events: Vec::new(),
+            effect_events: Vec::new(),
             summon_casts: Vec::new(),
             hits: 0,
             local_out: None,
@@ -827,8 +841,28 @@ fn analyze_stream(
         });
     }
 
-    let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)
-        .into_iter()
+    let mut effect_events: Vec<ArenaEffectEvent> = Vec::new();
+    for e in effects::extract(&buf, &packets) {
+        let caster = entity_part(e.source);
+        let target = entity_part(e.target);
+        let caster_name = caster
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", e.source));
+        let target_name = target
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", e.target));
+        effect_events.push(ArenaEffectEvent {
+            t: relative_time(e.time, started_abs),
+            caster,
+            caster_name,
+            target,
+            target_name,
+            skill: e.skill,
+            name: skill_label(e.skill, skill_names),
+        });
+    }
+
+    let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)        .into_iter()
         .filter_map(|d| {
             let victim_idx = eid2part.get(&d.victim).copied()?;
             let killer_idx = eid2part.get(&d.killer).copied();
@@ -1203,6 +1237,7 @@ fn analyze_stream(
         summon_damage,
         heal_casts,
         heal_events,
+        effect_events,
         summon_casts,
         hits: hits_total,
         local_out,
@@ -1389,7 +1424,7 @@ fn arena_richness(m: &ArenaMatch) -> usize {
         .filter(|r| r.idx.is_none())
         .map(|r| r.events.len())
         .sum();
-    events + extra + m.heal_events.len() + m.summon_casts.len()
+    events + extra + m.heal_events.len() + m.effect_events.len() + m.summon_casts.len()
 }
 
 /// Склеить одинаковые бои из разных записей: считать один раз, оставить более
@@ -1626,6 +1661,7 @@ mod tests {
             summon_damage: Vec::new(),
             heal_casts: Vec::new(),
             heal_events: Vec::new(),
+            effect_events: Vec::new(),
             summon_casts: Vec::new(),
             hits: hits as u32,
             local_out: Some(0),

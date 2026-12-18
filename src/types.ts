@@ -398,6 +398,17 @@ export interface ArenaSummonCast {
   kind: string;
 }
 
+/** Эффект навыка на цели (команда 139): очищение, рассеивание, бафф/дебафф. */
+export interface ArenaEffectEvent {
+  t: number | null;
+  caster: number | null;
+  caster_name: string;
+  target: number | null;
+  target_name: string;
+  skill: number;
+  name: string;
+}
+
 export interface ArenaMatch {
   session: string;
   session_path: string;
@@ -418,6 +429,7 @@ export interface ArenaMatch {
   summon_damage: ArenaSummonDamage[];
   heal_casts: ArenaHealCast[];
   heal_events: ArenaHealEvent[];
+  effect_events?: ArenaEffectEvent[];
   summon_casts: ArenaSummonCast[];
   hits: number;
   local_out: number | null;
