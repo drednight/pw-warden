@@ -40,13 +40,45 @@ interface InfoHandle {
   setTab: (id: string, html: string) => void;
 }
 
+/** Что можно выгрузить из модалки подробностей. */
+interface InfoExport {
+  name: string;
+  /** Готовый PNG в base64 (без префикса data URL). */
+  png?: () => string | null;
+}
+
+function infoExportHtml(title: string, tabs: InfoTab[]): string {
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title><style>
+    body{background:#14161a;color:#d6dbe2;font:13px/1.45 "Segoe UI",Inter,system-ui,sans-serif;padding:18px}
+    h1{font-size:20px;color:#f0f2f5;margin:0 0 12px}
+    h2{font-size:14px;color:#6aa0f0;margin:18px 0 6px}
+    table{border-collapse:collapse;width:100%;font-size:11px}
+    th{background:#1b1e23;color:#6aa0f0;text-align:right;padding:4px 6px;border-bottom:1px solid #3a3f47}
+    th:first-child,td.nm,td.cl{text-align:left}
+    td{padding:3px 6px;border-bottom:1px solid rgba(255,255,255,.06);text-align:right}
+    td.nm,td.cl{text-align:left}
+    .info-kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px}
+    .info-kv .k{color:#9ea6b0}
+    .muted{color:#9ea6b0}
+    @page{size:A4 landscape;margin:10mm}
+  </style></head><body><h1>${esc(title)}</h1>${tabs
+    .map((t) => `<h2>${esc(t.label)}</h2>${t.html}`)
+    .join("")}</body></html>`;
+}
+
 /** Небольшое модальное окно с вкладками. */
-function openInfoModal(title: string, tabs: InfoTab[]): InfoHandle {
+function openInfoModal(title: string, tabs: InfoTab[], exportInfo?: InfoExport): InfoHandle {
   const list = tabs.length ? tabs : [{ id: "empty", label: "Нет данных", html: "" }];
   const overlay = document.createElement("div");
   overlay.className = "grid-modal";
   overlay.innerHTML = `<div class="grid-modal-panel">
-    <div class="grid-modal-head"><b>${esc(title)}</b><button class="btn sm" data-info-close>Закрыть</button></div>
+    <div class="grid-modal-head"><b>${esc(title)}</b><span style="display:flex;gap:4px;align-items:center">
+      ${exportInfo
+        ? `<button class="btn sm" data-info-html title="Сохранить подробности в HTML">⇩ HTML</button>
+           <button class="btn sm" data-info-pdf title="Сохранить подробности в PDF">⇩ PDF</button>
+           ${exportInfo.png ? `<button class="btn sm" data-info-png title="Сохранить картинку PNG">⇩ PNG</button>` : ""}`
+        : ""}
+      <button class="btn sm" data-info-close>Закрыть</button></span></div>
     <div style="padding:10px 12px;overflow:auto">
       <div class="info-tabs">${list
         .map((t, i) => `<button class="info-tab${i === 0 ? " on" : ""}" data-info-tab="${esc(t.id)}">${esc(t.label)}</button>`)
@@ -63,6 +95,28 @@ function openInfoModal(title: string, tabs: InfoTab[]): InfoHandle {
       if (tab) body.innerHTML = tab.html;
     };
   });
+  if (exportInfo) {
+    overlay.querySelector<HTMLElement>("[data-info-html]")?.addEventListener("click", () => {
+      void saveTextFile(infoExportHtml(title, list), exportInfo.name, "html")
+        .then((p) => p && alert("Сохранено:\n" + p))
+        .catch((e) => alert(String(e)));
+    });
+    overlay.querySelector<HTMLElement>("[data-info-pdf]")?.addEventListener("click", () => {
+      void saveHtmlPdf(infoExportHtml(title, list), exportInfo.name)
+        .then((p) => p && alert("PDF готов:\n" + p))
+        .catch((e) => alert(String(e)));
+    });
+    const pngBtn = overlay.querySelector<HTMLElement>("[data-info-png]");
+    if (pngBtn && exportInfo.png) {
+      pngBtn.addEventListener("click", () => {
+        const base64 = exportInfo.png?.();
+        if (!base64) return;
+        void saveMapPng(base64, exportInfo.name)
+          .then((p) => p && alert("PNG сохранён:\n" + p))
+          .catch((e) => alert(String(e)));
+      });
+    }
+  }
   const close = () => overlay.remove();
   overlay.querySelector<HTMLElement>("[data-info-close]")?.addEventListener("click", close);
   overlay.addEventListener("click", (e) => {
@@ -2783,7 +2837,7 @@ async function drawGvgFocus(
           { id: "events", label: "События", html: supportEventsHtml(events) },
           { id: "targets", label: "Цели", html: supportTargetsHtml(events) },
           { id: "summary", label: "Сводка", html: supportSummaryHtml(events) },
-        ]);
+        ], { name: `Поддержка · ${name}${dir}` });
       };
       mountGrid(
         pane,
@@ -2871,6 +2925,74 @@ function journalPairsHtml(x: GvgJournalPairs): string {  if (!x.pairs.length) re
     <table class="gvg-table"><thead><tr><th>Кто</th><th>Кого</th><th>Срабатываний</th><th>Сумма</th><th>Первое</th><th>Последнее</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
+/** Картинка PNG по строке журнала: сводка и корзины по времени. */
+function journalRowPng(r: GvgJournalRow): string | null {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const scale = 2;
+  const W = 980;
+  const summary: [string, string][] = [
+    ["Тип", r.kind],
+    ["Навык", `${r.skill_name} · #${r.skill}`],
+    ["Игроков / целей", `${r.actors} / ${r.targets}`],
+    ["Срабатываний", String(r.hits)],
+    ["Сумма", r.amount ? num(r.amount) : "—"],
+    ["Первое / последнее", `${clockSec(r.first)} – ${clockSec(r.last)}`],
+  ];
+  const buckets = r.buckets.slice(0, 40);
+  const H = 110 + summary.length * 26 + (buckets.length ? 46 + buckets.length * 22 : 0) + 24;
+  canvas.width = W * scale;
+  canvas.height = H * scale;
+  ctx.scale(scale, scale);
+  ctx.fillStyle = "#14161a";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#1b1e23";
+  ctx.fillRect(0, 0, W, 72);
+  ctx.fillStyle = "#f0f2f5";
+  ctx.font = "700 20px 'Segoe UI', sans-serif";
+  ctx.fillText(`Журнал ГВГ · ${r.kind}`, 24, 34);
+  ctx.fillStyle = "#9ea6b0";
+  ctx.font = "12px 'Segoe UI', sans-serif";
+  ctx.fillText(`${r.skill_name} · #${r.skill}`, 24, 54);
+  let y = 102;
+  for (const [k, v] of summary) {
+    ctx.fillStyle = "#9ea6b0";
+    ctx.font = "12px 'Segoe UI', sans-serif";
+    ctx.fillText(k, 24, y);
+    ctx.fillStyle = "#d6dbe2";
+    ctx.font = "600 12px 'Segoe UI', sans-serif";
+    ctx.fillText(v, 190, y);
+    y += 26;
+  }
+  if (buckets.length) {
+    y += 6;
+    ctx.fillStyle = "#6aa0f0";
+    ctx.font = "600 12px 'Segoe UI', sans-serif";
+    ctx.fillText("По времени", 24, y);
+    y += 20;
+    ctx.fillStyle = "#9ea6b0";
+    ctx.font = "11px 'Segoe UI', sans-serif";
+    ctx.fillText("Время", 24, y);
+    ctx.fillText("Срабатываний", 190, y);
+    ctx.fillText("Сумма", 330, y);
+    y += 18;
+    for (const b of buckets) {
+      ctx.fillStyle = "#d6dbe2";
+      ctx.font = "11px 'Segoe UI', sans-serif";
+      ctx.fillText(clockSec(b.t), 24, y);
+      ctx.fillText(String(b.hits), 190, y);
+      ctx.fillText(b.amount ? num(b.amount) : "—", 330, y);
+      y += 22;
+    }
+    if (r.buckets.length > buckets.length) {
+      ctx.fillStyle = "#9ea6b0";
+      ctx.fillText(`… ещё ${r.buckets.length - buckets.length}`, 24, y);
+    }
+  }
+  return canvas.toDataURL("image/png").split(",")[1] ?? null;
+}
+
 /** Модалка строки журнала: сводка, корзины по времени и пары «кто → кого». */
 function journalRowDetails(r: GvgJournalRow, sessions: string[], period: string, date?: string): void {
   const bucketRows = r.buckets
@@ -2904,7 +3026,7 @@ function journalRowDetails(r: GvgJournalRow, sessions: string[], period: string,
     },
     { id: "pairs", label: "Пары", html: `<div class="muted" style="font-size:12px">Загрузка…</div>` },
     { id: "source", label: "Источник", html: journalSourceHtml(r, sessions, period) },
-  ]);
+  ], { name: `Журнал ГВГ · ${r.kind} · ${r.skill_name}`, png: () => journalRowPng(r) });
   void gvgJournalPairs(sessions, r.kind, r.skill, period || undefined, date)
     .then((x) => dlg.setTab("pairs", journalPairsHtml(x)))
     .catch((e) => dlg.setTab("pairs", `<div class="muted" style="font-size:12px">${esc(String(e))}</div>`));
