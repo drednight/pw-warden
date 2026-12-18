@@ -1,6 +1,7 @@
 /** Каркас окна: шапка, меню, состояние и переключение страниц. */
 import type { PageResult } from "./types";
 import { renderAnalysis } from "./pages/analysis";
+import { renderGvgChronicle } from "./pages/gvg-chronicle";
 import { renderArena } from "./pages/arena";
 import { renderBase } from "./pages/base";
 import { renderChat } from "./pages/chat";
@@ -44,6 +45,13 @@ export const NAV: NavGroup[] = [
         hint: "драконы, строения, карта, игроки, ассист и отчёты",
         render: () => renderAnalysis({ gvgOnly: true }),
       },
+      {
+        id: "gvg_chronicle",
+        icon: "✦",
+        title: "ГВГ · Хроника",
+        hint: "новый концепт: живая история боя, карта, экспорт PDF/PNG/MD/видео",
+        render: renderGvgChronicle,
+      },
     ],
   },
   {
@@ -66,7 +74,7 @@ export const NAV: NavGroup[] = [
 
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
-  gvg: "ГВГ",
+  gvg: "ГВГ", gvg_chronicle: "ГВГ · Хроника",
   arena: "Арена",
   base: "База", chat: "Чат", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
 };

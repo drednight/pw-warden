@@ -1,0 +1,380 @@
+import { describe, expect, it } from "vitest";
+import type { GvgEventRef, GvgMap } from "../types";
+import {
+  buildChronicleBeats,
+  buildChronicleRhythm,
+  chronicleClans,
+  chronicleDragons,
+  chronicleHealers,
+  chronicleKpis,
+  chronicleStem,
+  constellationPlayers,
+  mapRange,
+  topJournalRows,
+} from "./gvg-chronicle-core";
+import type { ChronicleData } from "./gvg-chronicle-core";
+import { buildChronicleMarkdown, buildChroniclePrintHtml } from "./gvg-chronicle-export";
+
+const event: GvgEventRef = {
+  date: "17.12.2026",
+  event: "20:00",
+  sessions: ["s1"],
+  sessions_names: ["Запись 1"],
+  deaths: 2,
+};
+
+const map: GvgMap = {
+  min_x: 0,
+  max_x: 100,
+  min_z: 0,
+  max_z: 100,
+  heat: [{ x: 10, z: 20, n: 3 }],
+  tracks: [
+    {
+      id: 1,
+      nick: "Герой",
+      class: "Воин",
+      guild: "Eternals",
+      kind: "player",
+      stream: 0,
+      points: [
+        [1000, 10, 10],
+        [1010, 30, 30],
+        [1020, 40, 40],
+      ],
+    },
+    {
+      id: 2,
+      nick: "Враг",
+      class: "Маг",
+      guild: "Aura",
+      kind: "player",
+      stream: 0,
+      points: [
+        [1000, 80, 80],
+        [1015, 60, 60],
+        [1030, 50, 50],
+      ],
+    },
+  ],
+  dragons: [
+    {
+      id: 9,
+      nick: "Дракон",
+      class: "",
+      guild: "",
+      kind: "dragon",
+      stream: 0,
+      points: [
+        [1005, 50, 50],
+        [1025, 55, 55],
+      ],
+    },
+  ],
+  machines: [],
+  deaths: [
+    {
+      time: 1012,
+      time_text: "",
+      killer: 1,
+      killer_nick: "Герой",
+      killer_class: "Воин",
+      killer_clan: "Eternals",
+      victim: 2,
+      victim_nick: "Враг",
+      victim_class: "Маг",
+      victim_clan: "Aura",
+      x: 60,
+      z: 60,
+    },
+  ],
+  intervals: [{ name: "Дракон", start: 1005, end: 1025, side: "Eternals" }],
+  players: 2,
+  points: 6,
+  periods: ["20:00"],
+  note: "",
+};
+
+const data: ChronicleData = {
+  event,
+  report: {
+    session: "s1",
+    events: [
+      {
+        event: "20:00",
+        date: "17.12.2026",
+        dragons: [
+          {
+            n: 1,
+            title: "Великий дракон",
+            name: "Дракон",
+            mob: 9,
+            event: "20:00",
+            date: "17.12.2026",
+            start: "20:00",
+            start_ts: 1000,
+            end_ts: 1060,
+            duration: 60,
+            total: 300000,
+            pos: 10,
+            zero: 0,
+            caps: 0,
+            players: 2,
+            clans: [
+              { name: "Eternals", damage: 200000, hits: 8, players: 1, share: 66.7 },
+              { name: "Aura", damage: 100000, hits: 4, players: 1, share: 33.3 },
+            ],
+            gods: [],
+            top_players: [],
+            all_players: [
+              { rank: 1, id: 1, nick: "Герой", class: "Воин", clan: "Eternals", recs: 1, pos: 5, zero: 0, damage: 200000, share: 66.7, caps: 0, skills: "" },
+            ],
+            skills: [],
+            killer: "Герой",
+          },
+        ],
+        coverage: { damage: 2, seen: 2, chat: 0, players: 2 },
+      },
+    ],
+    summary: {
+      dragons: [{ n: 1, name: "Дракон", title: "Великий дракон", event: "20:00", date: "17.12.2026", total: 300000 }],
+      clans: [
+        { name: "Eternals", damage: 200000, players: 1, rows: [] },
+        { name: "Aura", damage: 100000, players: 1, rows: [] },
+      ],
+    },
+    note: "",
+  },
+  players: {
+    periods: ["20:00"],
+    players: [
+      {
+        id: 1,
+        nick: "Герой",
+        class: "Воин",
+        guild: "Eternals",
+        damage_out: 350000,
+        damage_in: 90000,
+        script_damage: 15000,
+        heal_out: 50000,
+        heal_in: 10000,
+        kills: 1,
+        deaths: 0,
+        machine_seconds: 30,
+        machine_windows: 1,
+      },
+      {
+        id: 2,
+        nick: "Враг",
+        class: "Маг",
+        guild: "Aura",
+        damage_out: 120000,
+        damage_in: 300000,
+        heal_out: 80000,
+        heal_in: 40000,
+        kills: 0,
+        deaths: 1,
+        machine_seconds: 0,
+        machine_windows: 0,
+      },
+    ],
+    note: "",
+  },
+  heal: {
+    session: "s1",
+    period: "20:00",
+    note: "",
+    periods: ["20:00"],
+    total_heal: 130000,
+    total_events: 4,
+    total_casts: 3,
+    total_effects: 2,
+    players: [
+      {
+        id: 2,
+        nick: "Враг",
+        class: "Маг",
+        guild: "Aura",
+        heal_out: 80000,
+        heal_in: 40000,
+        heal_events_out: 3,
+        heal_events_in: 1,
+        casts_out: 2,
+        effects_out: 1,
+        cleanse: 1,
+        dispel: 0,
+        save: 0,
+        control: 2,
+        targets: 1,
+        skills: [],
+      },
+      {
+        id: 1,
+        nick: "Герой",
+        class: "Воин",
+        guild: "Eternals",
+        heal_out: 50000,
+        heal_in: 10000,
+        heal_events_out: 1,
+        heal_events_in: 3,
+        casts_out: 1,
+        effects_out: 1,
+        cleanse: 0,
+        dispel: 1,
+        save: 1,
+        control: 0,
+        targets: 1,
+        skills: [],
+      },
+    ],
+    pairs: [
+      {
+        healer: 2,
+        healer_nick: "Враг",
+        healer_class: "Маг",
+        healer_guild: "Aura",
+        target: 1,
+        target_nick: "Герой",
+        target_class: "Воин",
+        target_guild: "Eternals",
+        amount: 80000,
+        events: 3,
+        casts: 2,
+        effects: 1,
+        skills: [],
+      },
+    ],
+  },
+  journal: {
+    rows: [
+      {
+        kind: "урон",
+        skill: 100,
+        skill_name: "Удар",
+        actors: 2,
+        targets: 2,
+        hits: 10,
+        amount: 200000,
+        first: 0,
+        last: 55,
+        buckets: [
+          { t: 0, hits: 4, amount: 80000 },
+          { t: 30, hits: 6, amount: 120000 },
+        ],
+      },
+      {
+        kind: "лечение",
+        skill: 200,
+        skill_name: "Свет",
+        actors: 2,
+        targets: 2,
+        hits: 4,
+        amount: 130000,
+        first: 5,
+        last: 50,
+        buckets: [{ t: 30, hits: 4, amount: 130000 }],
+      },
+    ],
+    kinds: ["урон", "лечение"],
+    periods: ["20:00"],
+    note: "",
+  },
+  deaths: {
+    session: "s1",
+    period: "20:00",
+    note: "",
+    periods: [],
+    deaths: map.deaths,
+    players: [],
+    clan_stats: [
+      { name: "Eternals", kills: 1, deaths: 0, players: 1, kd: 1 },
+      { name: "Aura", kills: 0, deaths: 1, players: 1, kd: 0 },
+    ],
+    other_kills: 0,
+    classes: [],
+    clans: [],
+  },
+  map,
+};
+
+describe("ГВГ · Хроника: ядро", () => {
+  it("считает диапазон карты и KPI", () => {
+    const r = mapRange(map);
+    expect(r.t0).toBe(1000);
+    expect(r.t1).toBe(1030);
+    expect(r.duration).toBe(30);
+    const kpi = chronicleKpis(data);
+    expect(kpi.damage).toBe(470000);
+    expect(kpi.kills).toBe(1);
+    expect(kpi.deaths).toBe(1);
+    expect(kpi.dragons).toBe(1);
+    expect(kpi.scripts).toBe(15000);
+    expect(kpi.machineSeconds).toBe(30);
+  });
+
+  it("строит ленту событий с фазами, драконом и смертью", () => {
+    const beats = buildChronicleBeats(data, mapRange(map));
+    expect(beats.some((b) => b.kind === "phase")).toBe(true);
+    expect(beats.some((b) => b.kind === "dragon")).toBe(true);
+    expect(beats.some((b) => b.kind === "death" && b.title.includes("Герой") && b.title.includes("Враг"))).toBe(true);
+    for (const b of beats) {
+      expect(b.u).toBeGreaterThanOrEqual(0);
+      expect(b.u).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it("собирает ритм урона, лечения и смертей", () => {
+    const rhythm = buildChronicleRhythm(data, mapRange(map));
+    expect(rhythm.points.length).toBeGreaterThan(8);
+    expect(Math.max(...rhythm.points.map((p) => p.damage))).toBe(120000);
+    expect(rhythm.points.reduce((n, p) => n + p.damage, 0)).toBe(200000);
+    expect(Math.max(...rhythm.points.map((p) => p.heal))).toBe(130000);
+    expect(rhythm.points.reduce((n, p) => n + p.deaths, 0)).toBe(1);
+  });
+
+  it("группирует кланы, драконов, лекарей и игроков", () => {
+    const clans = chronicleClans(data);
+    expect(clans[0].name).toBe("Eternals");
+    expect(clans[0].share).toBeCloseTo(66.67, 1);
+    const dragons = chronicleDragons(data);
+    expect(dragons).toHaveLength(1);
+    expect(dragons[0].topPlayers[0].nick).toBe("Герой");
+    const healers = chronicleHealers(data);
+    expect(healers[0].nick).toBe("Враг");
+    expect(healers[0].utility).toBe(3);
+    expect(healers[0].topTarget).toBe("Герой");
+    const stars = constellationPlayers(data);
+    expect(stars[0].nick).toBe("Герой");
+    const rows = topJournalRows(data.journal, "лечение");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].skill_name).toBe("Свет");
+    expect(chronicleStem(event)).toContain("ГВГ_Хроника_17.12.2026_20_00");
+  });
+});
+
+describe("ГВГ · Хроника: экспорт", () => {
+  it("собирает Markdown со всеми смысловыми блоками", () => {
+    const md = buildChronicleMarkdown(data);
+    expect(md).toContain("# ГВГ · Хроника — 17.12.2026 · окно 20:00");
+    expect(md).toContain("## Ключевые показатели");
+    expect(md).toContain("## Кланы");
+    expect(md).toContain("## Драконы");
+    expect(md).toContain("## Игроки");
+    expect(md).toContain("## Лечение и поддержка");
+    expect(md).toContain("## Журнал событий");
+    expect(md).toContain("## Смерти");
+    expect(md).toContain("## Карта и видео");
+    expect(md).toContain("| Герой |");
+    expect(md).toContain("| 00:12 | Герой | Враг | Aura |");
+  });
+
+  it("собирает печатный HTML для PDF", () => {
+    const html = buildChroniclePrintHtml(data, "AAAA");
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain("ХРОНИКА СРАЖЕНИЯ");
+    expect(html).toContain("17.12.2026 · окно 20:00");
+    expect(html).toContain('src="data:image/png;base64,AAAA"');
+    expect(html).toContain("Великий дракон");
+    expect(html).toContain("Герой");
+  });
+});
