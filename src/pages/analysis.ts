@@ -1425,6 +1425,7 @@ async function drawView(root: HTMLElement, s: State): Promise<void> {
   const list = root.querySelector<HTMLElement>("#an-list")!;
   const pane = root.querySelector<HTMLElement>("#an-pane")!;
   const insp = root.querySelector<HTMLElement>("#an-insp")!;
+  insp.style.display = "";
   const rec = s.recs[s.rec];
   if (!s.recs.length) {
     list.innerHTML = `<div class="empty">записей нет</div>`;
@@ -2939,8 +2940,7 @@ async function drawGvgJournal(
       <div class="foot"><span>${esc(j.note)}</span></div>
     </div>
   </div>`;
-  insp.innerHTML = `<h3>Журнал ГВГ</h3>
-    <div class="muted" style="font-size:12px">Одна таблица: урон, лечение, очищение/рассеивание/контроль, баффы и смерти. Клик по строке открывает сводку и распределение по времени; фильтры и сортировка работают как в остальных таблицах.</div>`;
+  insp.style.display = "none";
   if (!j.rows.length) return;
   const clockVal = (v: string): number => {
     const parts = v.split(":").map(Number);

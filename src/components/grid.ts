@@ -294,7 +294,7 @@ function tableHtml(
       <tr>${header
         .map(
           (h, i) =>
-            `<th class="${p.hidden.includes(i) ? "hid" : ""} sortable${sort?.col === i ? " on" : ""}" data-sortcol="${i}" title="Нажмите для сортировки">${esc(h)}<span class="sort-ind">${sort?.col === i ? (sort.dir > 0 ? "▲" : "▼") : ""}</span><span class="resizer" data-resize="${i}" title="Потяните для ширины; двойной клик — сбросить"></span></th>`,
+            `<th class="${p.hidden.includes(i) ? "hid" : ""}${numeric.has(i) ? " num" : ""} sortable${sort?.col === i ? " on" : ""}" data-sortcol="${i}" title="Нажмите для сортировки">${esc(h)}<span class="sort-ind">${sort?.col === i ? (sort.dir > 0 ? "▲" : "▼") : ""}</span><span class="resizer" data-resize="${i}" title="Потяните для ширины; двойной клик — по содержимому"></span></th>`,
         )
         .join("")}</tr>
       <tr class="filterrow">${header
@@ -358,6 +358,11 @@ export function mountGrid(
   const box = root.querySelector<HTMLElement>(`[data-gridbox="${id}"]`);
   if (!box) return;
   const prefs = loadPrefs(id, opts.defaultWrap);
+  // Старые сохранённые ширины могли испортиться: оставляем только колонки
+  // этой таблицы и положительные числа.
+  prefs.widths = Object.fromEntries(
+    Object.entries(prefs.widths).filter(([k, w]) => Number(k) < header.length && Number(w) > 0),
+  );
   let savedViews = loadViews(id);
   const noFilter = opts.noFilter ?? [];
   const numeric = numericColumns(rows);
@@ -454,7 +459,8 @@ export function mountGrid(
         const custom = img ? undefined : opts.cellHtml?.(ri, ci, c);
         const prefix = img || custom ? "" : (opts.cellPrefix?.(ri, ci, c) ?? "");
         const inner = img ? `<img class="ico16" src="${esc(text)}" alt="" />` : custom ?? `${prefix}${esc(c)}`;
-        return `<td class="${prefs.hidden.includes(ci) ? "hid" : ""}" title="${esc(text)}">${inner}</td>`;
+        const cls = [prefs.hidden.includes(ci) ? "hid" : "", numeric.has(ci) ? "num" : ""].filter(Boolean).join(" ");
+        return `<td class="${cls}" title="${esc(text)}">${inner}</td>`;
       })
       .join("")}</tr>`;
   };
@@ -509,11 +515,14 @@ export function mountGrid(
       }
     } else {
       // Небольшая таблица: все строки сразу.
-      tbody.innerHTML = vis.map(rowHtml).join("");
+      tbody.innerHTML = vis.length
+        ? vis.map(rowHtml).join("")
+        : `<tr><td colspan="${header.length}" class="muted" style="padding:10px 12px">нет строк по фильтру</td></tr>`;
     }
     const more = box.querySelector<HTMLElement>(`[data-morebox="${id}"]`);
     if (more) {
-      more.innerHTML = status ? `<span class="muted">${status}</span>` : "";
+      const count = `строк ${total}${total !== rows.length ? ` из ${rows.length}` : ""}`;
+      more.innerHTML = `<span class="muted">${status ? status + " · " : ""}${count}</span>`;
     }
     bindRows(tbody);
   };
@@ -825,32 +834,66 @@ export function mountGrid(
     // Изменение ширины колонки перетаскиванием границы шапки.
     box.querySelectorAll<HTMLElement>("[data-resize]").forEach((handle) => {
       handle.onclick = (ev) => ev.stopPropagation();
+      const table = box.querySelector<HTMLTableElement>("table")!;
+      // Только заголовки первой строки: ниже идёт строка фильтров с такими же th.
+      const ths = Array.from(table.querySelectorAll<HTMLElement>("thead tr:first-child th"));
+      const visibleTotal = () =>
+        Object.entries(prefs.widths).reduce(
+          (s, [j, x]) => s + (prefs.hidden.includes(Number(j)) ? 0 : x),
+          0,
+        );
+      // Первое изменение фиксирует все ширины: дальше колонки не «плывут»
+      // и таблица не растягивается пустым местом.
+      const ensureWidths = () => {
+        if (!header.some((_, j) => !prefs.widths[j])) return;
+        ths.forEach((th, j) => {
+          prefs.widths[j] = prefs.hidden.includes(j)
+            ? (prefs.widths[j] ?? 120)
+            : Math.max(48, Math.round(th.offsetWidth));
+        });
+        table.classList.add("sized");
+        const cols = table.querySelectorAll<HTMLElement>("col");
+        ths.forEach((_, j) => {
+          if (cols[j]) cols[j].style.width = prefs.hidden.includes(j) ? "0" : `${prefs.widths[j]}px`;
+        });
+        table.style.width = `${visibleTotal()}px`;
+      };
+      /** Ширина по самой длинной заполненной ячейке, а не по максимуму таблицы. */
+      const autoWidth = (i: number): number => {
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return prefs.widths[i] ?? ths[i]?.offsetWidth ?? 120;
+        const th = ths[i];
+        const td = table.querySelector<HTMLElement>("tbody td");
+        const thCss = th ? getComputedStyle(th) : undefined;
+        const tdCss = td ? getComputedStyle(td) : undefined;
+        const thPad = thCss ? parseFloat(thCss.paddingLeft) + parseFloat(thCss.paddingRight) : 18;
+        const tdPad = tdCss ? parseFloat(tdCss.paddingLeft) + parseFloat(tdCss.paddingRight) : 18;
+        ctx.font = thCss
+          ? `${thCss.fontWeight} ${thCss.fontSize} ${thCss.fontFamily}`
+          : "600 11px sans-serif";
+        let max = ctx.measureText(header[i] ?? "").width + thPad + 18;
+        ctx.font = tdCss
+          ? `${tdCss.fontWeight} ${tdCss.fontSize} ${tdCss.fontFamily}`
+          : "12px sans-serif";
+        const sample = rows[0]?.[i] ?? "";
+        const extra = Math.max(
+          opts.cellHtml?.(0, i, sample) ? 22 : 0,
+          opts.cellPrefix?.(0, i, sample) ? 22 : 0,
+        );
+        for (const r of rows) {
+          const raw = r[i] ?? "";
+          const w = raw.startsWith("\u0001") ? 18 : ctx.measureText(raw).width + extra;
+          if (w > max) max = w;
+        }
+        return Math.max(48, Math.min(800, Math.ceil(max + tdPad + 4)));
+      };
       handle.onpointerdown = (ev) => {
         ev.preventDefault();
         const i = Number(handle.dataset.resize);
-        const table = box.querySelector<HTMLTableElement>("table")!;
-        const ths = Array.from(table.querySelectorAll<HTMLElement>("th"));
-        // Первое изменение фиксирует все ширины: дальше колонки не «плывут»
-        // и таблица не растягивается пустым местом.
-        if (header.some((_, j) => !prefs.widths[j])) {
-          ths.forEach((th, j) => {
-            prefs.widths[j] = prefs.hidden.includes(j)
-              ? (prefs.widths[j] ?? 120)
-              : Math.max(48, Math.round(th.offsetWidth));
-          });
-          table.classList.add("sized");
-          const cols = table.querySelectorAll<HTMLElement>("col");
-          ths.forEach((_, j) => {
-            if (cols[j]) cols[j].style.width = prefs.hidden.includes(j) ? "0" : `${prefs.widths[j]}px`;
-          });
-        }
+        ensureWidths();
         const startX = ev.clientX;
         const startW = prefs.widths[i] ?? ths[i].offsetWidth;
-        const visibleTotal = () =>
-          Object.entries(prefs.widths).reduce(
-            (s, [j, x]) => s + (prefs.hidden.includes(Number(j)) ? 0 : x),
-            0,
-          );
         const update = (w: number) => {
           prefs.widths[i] = w;
           const col = table.querySelectorAll<HTMLElement>("col")[i];
@@ -869,9 +912,14 @@ export function mountGrid(
       handle.ondblclick = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        delete prefs.widths[Number(handle.dataset.resize)];
+        const i = Number(handle.dataset.resize);
+        ensureWidths();
+        const w = autoWidth(i);
+        prefs.widths[i] = w;
+        const col = table.querySelectorAll<HTMLElement>("col")[i];
+        if (col) col.style.width = `${w}px`;
+        table.style.width = `${visibleTotal()}px`;
         savePrefs(id, prefs);
-        draw();
       };
     });
   };

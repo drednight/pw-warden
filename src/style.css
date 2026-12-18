@@ -184,6 +184,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .grid th.sortable:hover { color: var(--text); }
 .grid th.on { color: var(--accent); }
 .sort-ind { margin-left: 4px; color: var(--accent); font-size: 10px; }
+.grid th.num { text-align: right; }
 .grid.dense td { padding: 2px 8px; }
 .grid.dense th { padding: 4px 8px; }
 .grid.wrap td { white-space: normal; word-break: break-word; }
