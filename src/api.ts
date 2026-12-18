@@ -197,6 +197,13 @@ export async function chat(session: string): Promise<TableData> {
   return inTauri() ? invoke<TableData>("chat", { session }) : DEMO_CHAT;
 }
 
+/** Последние сообщения чата из базы (обзор). */
+export async function recentChat(limit = 8): Promise<TableData> {
+  if (liveBridge()) return liveRpc<TableData>("recent_chat", { limit });
+  if (!inTauri()) return DEMO_CHAT;
+  return invoke<TableData>("recent_chat", { limit });
+}
+
 /** Чат, слитый из нескольких записей, с колонкой «Запись». */
 export async function chatMany(sessions: string[]): Promise<TableData> {
   return inTauri() ? invoke<TableData>("chat_many", { sessions }) : DEMO_CHAT;

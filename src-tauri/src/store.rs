@@ -3190,6 +3190,41 @@ impl Db {
 
     /// Поиск по персонажам и чату. Сначала FTS5; если он не дал строк —
     /// запасной проход с `LIKE`/Unicode-фильтром.
+    /// Последние сообщения чата по всем записям (для обзора).
+    pub fn recent_chat(&self, limit: usize) -> Result<TableData, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.name,c.ts,c.channel,c.author,c.text
+                 FROM chat_messages c JOIN sessions s ON s.id=c.session_id
+                 ORDER BY (CASE WHEN s.started_at>0 THEN s.started_at + CAST(c.ts AS REAL) ELSE s.modified END) DESC,
+                          c.packet_offset DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.to_string(),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TableData {
+            header: vec![
+                "запись".into(),
+                "время".into(),
+                "канал".into(),
+                "автор".into(),
+                "текст".into(),
+            ],
+            rows: it.flatten().collect(),
+        })
+    }
+
     pub fn search(&self, query: &str) -> Result<TableData, String> {
         if let Ok(Some(found)) = self.search_fts(query) {
             return Ok(found);

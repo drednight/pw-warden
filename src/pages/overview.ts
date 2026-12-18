@@ -1,6 +1,6 @@
 /** «Обзор»: живая сводка по записям, базе, ГВГ и состоянию приложения. */
 import type { PageResult } from "../types";
-import { characters, dbStats, decodeProgress, diskStats, guilds, gvgEvents, liveStatus, recordings } from "../api";
+import { arenaReport, characters, dbStats, decodeProgress, diskStats, guilds, gvgEvents, liveStatus, recentChat, recordings } from "../api";
 import { bytes, esc, mskTime, num } from "../util";
 
 const TILE_KEYS = ["recordings", "characters", "guilds", "gvg", "database", "decode"] as const;
@@ -58,7 +58,7 @@ async function loadOverview(root: HTMLElement): Promise<void> {
   if (!root.isConnected) return;
   const status = root.querySelector<HTMLElement>("[data-dash-status]");
   if (status) status.textContent = "обновляю…";
-  const [recs, chars, gs, events, storage, progress, live, dbText] = await Promise.all([
+  const [recs, chars, gs, events, storage, progress, live, dbText, chat] = await Promise.all([
     recordings().catch(() => []),
     characters().catch(() => []),
     guilds().catch(() => []),
@@ -67,6 +67,7 @@ async function loadOverview(root: HTMLElement): Promise<void> {
     decodeProgress().catch(() => null),
     liveStatus().catch(() => null),
     dbStats().catch(() => ""),
+    recentChat(8).catch(() => null),
   ]);
   if (!root.isConnected) return;
 
@@ -122,6 +123,55 @@ async function loadOverview(root: HTMLElement): Promise<void> {
       : `<div class="dash-empty">Записей нет: начните захват или добавьте pcap в «Присланные».</div>`;
   }
 
+  const activity = root.querySelector<HTMLElement>("[data-activity]");
+  const activityCount = root.querySelector<HTMLElement>("[data-activity-count]");
+  if (activity) {
+    const day = 86_400;
+    const now = Date.now() / 1000;
+    const days = Array.from({ length: 14 }, (_, k) => {
+      const ts = now - (13 - k) * day;
+      const d = new Date((ts + 3 * 3600) * 1000);
+      return {
+        key: d.toISOString().slice(0, 10),
+        label: `${d.getUTCDate()}.${String(d.getUTCMonth() + 1).padStart(2, "0")}`,
+        n: 0,
+      };
+    });
+    const byDay = new Map(days.map((d) => [d.key, d]));
+    for (const r of recs) {
+      const ts = r.started ?? r.modified ?? 0;
+      if (!ts) continue;
+      const key = new Date((ts + 3 * 3600) * 1000).toISOString().slice(0, 10);
+      const d = byDay.get(key);
+      if (d) d.n += 1;
+    }
+    const max = Math.max(1, ...days.map((d) => d.n));
+    activity.innerHTML = `<div class="dash-bars">${days
+      .map(
+        (d) =>
+          `<div class="dash-bar" style="height:${Math.max(3, Math.round((d.n / max) * 66))}px" title="${d.key}: ${d.n} записей"></div>`,
+      )
+      .join("")}</div>
+      <div class="dash-bar-labels">${days.map((d, i) => `<span>${i % 2 === 0 ? d.label : ""}</span>`).join("")}</div>`;
+    if (activityCount) activityCount.textContent = `${days.reduce((n, d) => n + d.n, 0)} записей`;
+  }
+
+  const chatBox = root.querySelector<HTMLElement>("[data-chat]");
+  if (chatBox) {
+    chatBox.innerHTML =
+      chat && chat.rows.length
+        ? chat.rows
+            .map((r) => {
+              const text = (r[4] || "")
+                .replace(/\ue000<[^>]*>/g, "")
+                .replace(/\ue001<[^>]*>/g, "");
+              const short = text.length > 150 ? text.slice(0, 150) + "…" : text;
+              return `<div class="dash-row"><span class="dash-row-ic">✉</span><div class="dash-row-main"><div class="dash-row-t">${esc(r[3] || "система")}: ${esc(short)}</div><div class="dash-row-s">${esc(r[0])} · канал ${esc(r[2])} · ${esc(r[1])} с</div></div></div>`;
+            })
+            .join("")
+        : `<div class="dash-empty">Сообщений в базе нет.</div>`;
+  }
+
   const health = root.querySelector<HTMLElement>("[data-health]");
   if (health) {
     const rows: [string, string][] = [
@@ -143,6 +193,36 @@ async function loadOverview(root: HTMLElement): Promise<void> {
 
   route(root);
   if (status) status.textContent = `обновлено ${mskTime(Date.now() / 1000)} МСК`;
+}
+
+async function loadArena(root: HTMLElement): Promise<void> {
+  const box = root.querySelector<HTMLElement>("[data-arena]");
+  if (!box) return;
+  box.innerHTML = `<div class="dash-empty">считаю бои Арены…</div>`;
+  try {
+    const r = await arenaReport();
+    const ms = r.matches
+      .filter((m) => m.status === "finished")
+      .sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0));
+    box.innerHTML = ms.length
+      ? ms
+          .slice(0, 6)
+          .map(
+            (m) => `<div class="dash-row" data-go="arena">
+              <span class="dash-row-ic">⚔</span>
+              <div class="dash-row-main">
+                <div class="dash-row-t">${esc(m.teams[0] || "Команда 1")} vs ${esc(m.teams[1] || "Команда 2")}</div>
+                <div class="dash-row-s">${m.started_at ? esc(mskTime(m.started_at)) + " МСК · " : ""}${m.score[0]}:${m.score[1]}${m.duration ? ` · ${Math.round(m.duration)} с` : ""}</div>
+              </div>
+              <span class="chip">${m.winner ? `победа ${m.winner}` : "без итога"}</span>
+            </div>`,
+          )
+          .join("")
+      : `<div class="dash-empty">Боёв Арены пока нет.</div>`;
+    route(root);
+  } catch {
+    box.innerHTML = `<div class="dash-empty">Не удалось прочитать Арену.</div>`;
+  }
 }
 
 export function renderOverview(): PageResult {
@@ -176,6 +256,7 @@ export function renderOverview(): PageResult {
           <div class="card"><div class="hd"><span class="t">Записи</span><span class="right"><button class="btn sm" data-go="summary">Открыть →</button></span></div><div class="bd" data-recs><div class="dash-empty">загрузка…</div></div></div>
         </div>
         <div class="dash-col">
+          <div class="card"><div class="hd"><span class="t">Активность · 14 дней</span><span class="right"><span class="chip" data-activity-count>…</span></span></div><div class="bd"><div data-activity><div class="dash-empty">загрузка…</div></div></div></div>
           <div class="card"><div class="hd"><span class="t">Состояние</span><span class="right"><span class="chip">локальные данные</span></span></div><div class="bd"><div class="dash-health" data-health><div class="dash-empty">загрузка…</div></div></div></div>
           <div class="card"><div class="hd"><span class="t">Быстрый переход</span></div><div class="bd dash-links">
             <button class="dash-link" data-go="capture"><span class="ic">◉</span>Захват</button>
@@ -190,10 +271,19 @@ export function renderOverview(): PageResult {
             <button class="dash-link" data-go="settings"><span class="ic">⚙</span>Настройки</button>
           </div></div>
         </div>
+      </div>
+      <div class="dash-cols">
+        <div class="dash-col">
+          <div class="card"><div class="hd"><span class="t">Последние сообщения</span><span class="right"><button class="btn sm" data-go="chat">Чат →</button></span></div><div class="bd" data-chat><div class="dash-empty">загрузка…</div></div></div>
+        </div>
+        <div class="dash-col">
+          <div class="card"><div class="hd"><span class="t">Арена</span><span class="right"><button class="btn sm" data-go="arena">Открыть →</button></span></div><div class="bd" data-arena><button class="btn sm" data-arena-load>Показать последние бои</button></div></div>
+        </div>
       </div>`,
     mount: (root) => {
       route(root);
       root.querySelector<HTMLElement>("[data-refresh]")?.addEventListener("click", () => void loadOverview(root));
+      root.querySelector<HTMLElement>("[data-arena-load]")?.addEventListener("click", () => void loadArena(root));
       void loadOverview(root);
     },
   };
