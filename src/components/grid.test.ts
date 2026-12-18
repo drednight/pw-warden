@@ -99,4 +99,63 @@ describe("mountGrid", () => {
     const tr = box.querySelector("tbody tr[data-row]");
     expect(tr?.textContent).toContain("Игрок 7");
   });
+
+  it("мультивыбор фильтрует по нескольким значениям", () => {
+    const box = host("t");
+    const many = Array.from({ length: 50 }, (_, i) => [String(i), `Игрок ${i}`, `Тип ${i % 5}`]);
+    mountGrid(box, "t", ["id", "Ник", "Тип"], many);
+    const btn = box.querySelector('[data-msel="2"]') as HTMLElement;
+    expect(btn).toBeTruthy();
+    btn.click();
+    const pop = document.querySelector(".msel-pop") as HTMLElement;
+    expect(pop).toBeTruthy();
+    const cbs = [...pop.querySelectorAll<HTMLInputElement>("input[type=checkbox]")];
+    expect(cbs.length).toBe(5);
+    for (const cb of cbs.slice(0, 2)) {
+      cb.checked = true;
+      cb.dispatchEvent(new Event("change"));
+    }
+    const trs = [...box.querySelectorAll("tbody tr[data-row]")];
+    expect(trs.length).toBeGreaterThan(0);
+    expect(trs.every((tr) => /Тип [01]$/.test(tr.textContent ?? ""))).toBe(true);
+  });
+
+  it("числовой диапазон от/до фильтрует строки", async () => {
+    const box = host("t");
+    mountGrid(box, "t", ["id", "Ник", "Статус"], rows(100));
+    const min = box.querySelector('[data-rmin="0"]') as HTMLInputElement;
+    const max = box.querySelector('[data-rmax="0"]') as HTMLInputElement;
+    expect(min).toBeTruthy();
+    min.value = "20";
+    min.dispatchEvent(new Event("input"));
+    max.value = "40";
+    max.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 300));
+    const ids = [...box.querySelectorAll("tbody tr[data-row]")].map((tr) => Number(tr.firstElementChild?.textContent));
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids.every((v) => v >= 20 && v <= 40)).toBe(true);
+  });
+
+  it("строку можно открыть с клавиатуры", () => {
+    const box = host("t");
+    let picked = -1;
+    mountGrid(box, "t", ["id", "Ник", "Статус"], rows(10), { onSelect: (i) => (picked = i) });
+    const tr = box.querySelector("tbody tr[data-row]") as HTMLElement;
+    tr.focus();
+    tr.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(picked).toBe(0);
+  });
+
+  it("фильтры сохраняются и сбрасываются", () => {
+    const box = host("t");
+    mountGrid(box, "t", ["id", "Ник", "Статус"], rows(20));
+    const f = box.querySelector('[data-filter="1"]') as HTMLInputElement;
+    f.value = "Игрок 4";
+    f.dispatchEvent(new Event("input"));
+    const box2 = host("t");
+    mountGrid(box2, "t", ["id", "Ник", "Статус"], rows(20));
+    expect((box2.querySelector('[data-filter="1"]') as HTMLInputElement).value).toBe("игрок 4");
+    (box2.querySelector('[data-gact="reset"]') as HTMLElement).click();
+    expect((box2.querySelector('[data-filter="1"]') as HTMLInputElement).value).toBe("");
+  });
 });

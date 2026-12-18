@@ -11,6 +11,9 @@ interface Prefs {
   dense: boolean;
   widths: Record<string, number>;
   action?: Action;
+  filters?: Record<number, string>;
+  ranges?: Record<number, { min?: number; max?: number }>;
+  sort?: { col: number; dir: 1 | -1 };
 }
 
 /** Выпадающий фильтр по колонке. */
@@ -18,7 +21,13 @@ export interface SelectFilter {
   options: { label: string; value: string }[];
   /** Своя проверка значения (по умолчанию точное совпадение). */
   match?: (cell: string, value: string) => boolean;
+  /** Разрешить несколько значений: в строке фильтра они хранятся через разделитель. */
+  multiple?: boolean;
 }
+
+/** Значения составного фильтра: одна строка хранит несколько выбранных. */
+export const FILTER_SEP = "\u0001";
+export const filterValues = (v: string): string[] => (v ? v.split(FILTER_SEP) : []);
 
 /** Необязательные возможности таблицы. */
 export interface GridOptions {
@@ -53,6 +62,19 @@ export interface GridOptions {
 }
 
 type Action = "view" | "copy" | "edit" | "delete";
+
+/** Числовой диапазон фильтра колонки. */
+interface NumRange {
+  min?: number;
+  max?: number;
+}
+
+function multiSummary(sel: SelectFilter, raw: string): string {
+  const vals = filterValues(raw);
+  if (!vals.length) return "все";
+  if (vals.length === 1) return sel.options.find((o) => o.value === vals[0])?.label ?? vals[0];
+  return `выбрано ${vals.length}`;
+}
 
 const KEY = (id: string) => `pwgrid:${id}`;
 
@@ -132,6 +154,7 @@ function autoSelectFilters(
             .map((v) => ({ label: v, value: v })),
         ],
         match: (cell, v) => cell.trim() === v,
+        multiple: values.size > 3,
       };
     }
   }
@@ -149,6 +172,7 @@ function toolbarHtml(header: string[], p: Prefs, actions: Action[], expand: bool
             .join("")}</select></label>`
       : ""}
     ${expand ? `<button class="btn sm" data-gact="expand" title="Открыть таблицу в большом окне">⤢</button>` : ""}
+    <button class="btn sm" data-gact="reset" title="Сбросить поиск, фильтры и сортировку">Сброс</button>
     <button class="btn sm ${p.wrap ? "pri" : ""}" data-gact="wrap">Перенос</button>
     <button class="btn sm ${p.dense ? "pri" : ""}" data-gact="dense">Плотно</button>
     <button class="btn sm" data-gact="export">Экспорт</button>
@@ -206,6 +230,8 @@ function tableHtml(
   noFilter: number[],
   selectFilters: Record<number, SelectFilter>,
   sortColumns: Record<number, (row: string[]) => number>,
+  numeric: Set<number>,
+  ranges: Record<number, NumRange>,
   sort?: { col: number; dir: 1 | -1 },
 ): string {
   const cls = ["grid", "firstcol", p.wrap ? "wrap" : "", p.dense ? "dense" : "", Object.keys(p.widths).length ? "sized" : ""]
@@ -232,27 +258,36 @@ function tableHtml(
           // (ID) остаётся пустой: иначе вся строка фильтров съезжает влево.
           const skip = noFilter.includes(i) || isIdColumn(h);
           const sel = selectFilters[i];
-          let control = "";
+          const parts: string[] = [];
           if (!hidden && (!skip || sortColumns[i])) {
             if (sortColumns[i]) {
               const dir = sort?.col === i ? sort.dir : 0;
-              control = `<select data-sort="${i}" title="Сортировка: все / по возрастанию / по убыванию">
+              parts.push(`<select data-sort="${i}" title="Сортировка: все / по возрастанию / по убыванию">
                 <option value="0"${dir === 0 ? " selected" : ""}>все</option>
                 <option value="1"${dir === 1 ? " selected" : ""}>↑</option>
                 <option value="-1"${dir === -1 ? " selected" : ""}>↓</option>
-              </select>`;
-            } else {
-              control = sel
-                ? `<select data-filter="${i}">${sel.options
-                    .map(
-                      (o) =>
-                        `<option value="${esc(o.value)}"${(filters[i] ?? "") === o.value ? " selected" : ""}>${esc(o.label)}</option>`,
-                    )
-                    .join("")}</select>`
-                : `<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`;
+              </select>`);
+            }
+            if (sel) {
+              parts.push(
+                sel.multiple
+                  ? `<button type="button" class="msel-btn" data-msel="${i}" title="Можно выбрать несколько значений">${esc(multiSummary(sel, filters[i] ?? ""))} ▾</button>`
+                  : `<select data-filter="${i}">${sel.options
+                      .map(
+                        (o) =>
+                          `<option value="${esc(o.value)}"${(filters[i] ?? "") === o.value ? " selected" : ""}>${esc(o.label)}</option>`,
+                      )
+                      .join("")}</select>`,
+              );
+            } else if (!skip) {
+              parts.push(`<input type="search" size="1" data-filter="${i}" placeholder="фильтр" value="${esc(filters[i] ?? "")}" />`);
+            }
+            if (!sel && numeric.has(i)) {
+              const r = ranges[i] ?? {};
+              parts.push(`<div class="numrange"><input type="number" data-rmin="${i}" placeholder="от" value="${r.min ?? ""}" /><input type="number" data-rmax="${i}" placeholder="до" value="${r.max ?? ""}" /></div>`);
             }
           }
-          return `<th class="${hidden ? "hid" : ""}">${control}</th>`;
+          return `<th class="${hidden ? "hid" : ""}">${parts.join("")}</th>`;
         })
         .join("")}</tr>
     </thead>
@@ -299,13 +334,15 @@ export function mountGrid(
   );
   let sel = opts.selected ?? -1;
   let query = "";
-  let filters: Record<number, string> = { ...(opts.initialFilters ?? {}) };
-  let sort: { col: number; dir: 1 | -1 } | undefined;
+  let filters: Record<number, string> = { ...(prefs.filters ?? {}), ...(opts.initialFilters ?? {}) };
+  let ranges: Record<number, NumRange> = { ...(prefs.ranges ?? {}) };
+  let sort: { col: number; dir: 1 | -1 } | undefined = prefs.sort;
   let action: Action = prefs.action ?? "view";
   const actions: Action[] = ["view", "copy"];
   if (opts.onEditCell) actions.push("edit");
   if (opts.onDeleteRow) actions.push("delete");
   if (!actions.includes(action)) action = "view";
+  let closeMulti: (() => void) | undefined;
 
   // Отфильтрованный список считается один раз на изменение поиска/фильтров/
   // сортировки: прокрутка большой таблицы не должна заново джойнить все строки.
@@ -316,18 +353,26 @@ export function mountGrid(
 
   const visibleIndexes = (): number[] => {
     if (cachedVisible) return cachedVisible;
+    const matchFilter = (ci: number, cell: string, raw: string): boolean => {
+      if (!raw) return true;
+      const sel = selectFilters[ci];
+      if (sel?.multiple) {
+        return filterValues(raw).some((v) => (sel.match ? sel.match(cell, v) : cell === v));
+      }
+      return sel ? (sel.match ? sel.match(cell, raw) : cell === raw) : cell.toLowerCase().includes(raw);
+    };
     const out = rows
       .map((_, i) => i)
       .filter((i) => {
         const r = rows[i];
         return (
           (!query || r.join(" ").toLowerCase().includes(query)) &&
-          Object.entries(filters).every(([ci, v]) => {
-            if (!v) return true;
-            const cell = r[Number(ci)] ?? "";
-            const sel = selectFilters[Number(ci)];
-            if (!sel) return cell.toLowerCase().includes(v);
-            return sel.match ? sel.match(cell, v) : cell === v;
+          Object.entries(filters).every(([ci, v]) => matchFilter(Number(ci), r[Number(ci)] ?? "", v)) &&
+          Object.entries(ranges).every(([ci, range]) => {
+            if (range.min == null && range.max == null) return true;
+            const v = Number((r[Number(ci)] ?? "").replace(/\s/g, "").replace(",", "."));
+            if (!Number.isFinite(v)) return false;
+            return (range.min == null || v >= range.min) && (range.max == null || v <= range.max);
           })
         );
       });
@@ -351,7 +396,7 @@ export function mountGrid(
 
   const rowHtml = (ri: number): string => {
     const r = rows[ri];
-    return `<tr data-row="${ri}" class="${[ri === sel ? "sel" : "", opts.rowClass?.(ri, r) ?? ""].join(" ").trim()}">${r
+    return `<tr data-row="${ri}" tabindex="0" class="${[ri === sel ? "sel" : "", opts.rowClass?.(ri, r) ?? ""].join(" ").trim()}">${r
       .map((c, ci) => {
         const img = c.startsWith("\u0001");
         const text = img ? c.slice(1) : c;
@@ -423,7 +468,8 @@ export function mountGrid(
   };
 
   const draw = () => {
-    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, sortColumns, sort);
+    closeMulti?.();
+    box.innerHTML = toolbarHtml(header, prefs, actions, opts.expand !== false) + tableHtml(id, header, filters, prefs, noFilter, selectFilters, sortColumns, numeric, ranges, sort);
     const input = box.querySelector<HTMLInputElement>("[data-gsearch]");
     if (input) input.value = query;
     const act = box.querySelector<HTMLSelectElement>("[data-gaction]");
@@ -488,12 +534,39 @@ export function mountGrid(
       tr.ondblclick = () => {
         if (action === "copy") copyText(rows[rowIndex()]?.map(cellText).join(" | ") ?? "");
       };
+      tr.onkeydown = (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          tr.click();
+          return;
+        }
+        const dir = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
+        if (!dir) return;
+        ev.preventDefault();
+        let next = (dir > 0 ? tr.nextElementSibling : tr.previousElementSibling) as HTMLElement | null;
+        while (next && !next.matches("tr[data-row]")) {
+          next = (dir > 0 ? next.nextElementSibling : next.previousElementSibling) as HTMLElement | null;
+        }
+        next?.focus();
+      };
     });
   };
 
   const bind = () => {
     box.querySelectorAll<HTMLElement>("[data-gact]").forEach((b) => {
       b.onclick = () => {
+        if (b.dataset.gact === "reset") {
+          query = "";
+          filters = {};
+          ranges = {};
+          sort = undefined;
+          prefs.filters = undefined;
+          prefs.ranges = undefined;
+          prefs.sort = undefined;
+          savePrefs(id, prefs);
+          draw();
+          return;
+        }
         if (b.dataset.gact === "wrap") prefs.wrap = !prefs.wrap;
         if (b.dataset.gact === "dense") prefs.dense = !prefs.dense;
         if (b.dataset.gact === "export") {
@@ -528,16 +601,110 @@ export function mountGrid(
       const apply = () => {
         const v = (f as HTMLInputElement | HTMLSelectElement).value;
         filters[i] = selectFilters[i] ? v : v.trim().toLowerCase();
+        prefs.filters = { ...filters };
+        savePrefs(id, prefs);
         applyFilters();
         opts.onFilterChange?.({ ...filters });
       };
       if (f.tagName === "SELECT") (f as HTMLSelectElement).onchange = apply;
       else (f as HTMLInputElement).oninput = apply;
     });
+    // Мультивыбор: поповер с чекбоксами поверх таблицы.
+    box.querySelectorAll<HTMLElement>("[data-msel]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        if (btn.dataset.open === "1") {
+          closeMulti?.();
+          return;
+        }
+        closeMulti?.();
+        const i = Number(btn.dataset.msel);
+        const sel = selectFilters[i];
+        if (!sel) return;
+        const chosen = new Set(filterValues(filters[i] ?? ""));
+        const pop = document.createElement("div");
+        pop.className = "msel-pop";
+        pop.innerHTML = `<div class="msel-head"><b>${esc(header[i] ?? "")}</b><button type="button" class="btn sm" data-mclear>Сброс</button></div>
+          <div class="msel-list">${sel.options
+            .filter((o) => o.value)
+            .map(
+              (o) =>
+                `<label><input type="checkbox" value="${esc(o.value)}"${chosen.has(o.value) ? " checked" : ""}/>${esc(o.label)}</label>`,
+            )
+            .join("")}</div>`;
+        document.body.append(pop);
+        const rect = btn.getBoundingClientRect();
+        pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - 270))}px`;
+        pop.style.top = `${Math.max(4, Math.min(rect.bottom + 4, window.innerHeight - 330))}px`;
+        const sync = () => {
+          filters[i] = [...chosen].join(FILTER_SEP);
+          prefs.filters = { ...filters };
+          savePrefs(id, prefs);
+          btn.textContent = `${multiSummary(sel, filters[i])} ▾`;
+          applyFilters();
+          opts.onFilterChange?.({ ...filters });
+        };
+        pop.querySelectorAll<HTMLInputElement>("input[type=checkbox]").forEach((cb) => {
+          cb.onchange = () => {
+            if (cb.checked) chosen.add(cb.value);
+            else chosen.delete(cb.value);
+            sync();
+          };
+        });
+        pop.querySelector<HTMLElement>("[data-mclear]")!.onclick = () => {
+          chosen.clear();
+          pop.querySelectorAll<HTMLInputElement>("input[type=checkbox]").forEach((cb) => (cb.checked = false));
+          sync();
+        };
+        const outside = (e: MouseEvent) => {
+          if (pop.contains(e.target as Node) || btn.contains(e.target as Node)) return;
+          close();
+        };
+        const onKey = (e: KeyboardEvent) => {
+          if (e.key === "Escape") close();
+        };
+        const close = () => {
+          pop.remove();
+          btn.dataset.open = "";
+          document.removeEventListener("mousedown", outside, true);
+          document.removeEventListener("keydown", onKey);
+          if (closeMulti === close) closeMulti = undefined;
+        };
+        btn.dataset.open = "1";
+        closeMulti = close;
+        window.setTimeout(() => {
+          document.addEventListener("mousedown", outside, true);
+          document.addEventListener("keydown", onKey);
+        }, 0);
+      };
+    });
+    // Числовой диапазон «от / до» с небольшой задержкой ввода.
+    box.querySelectorAll<HTMLInputElement>("[data-rmin],[data-rmax]").forEach((inp) => {
+      const isMin = inp.hasAttribute("data-rmin");
+      const i = Number(isMin ? inp.dataset.rmin : inp.dataset.rmax);
+      let timer: number | undefined;
+      inp.oninput = () => {
+        if (timer) window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          const cur = ranges[i] ?? {};
+          const raw = inp.value.trim();
+          const v = raw === "" ? undefined : Number(raw);
+          const value = v !== undefined && Number.isFinite(v) ? v : undefined;
+          if (isMin) cur.min = value;
+          else cur.max = value;
+          ranges[i] = cur;
+          prefs.ranges = { ...ranges };
+          savePrefs(id, prefs);
+          applyFilters();
+        }, 250);
+      };
+    });
     box.querySelectorAll<HTMLSelectElement>("[data-sort]").forEach((s) => {
       s.onchange = () => {
         const v = Number(s.value);
         sort = v === 0 ? undefined : { col: Number(s.dataset.sort), dir: v > 0 ? 1 : -1 };
+        prefs.sort = sort;
+        savePrefs(id, prefs);
         applyFilters();
       };
     });

@@ -188,6 +188,20 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .colmenu .pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; background: var(--nav); border: 1px solid var(--border-strong); border-radius: var(--r-ctrl); padding: 8px; min-width: 190px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }
 .colmenu .pop label { display: flex; gap: 7px; align-items: center; padding: 3px 5px; border-radius: 5px; font-size: 12px; white-space: nowrap; cursor: pointer; }
 .colmenu .pop label:hover { background: var(--tile); }
+.msel-btn { width: 100%; min-width: 64px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font-size: 11px; padding: 2px 4px; text-align: left; cursor: pointer; }
+.msel-pop { position: fixed; z-index: 90; background: var(--nav); border: 1px solid var(--border-strong); border-radius: var(--r-ctrl); padding: 8px; min-width: 240px; max-height: 320px; overflow: auto; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+.msel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.msel-list label { display: flex; gap: 7px; align-items: center; padding: 3px 5px; border-radius: 5px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+.msel-list label:hover { background: var(--tile); }
+.numrange { display: flex; gap: 2px; margin-top: 2px; }
+.numrange input { width: 50%; min-width: 0; }
+.grid tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.info-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 8px; flex-wrap: wrap; }
+.info-tab { background: transparent; border: 0; border-bottom: 2px solid transparent; color: var(--muted); padding: 5px 9px; font-size: 12px; cursor: pointer; border-radius: 6px 6px 0 0; }
+.info-tab:hover { background: var(--tile); color: var(--text); }
+.info-tab.on { color: var(--heading); border-bottom-color: var(--accent); }
+.info-kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 12px; }
+.info-kv .k { color: var(--muted); }
 .gridwrap::-webkit-scrollbar { width: 8px; height: 8px; }
 .gridwrap::-webkit-scrollbar-track { background: transparent; }
 .gridwrap::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 8px; }

@@ -27,15 +27,36 @@ function clockSec(sec: number): string {
   return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-/** Небольшое модальное окно с произвольным содержимым. */
-function openInfoModal(title: string, bodyHtml: string): void {
+/** Вкладка модального окна с подробностями. */
+interface InfoTab {
+  id: string;
+  label: string;
+  html: string;
+}
+
+/** Небольшое модальное окно с вкладками. */
+function openInfoModal(title: string, tabs: InfoTab[]): void {
+  const list = tabs.length ? tabs : [{ id: "empty", label: "Нет данных", html: "" }];
   const overlay = document.createElement("div");
   overlay.className = "grid-modal";
   overlay.innerHTML = `<div class="grid-modal-panel">
     <div class="grid-modal-head"><b>${esc(title)}</b><button class="btn sm" data-info-close>Закрыть</button></div>
-    <div style="padding:10px 12px;overflow:auto">${bodyHtml}</div>
+    <div style="padding:10px 12px;overflow:auto">
+      <div class="info-tabs">${list
+        .map((t, i) => `<button class="info-tab${i === 0 ? " on" : ""}" data-info-tab="${esc(t.id)}">${esc(t.label)}</button>`)
+        .join("")}</div>
+      <div data-info-body>${list[0].html}</div>
+    </div>
   </div>`;
   document.body.append(overlay);
+  const body = overlay.querySelector<HTMLElement>("[data-info-body]")!;
+  overlay.querySelectorAll<HTMLElement>("[data-info-tab]").forEach((b) => {
+    b.onclick = () => {
+      overlay.querySelectorAll<HTMLElement>("[data-info-tab]").forEach((x) => x.classList.toggle("on", x === b));
+      const tab = list.find((t) => t.id === b.dataset.infoTab);
+      if (tab) body.innerHTML = tab.html;
+    };
+  });
   const close = () => overlay.remove();
   overlay.querySelector<HTMLElement>("[data-info-close]")?.addEventListener("click", close);
   overlay.addEventListener("click", (e) => {
@@ -64,6 +85,50 @@ function supportEventsHtml(events: FocusSupportEvent[]): string {
     )
     .join("");
   return `<table class="gvg-table"><thead><tr><th>Время</th><th>Направление</th><th>Тип</th><th>Игрок</th><th>Сумма</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+/** Сводка по игрокам для одного навыка. */
+function supportTargetsHtml(events: FocusSupportEvent[]): string {
+  const by = new Map<string, { out: number; inc: number; amount: number; kinds: Set<string> }>();
+  for (const e of events) {
+    const key = e.peer_name || `#${e.peer}`;
+    const x = by.get(key) ?? { out: 0, inc: 0, amount: 0, kinds: new Set<string>() };
+    if (e.outgoing) x.out += 1;
+    else x.inc += 1;
+    x.amount += e.amount;
+    x.kinds.add(e.kind);
+    by.set(key, x);
+  }
+  const rows = [...by.entries()]
+    .sort((a, b) => b[1].out + b[1].inc - (a[1].out + a[1].inc) || a[0].localeCompare(b[0], "ru"))
+    .map(
+      ([name, x]) => `<tr>
+        <td class="nm">${esc(name)}</td>
+        <td class="num">${x.out || "—"}</td>
+        <td class="num">${x.inc || "—"}</td>
+        <td class="num">${x.amount ? num(x.amount) : "—"}</td>
+        <td class="cl">${[...x.kinds].map(esc).join(", ")}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<table class="gvg-table"><thead><tr><th>Игрок</th><th>Применил</th><th>Получил</th><th>Сумма лечения</th><th>Тип</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+/** Короткая сводка по одному навыку. */
+function supportSummaryHtml(events: FocusSupportEvent[]): string {
+  const amount = events.reduce((s, e) => s + e.amount, 0);
+  const out = events.filter((e) => e.outgoing).length;
+  const inc = events.length - out;
+  const targets = new Set(events.map((e) => e.peer)).size;
+  const first = events[0]?.t;
+  const last = events[events.length - 1]?.t;
+  return `<div class="info-kv">
+    <span class="k">Событий</span><span>${events.length}</span>
+    <span class="k">Применил / получил</span><span>${out} / ${inc}</span>
+    <span class="k">Целей</span><span>${targets}</span>
+    <span class="k">Сумма лечения</span><span>${amount ? num(amount) : "—"}</span>
+    <span class="k">Первое / последнее</span><span>${first != null ? clockSec(first) : "—"} – ${last != null ? clockSec(last) : "—"}</span>
+  </div>`;
 }
 
 const VIEWS = [  ["summary", "◈", "Сводка"],
@@ -2685,6 +2750,18 @@ async function drawGvgFocus(
         x.amount ? num(x.amount) : "—",
         String(x.targets),
       ]);
+      const openSupportDetails = (sid: number, outgoing?: boolean) => {
+        const events = (f.support_events ?? []).filter(
+          (x) => x.skill === sid && (outgoing === undefined || x.outgoing === outgoing),
+        );
+        const name = events[0]?.name ?? support.find((x) => x.id === sid)?.name ?? `#${sid}`;
+        const dir = outgoing === undefined ? "" : outgoing ? " · применил" : " · получил";
+        openInfoModal(`${name}${dir} · событий ${events.length}`, [
+          { id: "events", label: "События", html: supportEventsHtml(events) },
+          { id: "targets", label: "Цели", html: supportTargetsHtml(events) },
+          { id: "summary", label: "Сводка", html: supportSummaryHtml(events) },
+        ]);
+      };
       mountGrid(
         pane,
         "focus-support",
@@ -2696,7 +2773,11 @@ async function drawGvgFocus(
             if (ci !== 1) return undefined;
             const x = support[ri];
             if (!x) return undefined;
-            return `<span data-support-skill="${x.id}" title="Показать, куда и когда применялся навык" style="cursor:pointer;text-decoration:underline dotted">${skillIconHtml(x.id)}${esc(cell)}</span>`;
+            return `<span data-support-skill="${x.id}" title="${esc(`${x.hits} срабатываний${x.amount ? ` · ${num(x.amount)} лечения` : ""} · целей ${x.targets}. Клик — подробности`)}" style="cursor:pointer;text-decoration:underline dotted">${skillIconHtml(x.id)}${esc(cell)}</span>`;
+          },
+          onSelect: (ri) => {
+            const x = support[ri];
+            if (x) openSupportDetails(x.id, x.outgoing);
           },
           sortColumns: {
             3: (r) => Number(r[3]) || 0,
@@ -2708,10 +2789,7 @@ async function drawGvgFocus(
       pane.querySelectorAll<HTMLElement>("[data-support-skill]").forEach((el) => {
         el.onclick = (ev) => {
           ev.stopPropagation();
-          const sid = Number(el.dataset.supportSkill) || 0;
-          const events = (f.support_events ?? []).filter((x) => x.skill === sid);
-          const name = events[0]?.name ?? support.find((x) => x.id === sid)?.name ?? `#${sid}`;
-          openInfoModal(`${name} · событий ${events.length}`, supportEventsHtml(events));
+          openSupportDetails(Number(el.dataset.supportSkill) || 0);
         };
       });
     }
