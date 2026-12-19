@@ -879,6 +879,9 @@ impl Db {
             }
         }
         self.synced = true;
+        // Собираем статистику планировщика после массового импорта:
+        // следующие запросы выбирают индексы точнее.
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
         self.stats()
     }
 
@@ -1596,7 +1599,8 @@ impl Db {
             }
         }
 
-        if let Some((h, rows)) = read_table(&dir.join("чат_весь.csv")) {
+        if crate::settings::Settings::load().store_chat {
+            if let Some((h, rows)) = read_table(&dir.join("чат_весь.csv")) {
             let c_ts = col(&h, "время");
             let c_kind = col(&h, "тип");
             let c_ch = col(&h, "канал");
@@ -1624,6 +1628,7 @@ impl Db {
                     cell(r, c_off).parse::<i64>().ok()
                 ])
                 .map_err(|e| e.to_string())?;
+            }
             }
         }
 

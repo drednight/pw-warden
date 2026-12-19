@@ -17,6 +17,10 @@ pub struct Settings {
     /// Показывать башни и кристаллы на карте ГВГ.
     #[serde(default = "default_true")]
     pub map_towers: bool,
+    /// Хранить чат в базе. По умолчанию нет: чат читается из `чат_весь.csv`,
+    /// а база остаётся компактной и быстрее.
+    #[serde(default)]
+    pub store_chat: bool,
 }
 
 fn default_map_stand_sec() -> u32 {
@@ -68,6 +72,7 @@ mod tests {
             recording_dirs: vec![r"C:\Записи".into()],
             map_stand_sec: 60,
             map_towers: true,
+            store_chat: false,
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();

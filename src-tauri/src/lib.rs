@@ -6804,10 +6804,40 @@ mod tests {
         let mut db = store::Db::open().unwrap();
         db.rebuild_without_excluded().unwrap();
         let stats = db.ensure_synced().unwrap();
+        let _ = db.connection().execute_batch("ANALYZE;");
         println!(
             "база пересобрана: записей {}, персонажей {}, гильдий {}, чата {}",
             stats.sessions, stats.characters, stats.guilds, stats.chat
         );
+    }
+
+    /// Убрать чат из базы: `PW_DROP_CHAT=1 cargo test --lib drop_chat_if_requested -- --nocapture`.
+    #[test]
+    fn drop_chat_if_requested() {
+        if std::env::var_os("PW_DROP_CHAT").is_none() {
+            return;
+        }
+        let db = store::Db::open().unwrap();
+        let conn = db.connection();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM chat_messages", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch(
+            "DELETE FROM chat_messages;
+             INSERT INTO chat_fts(chat_fts) VALUES('rebuild');",
+        )
+        .unwrap();
+        // Пытаемся ужать файл; если приложение держит базу — просто пропускаем.
+        let path = crate::paths::data_root().join("pwwarden.db");
+        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match conn.execute_batch("VACUUM;") {
+            Ok(()) => {
+                let after = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                println!("VACUUM: {:.0} МБ -> {:.0} МБ", before as f64 / 1e6, after as f64 / 1e6);
+            }
+            Err(e) => println!("VACUUM пропущен (база занята): {e}"),
+        }
+        println!("чат убран из базы: {n} сообщений");
     }
 
     /// Диагностика списка ГВГ-событий: `PW_GVG_EVENTS=1 cargo test --lib print_gvg_events_if_requested -- --nocapture`.
