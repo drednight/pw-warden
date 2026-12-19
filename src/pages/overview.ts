@@ -1,7 +1,8 @@
 /** «Обзор»: живая сводка по записям, базе, ГВГ и состоянию приложения. */
-import type { PageResult } from "../types";
+import type { GvgEventRef, PageResult } from "../types";
 import { arenaReport, characters, dbStats, decodeProgress, diskStats, guilds, gvgEvents, liveStatus, recentChat, recordings } from "../api";
 import { bytes, esc, mskTime, num } from "../util";
+import { eventHeading } from "./gvg-chronicle-core";
 
 const TILE_KEYS = ["recordings", "characters", "guilds", "gvg", "database", "decode"] as const;
 
@@ -43,11 +44,11 @@ function recRow(r: { name: string; size: number; started?: number; tables: strin
   </div>`;
 }
 
-function eventRow(e: { date: string; event: string; sessions: string[]; deaths: number }): string {
+function eventRow(e: GvgEventRef): string {
   return `<div class="dash-row" data-go="gvg">
     <span class="dash-row-ic">♞</span>
     <div class="dash-row-main">
-      <div class="dash-row-t">${esc(e.date)} · ${esc(e.event)}</div>
+      <div class="dash-row-t">${esc(eventHeading(e))}</div>
       <div class="dash-row-s">источников ${e.sessions.length} · смертей ${num(e.deaths)}</div>
     </div>
     <span class="chip">${e.sessions.length}</span>

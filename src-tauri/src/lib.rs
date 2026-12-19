@@ -6632,11 +6632,13 @@ mod tests {
         db.ensure_synced().unwrap();
         for e in gvg::event_list(&db).unwrap() {
             println!(
-                "{} {} · источников {} · смертей {} · {}",
+                "{} · окна {} · источников {} · смертей {} · драконов {} · ники {} · {}",
                 e.date,
-                e.event,
+                e.windows.join(", "),
                 e.sessions.len(),
                 e.deaths,
+                e.dragons,
+                e.recorders.join("+"),
                 e.sessions_names.join("; ")
             );
         }

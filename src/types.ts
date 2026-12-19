@@ -957,12 +957,19 @@ export interface GvgHistory {
   note: string;
 }
 
-/** ГВГ-событие: дата + окно и все источники, где оно встречается. */
+/** ГВГ-событие: день и все источники, где оно встречается. */
 export interface GvgEventRef {
   date: string;
+  /** Пусто для объединённого дня: фильтр по периоду не нужен. */
   event: string;
+  /** Окна ГВГ этого дня: `20:00`, `22:00`. */
+  windows?: string[];
   sessions: string[];
   sessions_names: string[];
+  /** Параллельно sessions: запись сделана мной. */
+  sessions_mine?: boolean[];
+  /** Ники тех, кто делал записи (мои записи — `моя`). */
+  recorders?: string[];
   deaths: number;
   /** Сколько драконов подтверждено в событии. */
   dragons?: number;

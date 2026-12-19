@@ -167,8 +167,20 @@ export function eventDateKey(date: string): number {
   return y * 10000 + m * 100 + d;
 }
 
+function windowSpan(hour: string): string {
+  const h = Number(hour.slice(0, 2));
+  if (!Number.isFinite(h) || !hour) return hour;
+  return `${hour}–${String((h + 2) % 24).padStart(2, "0")}:00`;
+}
+
+/** Название события: дата · промежутки записей · ники (мои записи — «моя»). */
 export function eventHeading(ev: GvgEventRef): string {
-  return `${ev.date || "дата неизвестна"} · окно ${ev.event || "—"}`;
+  const windows = ev.windows?.length ? ev.windows : ev.event ? [ev.event] : [];
+  const parts = [ev.date || "дата неизвестна"];
+  if (windows.length) parts.push(windows.map(windowSpan).join(", "));
+  const recorders = (ev.recorders ?? []).filter(Boolean);
+  if (recorders.length) parts.push(recorders.join("+"));
+  return parts.join(" · ");
 }
 
 export function chronicleStem(ev: GvgEventRef): string {

@@ -355,7 +355,7 @@ describe("ГВГ · Хроника: ядро", () => {
 describe("ГВГ · Хроника: экспорт", () => {
   it("собирает Markdown со всеми смысловыми блоками", () => {
     const md = buildChronicleMarkdown(data);
-    expect(md).toContain("# ГВГ · Хроника — 17.12.2026 · окно 20:00");
+    expect(md).toContain("# ГВГ · Хроника — 17.12.2026 · 20:00–22:00");
     expect(md).toContain("## Ключевые показатели");
     expect(md).toContain("## Кланы");
     expect(md).toContain("## Драконы");
@@ -372,7 +372,7 @@ describe("ГВГ · Хроника: экспорт", () => {
     const html = buildChroniclePrintHtml(data, "AAAA");
     expect(html).toContain("<!doctype html>");
     expect(html).toContain("ХРОНИКА СРАЖЕНИЯ");
-    expect(html).toContain("17.12.2026 · окно 20:00");
+    expect(html).toContain("17.12.2026 · 20:00–22:00");
     expect(html).toContain('src="data:image/png;base64,AAAA"');
     expect(html).toContain("Великий дракон");
     expect(html).toContain("Герой");

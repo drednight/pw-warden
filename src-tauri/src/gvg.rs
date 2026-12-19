@@ -2942,13 +2942,20 @@ pub struct GvgHistory {
     pub note: String,
 }
 
-/// Одно ГВГ-событие (дата + окно) со всеми источниками, где оно встречается.
+/// Одно ГВГ-событие (день) со всеми источниками, где оно встречается.
 #[derive(Clone, Debug, Serialize)]
 pub struct GvgEventRef {
     pub date: String,
+    /// Пусто для объединённого дня: фильтр по периоду не нужен.
     pub event: String,
+    /// Окна ГВГ этого дня: `20:00`, `22:00`.
+    pub windows: Vec<String>,
     pub sessions: Vec<String>,
     pub sessions_names: Vec<String>,
+    /// Параллельно `sessions`: запись сделана мной.
+    pub sessions_mine: Vec<bool>,
+    /// Ники тех, кто делал записи (мои записи — `моя`), без повторов.
+    pub recorders: Vec<String>,
     pub deaths: usize,
     /// Сколько драконов подтверждено в событии (по потолочным ударам).
     pub dragons: usize,
@@ -4788,6 +4795,7 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
 
     // Папки записей проверяем один раз на сессию, а не на каждую строку.
     let mut sessions: HashMap<i64, (String, String)> = HashMap::new();
+    let mut path_names: HashMap<String, String> = HashMap::new();
     {
         let mut stmt = conn
             .prepare("SELECT id,path,name FROM sessions")
@@ -4804,6 +4812,7 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
         for row in it.flatten() {
             let (sid, path, name) = row;
             if Path::new(&path).is_dir() {
+                path_names.insert(path.clone(), name.clone());
                 sessions.insert(sid, (path, name));
             }
         }
@@ -4921,20 +4930,102 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
         }
     }
 
-    let mut out: Vec<GvgEventRef> = groups
-        .into_iter()
-        .filter(|(_, a)| a.dragons > 0 && !a.sessions.is_empty())
-        .map(|((date, event), a)| GvgEventRef {
+    // Одна папка-событие на день: 20:00 и 22:00 одного дня объединяем.
+    #[derive(Default)]
+    struct DayAcc {
+        sessions: BTreeSet<String>,
+        names: BTreeSet<String>,
+        windows: BTreeSet<String>,
+        deaths: usize,
+        dragons: usize,
+    }
+    let mut days: BTreeMap<String, DayAcc> = BTreeMap::new();
+    for ((date, hour), a) in groups {
+        let d = days.entry(date).or_default();
+        d.sessions.extend(a.sessions);
+        d.names.extend(a.names);
+        d.windows.insert(hour);
+        d.deaths += a.deaths;
+        d.dragons = d.dragons.max(a.dragons);
+    }
+
+    let own_root = crate::paths::recordings_root();
+    let mut out: Vec<GvgEventRef> = Vec::new();
+    for (date, a) in days {
+        if a.dragons == 0 || a.sessions.is_empty() {
+            continue;
+        }
+        let sessions: Vec<String> = a.sessions.into_iter().collect();
+        let sessions_mine: Vec<bool> = sessions
+            .iter()
+            .map(|p| Path::new(p).starts_with(&own_root))
+            .collect();
+        let mut recorders: Vec<String> = Vec::new();
+        for (p, mine) in sessions.iter().zip(sessions_mine.iter()) {
+            if *mine {
+                if !recorders.iter().any(|r| r == "моя") {
+                    recorders.push("моя".to_string());
+                }
+            } else if let Some(nick) = path_names.get(p).and_then(|n| recorder_nick(n)) {
+                if !recorders.contains(&nick) {
+                    recorders.push(nick);
+                }
+            }
+        }
+        // «моя» в конце, как в формате «ник+моя».
+        if let Some(pos) = recorders.iter().position(|r| r == "моя") {
+            let mine = recorders.remove(pos);
+            recorders.push(mine);
+        }
+        out.push(GvgEventRef {
             date,
-            event,
-            sessions: a.sessions.into_iter().collect(),
+            event: String::new(),
+            windows: a.windows.into_iter().collect(),
+            sessions,
             sessions_names: a.names.into_iter().collect(),
+            sessions_mine,
+            recorders,
             deaths: a.deaths,
             dragons: a.dragons,
-        })
-        .collect();
-    out.sort_by(|a, b| (&b.date, &b.event).cmp(&(&a.date, &a.event)));
+        });
+    }
+    out.sort_by(|a, b| b.date.cmp(&a.date));
     Ok(out)
+}
+
+/// Ник из имени папки записи: `13-12-2026 20-45 мешок` → `мешок`.
+fn recorder_nick(name: &str) -> Option<String> {
+    let looks_date = |w: &str| {
+        let t = w.trim_matches(|c: char| c == '(' || c == ')');
+        t.chars().any(|c| c == '-' || c == '.')
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == '.' || c == '_')
+    };
+    let looks_time = |w: &str| {
+        let mut it = w.split(|c| c == '-' || c == ':');
+        matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None)
+            if !a.is_empty()
+                && a.len() <= 2
+                && b.len() == 2
+                && a.chars().all(|c| c.is_ascii_digit())
+                && b.chars().all(|c| c.is_ascii_digit()))
+    };
+    let skip = |w: &str| {
+        matches!(
+            w.to_lowercase().as_str(),
+            "гвг" | "объединенный" | "объединённый" | "merged" | "combined" | "запись" | "моя" | "my" | "all" | "все"
+        )
+    };
+    let kept: Vec<&str> = name
+        .split_whitespace()
+        .filter(|w| !looks_date(w) && !looks_time(w) && !skip(w))
+        .collect();
+    let nick = kept.join(" ").trim().to_string();
+    if nick.is_empty() {
+        None
+    } else {
+        Some(nick)
+    }
 }
 
 /// Выгрузка истории ГВГ: по дракону и клану.
@@ -9519,15 +9610,28 @@ mod tests {
         }
         let events = event_list(&db).unwrap();
         for e in &events {
-            assert!(e.dragons > 0, "событие без дракона: {} {}", e.date, e.event);
+            assert!(e.dragons > 0, "событие без дракона: {}", e.date);
             assert!(!e.sessions.is_empty());
+            assert_eq!(e.sessions.len(), e.sessions_mine.len());
+            assert!(e.event.is_empty(), "день должен быть без фильтра периода: {:?}", e.event);
         }
-        // 13.12.2026 — воскресенье: оба окна; запись 21:56 не должна попадать в 20:00.
-        if let Some(e20) = events.iter().find(|e| e.date == "13.12.2026" && e.event == "20:00") {
-            assert!(!e20.sessions_names.iter().any(|n| n.contains("21-56")), "поздняя запись в 20:00: {:?}", e20.sessions_names);
+        // Одна папка на день: у 13.12.2026 оба окна в одной записи списка.
+        let days: Vec<&str> = events.iter().map(|e| e.date.as_str()).collect();
+        let mut uniq = days.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(days.len(), uniq.len(), "день встречается дважды: {:?}", days);
+        if let Some(e13) = events.iter().find(|e| e.date == "13.12.2026") {
+            assert!(e13.windows.iter().any(|w| w == "20:00"), "окна: {:?}", e13.windows);
+            assert!(e13.windows.iter().any(|w| w == "22:00"), "окна: {:?}", e13.windows);
+            assert!(e13.recorders.iter().any(|r| r == "моя"), "ники: {:?}", e13.recorders);
         }
         // Стычки без драконов (17.12 22:36) не считаются ГВГ.
-        assert!(!events.iter().any(|e| e.date == "17.12.2026" && e.event == "22:00"));
+        assert!(!events.iter().any(|e| e.date == "17.12.2026"));
+        // Ник вытаскивается из имени папки записи.
+        assert_eq!(recorder_nick("13-12-2026 20-45 мешок").as_deref(), Some("мешок"));
+        assert_eq!(recorder_nick("13.12 ГВГ объединенный"), None);
+        assert_eq!(recorder_nick("13-12-2026 21-56 Дреднайт").as_deref(), Some("Дреднайт"));
     }
 
     #[test]

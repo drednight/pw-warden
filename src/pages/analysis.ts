@@ -10,6 +10,7 @@ import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
 import { skillIconHtml } from "../skill-icons";
 import { skillKindTag } from "./arena-logic";
+import { eventHeading } from "./gvg-chronicle-core";
 
 function skillTagHtml(id: number, name: string): string {
   const tag = skillKindTag(id, name);
@@ -1134,19 +1135,19 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         const gev = t.closest<HTMLElement>("[data-gvg-event]");
         if (gev) {
           const [date, period] = (gev.dataset.gvgEvent ?? "").split("|");
-          const e = state.gvgEvents?.find((x) => x.date === date && x.event === period);
+          const e = state.gvgEvents?.find((x) => x.date === date && (!period || x.event === period));
           if (!e) return;
-          state.gvgEventKey = `${date}|${period}`;
+          state.gvgEventKey = `${date}|${period ?? ""}`;
           state.gvgEventDate = date;
-          state.gvgEventPeriod = period;
+          state.gvgEventPeriod = period || undefined;
           state.gvgPick = e.sessions;
           state.rec = state.recs.findIndex((r) => r.path === e.sessions[0]);
           // Все вкладки смотрят на это же окно.
-          state.mapPeriod = period;
-          state.deathsPeriod = period;
-          state.playersPeriod = period;
-          state.focusPeriod = period;
-          state.structuresPeriod = period;
+          state.mapPeriod = period || undefined;
+          state.deathsPeriod = period || undefined;
+          state.playersPeriod = period || undefined;
+          state.focusPeriod = period || undefined;
+          state.structuresPeriod = period || undefined;
           dropGvgCaches(state);
           state.mapData = undefined;
           state.mapKey = undefined;
@@ -1739,6 +1740,13 @@ function gvgDate(s: State): string | undefined {
   return s.eventMode ? s.gvgEventDate : undefined;
 }
 
+/** Подпись выбранного события: дата · окна · ники. */
+function gvgEventLabel(s: State): string {
+  const ev = s.gvgEvents?.find((e) => e.date === s.gvgEventDate);
+  if (ev) return eventHeading(ev);
+  return [s.gvgEventDate, s.gvgEventPeriod].filter(Boolean).join(" · ");
+}
+
 /**
  * Событие, к которому относится запись, если пользователь не выбирал его
  * явно (например, карта открыта из «Разборов»). Берём самое свежее событие,
@@ -1802,11 +1810,9 @@ function gvgEventList(s: State): string {
       .map((e) => {
         const key = `${e.date}|${e.event}`;
         const on = s.gvgEventKey === key;
-        const names = e.sessions_names.slice(0, 2).join(", ");
         return `<div class="row ${on ? "on" : ""}" data-gvg-event="${esc(key)}">
-          <div class="l1">${esc(e.date)} · ${esc(e.event)}</div>
-          <div class="l2"><span>${e.sessions.length} источн. · ${e.deaths} записей смертей</span></div>
-          <div class="l2"><span class="muted" style="font-size:11px">${esc(names)}${e.sessions_names.length > 2 ? "…" : ""}</span></div>
+          <div class="l1">${esc(eventHeading(e))}</div>
+          <div class="l2"><span>${e.sessions.length} источн. · ${e.deaths} записей смертей${e.dragons ? ` · ${e.dragons} др.` : ""}</span></div>
         </div>`;
       })
       .join("")
@@ -2383,7 +2389,7 @@ async function drawGvg(
   insp.innerHTML = `
     <h3>Драконы ГВГ</h3>
     <div class="kv">
-      ${s.gvgEventKey ? `<span class="k">Событие</span><span class="v">${esc(s.gvgEventDate ?? "")} · ${esc(s.gvgEventPeriod ?? "")}</span>` : ""}
+      ${s.gvgEventKey ? `<span class="k">Событие</span><span class="v">${esc(gvgEventLabel(s))}</span>` : ""}
       <span class="k">Записей</span><span class="v">${picked.length}</span>
       <span class="k">Драконов</span><span class="v">${dragons}</span>
       <span class="k">Событий</span><span class="v">${shownEvents.length}</span>
@@ -5769,7 +5775,7 @@ async function buildShareHtml(
   );
   const eventRef = date && period ? events[0] : undefined;
   const ref = {
-    ...(eventRef ?? { date, event: period, sessions: [], sessions_names: [], deaths: 0 }),
+    ...(eventRef ?? { date, event: period, windows: period ? [period] : [], sessions: [], sessions_names: [], deaths: 0 }),
     date,
     event: period,
     sessions,
@@ -7042,7 +7048,7 @@ async function drawGvgAll(
   insp.innerHTML = `
     <h3>Всё ГВГ</h3>
     <div class="kv">
-      ${s.gvgEventKey ? `<span class="k">Событие</span><span class="v">${esc(s.gvgEventDate ?? "")} · ${esc(s.gvgEventPeriod ?? "")}</span>` : ""}
+      ${s.gvgEventKey ? `<span class="k">Событие</span><span class="v">${esc(gvgEventLabel(s))}</span>` : ""}
       <span class="k">Выбрано записей</span><span class="v">${picked.length}</span>
       <span class="k">Событий</span><span class="v">${entries.length}</span>
       <span class="k">Драконов</span><span class="v">${entries.reduce((n, e) => n + e.dragons.length, 0)}</span>
