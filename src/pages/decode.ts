@@ -1,22 +1,79 @@
-/** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+/** «Расшифровка»: записи, pcap, ключи, объединение и восстановление. */
+import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, onDecodeProgress, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import type { DecodeProgress } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc, mskTime, weekLabel, weekStartOf } from "../util";
 import { groupRecordingsByDay } from "./rec-groups";
+
+const STAGE_LABEL: Record<DecodeProgress["status"], string> = {
+  start: "подготовка",
+  keys: "ключи",
+  decode: "расшифровка",
+  tables: "таблицы",
+  db: "база",
+  done: "готово",
+  cancelled: "остановлено",
+  error: "ошибка",
+};
+
+/** Отписка от прогресса расшифровки между переходами по страницам. */
+let decodeProgressUn: (() => void) | undefined;
 
 export async function renderDecode(): Promise<PageResult> {
   const recs = await recordings();
   return {
     html: `
-      <div class="title-row"><h1>Расшифровка</h1><span class="sub">pcap / pcapng, ключи, восстановление</span></div>
-      <div class="card"><div class="hd"><span class="t">Файлы записей</span><span class="right"><input id="rec-filter" placeholder="фильтр по имени" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:150px" /><select id="rec-week" title="Переключение по неделям" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px"></select><button class="btn sm" id="rec-show-all" title="Показать и уже разобранные записи">Все записи</button><button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button><button class="btn sm pri" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button><button class="btn sm" id="add-dir" title="Скопировать выбранную папку с записями в «Присланные»">Добавить папку в Присланные…</button><button class="btn sm" id="merge-selected" title="Объединить отмеченные записи с pcap в одну">Объединить выбранные…</button><span class="chip" id="rec-count">${recs.length}</span></span></div>
-        <div class="bd"><div class="filelist scrolly" id="rec-list"></div>
-          <div class="filelist" id="dir-list" style="margin-top:8px"></div></div></div>
-      <div class="card"><div class="hd"><span class="t">Размер на диске</span><span class="right"><span class="chip" id="disk-total">…</span><button class="btn sm" id="disk-refresh">Обновить</button></span></div>
-        <div class="bd"><div class="tiles" id="disk-stats" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))"></div></div></div>
-      <div class="card"><div class="hd"><span class="t">Корзина</span><span class="right"><span class="chip" id="trash-count">0</span></span></div>
-        <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></div>
-      <div class="card"><div class="hd"><span class="t">Сторонние файлы и ключи</span></div><div class="bd">
+      <div class="title-row"><h1>Расшифровка</h1><span class="sub">записи, pcap, ключи, объединение и восстановление</span></div>
+
+      <div class="card"><div class="hd">
+        <span class="t">Записи</span>
+        <span class="right" style="flex-wrap:wrap;gap:4px">
+          <span class="chip" id="rec-count">${recs.length}</span>
+          <input id="rec-filter" placeholder="фильтр по имени" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:150px" />
+          <select id="rec-status" title="Что показывать" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px">
+            <option value="">ждут внимания</option>
+            <option value="pending">не расшифрованы</option>
+            <option value="pcap">с pcap</option>
+            <option value="decoded">расшифрованы</option>
+            <option value="all">все</option>
+          </select>
+          <select id="rec-week" title="Переключение по неделям" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px"></select>
+          <button class="btn sm" id="rec-show-all" title="Показать и уже разобранные записи">Все записи</button>
+        </span>
+      </div>
+        <div class="bd">
+          <div class="muted" id="rec-summary" style="font-size:12px;margin-bottom:6px"></div>
+          <div id="rec-progress" hidden style="margin:0 0 8px">
+            <div style="height:6px;background:var(--bg);border:1px solid var(--border);border-radius:4px;overflow:hidden">
+              <i id="rec-progress-fill" style="display:block;height:100%;width:0%;background:linear-gradient(90deg,#6ee7d0,#f0ba62);transition:width .2s"></i>
+            </div>
+            <div id="rec-progress-text" class="muted" style="font-size:11px;margin-top:3px"></div>
+          </div>
+          <div class="filelist scrolly" id="rec-list"></div>
+          <div class="filelist" id="dir-list" style="margin-top:8px"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button class="btn sm pri" id="decode-selected" title="Расшифровать отмеченные записи по очереди">Расшифровать выбранные</button>
+            <button class="btn sm" id="merge-selected" title="Объединить отмеченные записи с pcap в одну">Объединить выбранные…</button>
+            <button class="btn sm" id="pick-visible" title="Отметить все видимые записи с pcap">Выбрать видимые</button>
+            <button class="btn sm" id="pick-none">Снять</button>
+            <button class="btn sm" id="derive-keys" title="Вывести ключи из рукопожатий в pcap">Найти ключи</button>
+            <button class="btn sm" id="add-zip" title="Распаковать ZIP в «Присланные» и сразу расшифровать">Добавить ZIP…</button>
+            <button class="btn sm" id="add-dir" title="Скопировать выбранную папку с записями в «Присланные»">Добавить папку…</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card"><div class="hd"><span class="t">Журнал</span><span class="right"><button class="btn sm" id="log-clear">Очистить</button></span></div>
+        <div class="bd"><div class="log" id="dec-log" style="max-height:220px;overflow:auto">готово</div></div></div>
+
+      <details class="card"><summary style="cursor:pointer;padding:10px 12px;font-weight:600">Размер на диске <span class="chip" id="disk-total" style="margin-left:6px">…</span></summary>
+        <div class="bd"><div class="tiles" id="disk-stats" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))"></div>
+          <div style="margin-top:8px"><button class="btn sm" id="disk-refresh">Обновить</button></div></div></details>
+
+      <details class="card"><summary style="cursor:pointer;padding:10px 12px;font-weight:600">Корзина <span class="chip" id="trash-count" style="margin-left:6px">0</span></summary>
+        <div class="bd"><div class="filelist" id="trash-list"><div class="muted" style="font-size:12px">пусто</div></div></div></details>
+
+      <details class="card"><summary style="cursor:pointer;padding:10px 12px;font-weight:600">Сторонние файлы и ключи</summary><div class="bd">
         <div class="muted" style="font-size:12px;margin-bottom:8px">
           Запись копируется в <code>Данные\\Записи\\Присланные\\&lt;имя записи&gt;</code> вместе с ключами и расшифровкой.
           Ключи также дописываются в общий <code>ключи\\keys.txt</code>, чтобы работали при повторной расшифровке.
@@ -27,23 +84,40 @@ export async function renderDecode(): Promise<PageResult> {
           <button class="btn" id="merge-pcap" title="Склеить несколько pcap/pcapng в одну запись для более точной статистики">Объединить pcap…</button>
           <button class="btn" id="add-keys" title="Только дописать ключи в общий файл">Добавить только ключи…</button>
         </div>
-      </div></div>
-      <div class="card"><div class="hd"><span class="t">Восстановить ключ</span></div><div class="bd">
+      </div></details>
+
+      <details class="card"><summary style="cursor:pointer;padding:10px 12px;font-weight:600">Восстановить ключ</summary><div class="bd">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <label class="muted" style="font-size:12px">Запись:</label>
           <select id="recover-target" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px"></select>
           <button class="btn" id="recover">Восстановить ключ</button>
         </div>
-      </div></div>
-      <div class="card"><div class="hd"><span class="t">Журнал</span></div><div class="bd"><div class="log" id="dec-log">готово</div></div></div>`,
+      </div></details>`,
     mount: (root) => {
       const logEl = root.querySelector<HTMLElement>("#dec-log")!;
       const listEl = root.querySelector<HTMLElement>("#rec-list")!;
       const targetEl = root.querySelector<HTMLSelectElement>("#recover-target")!;
+      const progressBox = root.querySelector<HTMLElement>("#rec-progress");
+      const progressFill = root.querySelector<HTMLElement>("#rec-progress-fill");
+      const progressText = root.querySelector<HTMLElement>("#rec-progress-text");
+      const decodeBtn = root.querySelector<HTMLButtonElement>("#decode-selected");
       const log = (s: string) => {
         logEl.textContent += "\n" + s;
         logEl.scrollTop = logEl.scrollHeight;
       };
+
+      decodeProgressUn?.();
+      decodeProgressUn = undefined;
+      void onDecodeProgress((p) => {
+        if (!progressBox || !progressFill || !progressText) return;
+        progressBox.hidden = false;
+        const pct = p.percent != null ? p.percent : p.total ? (100 * p.done) / p.total : 0;
+        progressFill.style.width = `${Math.max(2, Math.min(100, pct))}%`;
+        progressText.textContent = `${p.done}/${p.total}${p.queued ? ` · в очереди ${p.queued}` : ""} · ${p.name} · ${STAGE_LABEL[p.status] ?? p.status}${p.error ? `: ${p.error}` : ""}`;
+      }).then((un) => {
+        decodeProgressUn = un;
+      });
+
       const loadDisk = async () => {
         const box = root.querySelector<HTMLElement>("#disk-stats");
         const total = root.querySelector<HTMLElement>("#disk-total");
@@ -72,6 +146,7 @@ export async function renderDecode(): Promise<PageResult> {
       };
       root.querySelector("#disk-refresh")?.addEventListener("click", () => void loadDisk());
       void loadDisk();
+
       const decodeRec = async (r: Recording) => {
         log("расшифровка " + r.name);
         try {
@@ -89,8 +164,19 @@ export async function renderDecode(): Promise<PageResult> {
       let showAll = false;
       let query = "";
       let week = "";
+      let status = "";
+      let visibleRows: { r: Recording; i: number }[] = [];
+      let decoding = false;
       const openDays = new Set<string>();
-      // Новые записи сверху; окно списка вмещает 10 строк, остальное — прокрутка.
+
+      const updateDecodeBtn = () => {
+        if (!decodeBtn) return;
+        decodeBtn.disabled = decoding;
+        decodeBtn.textContent = decoding
+          ? "Расшифровка…"
+          : `Расшифровать выбранные${selected.size ? ` (${selected.size})` : ""}`;
+      };
+
       const drawRecs = () => {
         for (const p of [...selected]) {
           if (!recs.some((r) => r.path === p)) selected.delete(p);
@@ -98,12 +184,40 @@ export async function renderDecode(): Promise<PageResult> {
         const q = query.trim().toLowerCase();
         const shown = recs
           .map((r, i) => ({ r, i }))
-          .filter(({ r }) => (showAll || !r.decoded || r.busy) && (!q || r.name.toLowerCase().includes(q)) && (!week || weekStartOf(r.started ?? 0) === week));
+          .filter(({ r }) => {
+            const byStatus =
+              status === "pending"
+                ? !r.decoded || r.busy
+                : status === "decoded"
+                  ? r.decoded
+                  : status === "pcap"
+                    ? !!r.pcap
+                    : status === "all"
+                      ? true
+                      : showAll || !r.decoded || r.busy;
+            return (
+              byStatus &&
+              (!q || r.name.toLowerCase().includes(q)) &&
+              (!week || weekStartOf(r.started ?? 0) === week)
+            );
+          });
+        visibleRows = shown;
+
+        const withPcap = recs.filter((r) => r.pcap).length;
+        const decoded = recs.filter((r) => r.decoded).length;
+        const pending = recs.filter((r) => !r.decoded || r.busy).length;
+        const incoming = recs.filter((r) => r.incoming).length;
+        const totalSize = recs.reduce((a, r) => a + r.size, 0);
+        const summary = root.querySelector<HTMLElement>("#rec-summary");
+        if (summary) {
+          summary.textContent = `${recs.length} записей · с pcap ${withPcap} · расшифровано ${decoded} · ждут ${pending} · прислано ${incoming} · ${bytes(totalSize)}`;
+        }
+
         const rowHtml = ({ r, i }: { r: Recording; i: number }) => `<div class="file">
-                  <input type="checkbox" data-pick-rec="${i}" ${selected.has(r.path) ? "checked" : ""} ${r.pcap ? "" : "disabled"} title="${r.pcap ? "Отметить для объединения" : "Нет pcap"}" />
-                  <span>▣</span><span class="nm">${esc(r.name)}</span>
+                  <input type="checkbox" data-pick-rec="${i}" ${selected.has(r.path) ? "checked" : ""} ${r.pcap ? "" : "disabled"} title="${r.pcap ? "Отметить для расшифровки/объединения" : "Нет pcap"}" />
+                  <span>${r.decoded ? "▣" : "▢"}</span><span class="nm">${esc(r.name)}</span>
                   <span class="sz">${bytes(r.size)}</span>
-                  <span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}" style="font-size:11px">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span>
+                  <span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}" style="font-size:11px">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : r.busy ? "пишется" : "исходная"}</span>
                   ${r.pcap ? `<button class="btn sm" data-decode="${i}">расшифровать</button>` : ""}
                   ${r.pcap ? `<button class="btn sm" data-droppcap="${i}" title="Удалить исходный pcap, оставив расшифровку и таблицы">pcap −</button>` : ""}
                   <button class="btn sm" data-open="${i}" title="Открыть папку записи">папка</button>
@@ -123,7 +237,7 @@ export async function renderDecode(): Promise<PageResult> {
                 return head + (open ? g.items.map(rowHtml).join("") : "");
               })
               .join("")
-          : `<div class="muted">${recs.length ? "Все записи уже разобраны. Нажмите «Все записи», чтобы увидеть их." : "Записей нет."}</div>`;
+          : `<div class="muted">${recs.length ? "Под фильтр ничего не подходит." : "Записей нет."}</div>`;
         listEl.querySelectorAll<HTMLElement>("[data-day-toggle]").forEach((h) => {
           h.onclick = () => {
             const key = h.dataset.dayToggle ?? "";
@@ -133,8 +247,10 @@ export async function renderDecode(): Promise<PageResult> {
           };
         });
         const countEl = root.querySelector("#rec-count");
-        if (countEl) countEl.textContent = shown.length === recs.length ? String(recs.length) : `${shown.length} из ${recs.length}`;        const allBtn = root.querySelector<HTMLElement>("#rec-show-all");
+        if (countEl) countEl.textContent = shown.length === recs.length ? String(recs.length) : `${shown.length} из ${recs.length}`;
+        const allBtn = root.querySelector<HTMLElement>("#rec-show-all");
         if (allBtn) allBtn.classList.toggle("pri", showAll);
+        updateDecodeBtn();
         const weekSel = root.querySelector<HTMLSelectElement>("#rec-week");
         if (weekSel) {
           const weeks = [...new Set(recs.map((r) => weekStartOf(r.started ?? 0)).filter(Boolean))].sort().reverse();
@@ -179,6 +295,7 @@ export async function renderDecode(): Promise<PageResult> {
             if (!r) return;
             if (cb.checked) selected.add(r.path);
             else selected.delete(r.path);
+            updateDecodeBtn();
           };
         });
         listEl.querySelectorAll<HTMLElement>("[data-del]").forEach((b) => {
@@ -226,6 +343,9 @@ export async function renderDecode(): Promise<PageResult> {
           };
         });
       };
+      root.querySelector("#log-clear")?.addEventListener("click", () => {
+        logEl.textContent = "готово";
+      });
       root.querySelector("#derive-keys")?.addEventListener("click", async () => {
         log("ищу ключи в записях…");
         try {
@@ -246,6 +366,28 @@ export async function renderDecode(): Promise<PageResult> {
         } catch (e) {
           log(String(e));
         }
+      });
+      root.querySelector("#pick-visible")?.addEventListener("click", () => {
+        for (const { r } of visibleRows) if (r.pcap) selected.add(r.path);
+        drawRecs();
+      });
+      root.querySelector("#pick-none")?.addEventListener("click", () => {
+        selected.clear();
+        drawRecs();
+      });
+      root.querySelector("#decode-selected")?.addEventListener("click", async () => {
+        if (decoding) return;
+        const list = recs.filter((r) => selected.has(r.path) && r.pcap);
+        if (!list.length) {
+          log("нет выбранных записей с pcap");
+          return;
+        }
+        decoding = true;
+        drawRecs();
+        for (const r of list) await decodeRec(r);
+        decoding = false;
+        selected.clear();
+        drawRecs();
       });
       root.querySelector("#merge-selected")?.addEventListener("click", async () => {
         const sources = recs.filter((r) => selected.has(r.path));
@@ -418,6 +560,10 @@ export async function renderDecode(): Promise<PageResult> {
       };
       root.querySelector<HTMLSelectElement>("#rec-week")!.onchange = (e) => {
         week = (e.target as HTMLSelectElement).value;
+        drawRecs();
+      };
+      root.querySelector<HTMLSelectElement>("#rec-status")!.onchange = (e) => {
+        status = (e.target as HTMLSelectElement).value;
         drawRecs();
       };
       drawRecs();
