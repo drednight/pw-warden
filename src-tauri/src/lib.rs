@@ -2300,6 +2300,12 @@ fn msk_stamp() -> String {
     format!("{d:02}-{m:02}-{y} {:02}-{:02}", rem / 3600, (rem % 3600) / 60)
 }
 
+/// Дата по Москве из Unix-секунд: `(год, месяц, день)`.
+pub(crate) fn msk_ymd(ts: i64) -> (i64, u32, u32) {
+    let days = if ts > 0 { (ts + 3 * 3600).div_euclid(86_400) } else { 0 };
+    civil_from_days(days)
+}
+
 /// Дата по Москве из Unix-секунд: `ДД.ММ.ГГГГ`.
 pub(crate) fn msk_date(ts: i64) -> String {
     if ts <= 0 {
@@ -3863,11 +3869,13 @@ fn import_incoming_zip(path: String) -> Result<String, String> {
     }
     let root = paths::incoming_root();
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
     let stem = zip
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "присланная".to_string());
+    // Распаковываем в подпапку дня: Присланные\ГГГГ-ММ-ДД.
+    let root = day_dir(&root, &stem, path_epoch(&zip));
+    let root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
     let quote = |s: &str| s.replace('\'', "''");
     let script = r#"$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -4079,6 +4087,90 @@ fn safe_folder_name(name: &str) -> String {
     }
 }
 
+/// Дата записи как `ГГГГ-ММ-ДД` (МСК): из имени папки, иначе из времени файла.
+fn day_folder_name(hint: &str, ts: Option<i64>) -> String {
+    let p = |a: &str, b: &str, c: &str| -> Option<(i64, u32, u32)> {
+        let n = |s: &str| s.parse::<u32>().ok();
+        Some((a.parse::<i64>().ok()?, n(b)?, n(c)?))
+    };
+    // ДД-ММ-ГГГГ / ДД.ММ.ГГГГ / ГГГГ-ММ-ДД в любом месте имени.
+    let mut date: Option<(i64, u32, u32)> = None;
+    let toks: Vec<&str> = hint
+        .split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for t in &toks {
+        let parts: Vec<&str> = t.split(|c| c == '-' || c == '.').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        if let Some(d) = p(parts[2], parts[1], parts[0]) {
+            if (2000..=2100).contains(&d.0) && (1..=31).contains(&d.2) {
+                date = Some(d);
+                break;
+            }
+        }
+        if let Some(d) = p(parts[0], parts[1], parts[2]) {
+            if (2000..=2100).contains(&d.0) && (1..=31).contains(&d.2) {
+                date = Some(d);
+                break;
+            }
+        }
+    }
+    // Слитные токены вида 13-12-2026 внутри более длинного слова.
+    if date.is_none() {
+        for w in hint.split_whitespace() {
+            let digits: Vec<&str> = w
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty())
+                .collect();
+            for trio in digits.windows(3) {
+                if trio[2].len() == 4 {
+                    if let Some(d) = p(trio[2], trio[1], trio[0]) {
+                        if (2000..=2100).contains(&d.0) && (1..=31).contains(&d.2) {
+                            date = Some(d);
+                            break;
+                        }
+                    }
+                }
+            }
+            if date.is_some() {
+                break;
+            }
+        }
+    }
+    let (y, m, d) = match date {
+        Some(v) => v,
+        None => {
+            let ts = ts.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            });
+            let (a, b, c) = crate::msk_ymd(ts);
+            (a, b, c)
+        }
+    };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Подпапка дня внутри корня записей: `Присланные\2026-12-13`.
+fn day_dir(root: &Path, hint: &str, ts: Option<i64>) -> PathBuf {
+    let dir = root.join(day_folder_name(hint, ts));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Время изменения файла или папки в секундах эпохи.
+fn path_epoch(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+}
+
 /// Свободная папка: `имя`, `имя (2)`, …
 fn unique_dir(root: &Path, name: &str) -> PathBuf {
     let first = root.join(name);
@@ -4110,6 +4202,8 @@ fn import_incoming_recording(pcap: String, keys: Option<String>) -> Result<Strin
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Присланные записи лежат по дням: Присланные\ГГГГ-ММ-ДД\<имя>.
+    let root = day_dir(&root, &stem, path_epoch(&src));
     let dir = unique_dir(&root, &safe_folder_name(&stem));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::copy(&src, dir.join("запись.pcap"))
@@ -4150,7 +4244,9 @@ fn import_incoming_folder(dir: String) -> Result<String, String> {
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "присланная".to_string());
-        let dst = unique_dir(&root, &safe_folder_name(&name));
+        // Каждая запись попадает в папку своего дня.
+        let day = day_dir(&root, &name, path_epoch(&folder));
+        let dst = unique_dir(&day, &safe_folder_name(&name));
         copy_dir_all(&folder, &dst)?;
         let keys = folder.join("ключи.txt");
         if keys.is_file() {
@@ -4292,7 +4388,9 @@ fn merge_pcaps(
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("{stem} объединённая"));
     let name = safe_folder_name(&requested);
-    let dir = unique_dir(&root, &name);
+    // Объединённая запись тоже попадает в папку своего дня.
+    let day = day_dir(&root, &requested, path_epoch(first));
+    let dir = unique_dir(&day, &name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("запись.pcap");
     merge_pcap_files(&paths, &out)?;
@@ -5855,6 +5953,50 @@ fn drop_recording_pcap(path: String) -> Result<String, String> {
     ))
 }
 
+/// Ручные пометки «это ГВГ» по дням: `дата → true/false`.
+#[tauri::command]
+fn gvg_marks(state: tauri::State<DbState>) -> Result<std::collections::BTreeMap<String, bool>, String> {
+    let db = state.0.lock().map_err(|e| e.to_string())?;
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT date,marked FROM gvg_marks")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut out = std::collections::BTreeMap::new();
+    for row in rows.flatten() {
+        out.insert(row.0, row.1 != 0);
+    }
+    Ok(out)
+}
+
+/// Поставить ручную пометку дню: `marked = true/false`, `null` убирает пометку.
+#[tauri::command]
+fn gvg_mark(state: tauri::State<DbState>, date: String, marked: Option<bool>) -> Result<String, String> {
+    if date.trim().is_empty() {
+        return Err("не указана дата".into());
+    }
+    let db = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.connection();
+    match marked {
+        Some(v) => {
+            conn.execute(
+                "INSERT INTO gvg_marks(date,marked,updated_at) VALUES(?1,?2,?3)
+                 ON CONFLICT(date) DO UPDATE SET marked=excluded.marked, updated_at=excluded.updated_at",
+                rusqlite::params![date, if v { 1 } else { 0 }, msk_datetime(now_ts() as i64)],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(format!("{}: {}", date, if v { "ГВГ" } else { "не ГВГ" }))
+        }
+        None => {
+            conn.execute("DELETE FROM gvg_marks WHERE date=?1", rusqlite::params![date])
+                .map_err(|e| e.to_string())?;
+            Ok(format!("{date}: пометка снята"))
+        }
+    }
+}
+
 /// Дописать строки `conn=...` в keys.txt, не дублируя соединения.
 fn merge_key_lines(dst: &Path, lines: impl IntoIterator<Item = String>) -> Result<usize, String> {
     let mut text = std::fs::read_to_string(dst).unwrap_or_default();
@@ -6228,7 +6370,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs, db_prune_backups, drop_recording_pcap,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs, db_prune_backups, drop_recording_pcap, gvg_marks, gvg_mark,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -6650,6 +6792,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Полная пересборка базы из записей:
+    /// `PW_REBUILD=1 cargo test --lib rebuild_db_if_requested -- --nocapture`.
+    #[test]
+    fn rebuild_db_if_requested() {
+        if std::env::var_os("PW_REBUILD").is_none() {
+            return;
+        }
+        let mut db = store::Db::open().unwrap();
+        db.rebuild_without_excluded().unwrap();
+        let stats = db.ensure_synced().unwrap();
+        println!(
+            "база пересобрана: записей {}, персонажей {}, гильдий {}, чата {}",
+            stats.sessions, stats.characters, stats.guilds, stats.chat
+        );
     }
 
     /// Диагностика списка ГВГ-событий: `PW_GVG_EVENTS=1 cargo test --lib print_gvg_events_if_requested -- --nocapture`.

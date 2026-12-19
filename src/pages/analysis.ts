@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
@@ -245,6 +245,10 @@ interface State {
   /** Страница «ГВГ»: слева события (дата + окно), а не папки записей. */
   eventMode?: boolean;
   gvgEvents?: GvgEventRef[];
+  /** Ручные пометки «это ГВГ» по дням. */
+  gvgMarks?: Record<string, boolean>;
+  /** Фильтр списка записей: только ГВГ-дни или только не-ГВГ. */
+  gvgDayFilter?: "gvg" | "nogvg";
   /** Список событий ещё читается из базы (страница уже открыта). */
   gvgEventsLoading?: boolean;
   /** Поиск по списку событий: дата, окно, ник. */
@@ -1154,6 +1158,25 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           void draw();
           return;
         }
+        const mk = t.closest<HTMLElement>("[data-gvg-mark]");
+        if (mk) {
+          const date = mk.dataset.gvgMark ?? "";
+          const cur = state.gvgMarks?.[date];
+          // Цикл: нет пометки → ГВГ → не ГВГ → снять.
+          const next = cur === true ? false : cur === false ? null : true;
+          void gvgMark(date, next)
+            .then(() => gvgMarks())
+            .then((m) => {
+              state.gvgMarks = m;
+              return gvgEvents(true);
+            })
+            .then((list) => {
+              state.gvgEvents = list;
+              void draw();
+            })
+            .catch((e) => alert(String(e)));
+          return;
+        }
         const gev = t.closest<HTMLElement>("[data-gvg-event]");
         if (gev) {
           const date = (gev.dataset.gvgEvent ?? "").split("|")[0];
@@ -1463,6 +1486,22 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           void draw();
           return;
         }
+        const rg = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-rec-gvg]");
+        if (rg) {
+          state.gvgDayFilter = rg.value === "gvg" ? "gvg" : rg.value === "nogvg" ? "nogvg" : undefined;
+          if (state.gvgDayFilter && !state.gvgEvents) {
+            // Список событий нужен, чтобы знать, какие дни ГВГ.
+            void gvgEvents()
+              .then((list) => {
+                state.gvgEvents = list;
+                void draw();
+              })
+              .catch(() => void draw());
+            return;
+          }
+          void draw();
+          return;
+        }
         const rw = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-rec-week]");
         if (rw) {
           state.recWeek = rw.value || undefined;
@@ -1523,7 +1562,13 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
       });
       void draw();
       if (opts?.gvgOnly && !share) {
-        // События догружаются после отрисовки: вкладка не ждёт базу.
+        // События и пометки догружаются после отрисовки: вкладка не ждёт базу.
+        void gvgMarks()
+          .then((m) => {
+            state.gvgMarks = m;
+            void draw();
+          })
+          .catch(() => {});
         void gvgEvents()
           .then((list) => {
             state.gvgEvents = list;
@@ -1800,6 +1845,7 @@ async function defaultMapEvent(
 
 function visibleRecs(s: State): { r: Recording; i: number }[] {
   const q = (s.recQuery ?? "").trim().toLowerCase();
+  const gvgDates = s.gvgDayFilter ? new Set((s.gvgEvents ?? []).map((e) => e.date)) : null;
   return s.recs
     .map((r, i) => ({ r, i }))
     .filter(({ r }) => {
@@ -1808,12 +1854,27 @@ function visibleRecs(s: State): { r: Recording; i: number }[] {
       if (s.recFilter === "mine") return !r.incoming;
       if (s.recFilter === "incoming") return !!r.incoming;
       return true;
+    })
+    .filter(({ r }) => {
+      if (!gvgDates || !s.gvgDayFilter) return true;
+      const day = r.started ? mskTime(r.started).split(" ")[0] : "";
+      const isGvg = !!day && gvgDates.has(day);
+      return s.gvgDayFilter === "gvg" ? isGvg : !isGvg;
     });
 }
 
 /** Недели, по которым есть записи, свежие сверху. */
 function recWeeks(s: State): string[] {
   return [...new Set(s.recs.map((r) => weekStartOf(r.started ?? 0)).filter(Boolean))].sort().reverse();
+}
+
+/** Фильтр записей по дням: ГВГ / не ГВГ. */
+function recGvgFilter(s: State): string {
+  return `<select data-rec-gvg title="Показать только дни ГВГ или только обычные" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px">
+    <option value="">все дни</option>
+    <option value="gvg" ${s.gvgDayFilter === "gvg" ? "selected" : ""}>ГВГ</option>
+    <option value="nogvg" ${s.gvgDayFilter === "nogvg" ? "selected" : ""}>не ГВГ</option>
+  </select>`;
 }
 
 const gvgLiveBtn = (): string =>
@@ -1852,12 +1913,15 @@ function gvgEventList(s: State): string {
         const key = `${e.date}|${e.event}`;
         const on = s.gvgEventDate === e.date;
         const windows = e.windows?.length ? e.windows : e.event ? [e.event] : [];
+        const mark = s.gvgMarks?.[e.date];
+        const markBtn = `<button class="btn sm ${mark === true ? "pri" : ""}" data-gvg-mark="${esc(e.date)}" title="Вручную пометить день как ГВГ / не ГВГ / снять пометку">${mark === true ? "✓ ГВГ" : mark === false ? "✕ не ГВГ" : "ГВГ?"}</button>`;
         const chips = windows.length
           ? `<div class="l2" style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">
               <button class="btn sm ${on && !s.gvgEventPeriod ? "pri" : ""}" data-gvg-window="" title="Весь день">весь день</button>
               ${windows.map((w) => `<button class="btn sm ${on && s.gvgEventPeriod === w ? "pri" : ""}" data-gvg-window="${esc(w)}" title="Только окно ${esc(w)}">${esc(w)}</button>`).join("")}
+              ${markBtn}
             </div>`
-          : "";
+          : `<div class="l2" style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${markBtn}</div>`;
         return `<div class="row ${on ? "on" : ""}" data-gvg-event="${esc(key)}">
           <div class="l1">${esc(eventHeading(e))}</div>
           <div class="l2"><span>${e.sessions.length} источн. · ${e.deaths} записей смертей${e.dragons ? ` · ${e.dragons} др.` : ""}</span></div>
@@ -1963,7 +2027,7 @@ function recList(s: State): string {
       ${r.error ? `<div class="l2"><span class="warn-text" title="${esc(r.error)}">${esc(r.error.length > 90 ? r.error.slice(0, 90) + "…" : r.error)}</span></div>` : ""}
     </div>`;
   const groups = groupRecordingsByDay(vis);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}${recGvgFilter(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` +
     groups.map((g) => {
       if (g.items.length === 1) return row(g.items[0]);
       const open = (s.openDays ?? []).includes(g.key) || g.items.some((x) => x.i === s.rec);
@@ -2005,7 +2069,7 @@ function recListPick(s: State, picked: Set<string>): string {
     </div>`;
   const groups = groupRecordingsByDay(vis);
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
-      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button>${gvgLiveBtn()}<button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span>
+      <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}${recGvgFilter(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button>${gvgLiveBtn()}<button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span>
     </div>
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>

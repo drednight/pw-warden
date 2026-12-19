@@ -691,6 +691,19 @@ export async function gvgEvents(force = false): Promise<GvgEventRef[]> {
   return task;
 }
 
+/** Ручные пометки «это ГВГ» по дням. */
+export async function gvgMarks(): Promise<Record<string, boolean>> {
+  if (!inTauri()) return {};
+  return invoke<Record<string, boolean>>("gvg_marks");
+}
+
+/** Поставить пометку дню: true/false, null убирает пометку. */
+export async function gvgMark(date: string, marked: boolean | null): Promise<string> {
+  if (!inTauri()) return "пометки доступны только в приложении PW Warden";
+  invalidateGvgEvents();
+  return invoke<string>("gvg_mark", { date, marked });
+}
+
 /** Все данные «Хроники» одним запросом (меньше блокировок базы и IPC). */
 export async function gvgChronicle(
   sessions: string[],

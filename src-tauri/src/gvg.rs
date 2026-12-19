@@ -4795,20 +4795,21 @@ pub fn history(db: &Db) -> Result<GvgHistory, String> {
     })
 }
 
-/// Список ГВГ-событий: день считается ГВГ, если в нём есть HP строений.
+/// Список ГВГ-событий. День считается ГВГ, если сработал любой критерий:
+/// HP строений, дракон (потолочные удары) или ручная пометка.
 ///
-/// Окна (`20:00`/`22:00`) и их границы берутся по времени HP строений:
-/// остальной промежуток времени нас не интересует. Драконы и смерти
-/// только дополняют уже найденные окна и не создают событие сами по себе.
+/// Окна (`20:00`/`22:00`) и их границы берутся по времени HP строений;
+/// без HP окно ограничивается временем дракона. Ручная пометка `не ГВГ`
+/// исключает день из списка, пометка `ГВГ` добавляет его.
 pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     let conn = db.connection();
 
     // Папки записей проверяем один раз на сессию, а не на каждую строку.
-    let mut sessions: HashMap<i64, (String, String)> = HashMap::new();
+    let mut sessions: HashMap<i64, (String, String, i64)> = HashMap::new();
     let mut path_names: HashMap<String, String> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id,path,name FROM sessions")
+            .prepare("SELECT id,path,name,started_at FROM sessions")
             .map_err(|e| e.to_string())?;
         let it = stmt
             .query_map([], |r| {
@@ -4816,14 +4817,15 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         for row in it.flatten() {
-            let (sid, path, name) = row;
+            let (sid, path, name, started) = row;
             if Path::new(&path).is_dir() {
                 path_names.insert(path.clone(), name.clone());
-                sessions.insert(sid, (path, name));
+                sessions.insert(sid, (path, name, started));
             }
         }
     }
@@ -4832,9 +4834,19 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     struct WinAcc {
         sessions: BTreeSet<String>,
         names: BTreeSet<String>,
-        start: f64,
-        end: f64,
+        hp_start: f64,
+        hp_end: f64,
+        drg_start: f64,
+        drg_end: f64,
         dragons: BTreeSet<u32>,
+    }
+    impl WinAcc {
+        fn start(&self) -> f64 {
+            if self.hp_end > 0.0 { self.hp_start } else { self.drg_start }
+        }
+        fn end(&self) -> f64 {
+            if self.hp_end > 0.0 { self.hp_end } else { self.drg_end }
+        }
     }
     let mut windows: BTreeMap<(String, String), WinAcc> = BTreeMap::new();
 
@@ -4847,17 +4859,17 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
             .map_err(|e| e.to_string())?;
         for (sid, t) in it.flatten() {
-            let Some((path, name)) = sessions.get(&sid) else { continue };
+            let Some((path, name, _)) = sessions.get(&sid) else { continue };
             let Some((date, hour)) = event_window_at(t) else { continue };
             let e = windows
                 .entry((date, format!("{hour:02}:00")))
                 .or_default();
             e.sessions.insert(path.clone());
             e.names.insert(name.clone());
-            if e.start == 0.0 || t < e.start {
-                e.start = t;
+            if e.hp_start == 0.0 || t < e.hp_start {
+                e.hp_start = t;
             }
-            e.end = e.end.max(t);
+            e.hp_end = e.hp_end.max(t);
         }
     }
 
@@ -4879,21 +4891,30 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
                 ))
             })
             .map_err(|e| e.to_string())?;
-        let mut per: HashMap<(String, String, u32), usize> = HashMap::new();
+        // Считаем попадания по (окно, дракон) вместе с границами времени.
+        let mut per: HashMap<(String, String, u32), (usize, f64, f64)> = HashMap::new();
         for (sid, target, t) in it.flatten() {
             if !sessions.contains_key(&sid) {
                 continue;
             }
             let Some((date, hour)) = event_window_at(t) else { continue };
-            *per.entry((date, format!("{hour:02}:00"), target as u32)).or_default() += 1;
+            let e = per
+                .entry((date, format!("{hour:02}:00"), target as u32))
+                .or_insert((0, t, t));
+            e.0 += 1;
+            e.1 = e.1.min(t);
+            e.2 = e.2.max(t);
         }
-        for ((date, hour, target), n) in per {
+        for ((date, hour, target), (n, t0, t1)) in per {
             if n < 20 {
                 continue;
             }
-            if let Some(e) = windows.get_mut(&(date, hour)) {
-                e.dragons.insert(target);
+            let e = windows.entry((date, hour)).or_default();
+            e.dragons.insert(target);
+            if e.drg_start == 0.0 || t0 < e.drg_start {
+                e.drg_start = t0;
             }
+            e.drg_end = e.drg_end.max(t1);
         }
     }
 
@@ -4930,6 +4951,8 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     let mut days: BTreeMap<String, DayAcc> = BTreeMap::new();
     for ((date, hour), a) in windows {
         let key = (date.clone(), hour.clone());
+        let start = a.start();
+        let end = a.end();
         let d = days.entry(date).or_default();
         d.sessions.extend(a.sessions);
         d.names.extend(a.names);
@@ -4937,10 +4960,49 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
         d.dragons += a.dragons.len();
         d.spans.push(GvgWindowSpan {
             window: hour,
-            start: a.start,
-            end: a.end,
+            start,
+            end,
             dragons: a.dragons.len(),
         });
+    }
+
+    // Ручные пометки: `ГВГ` добавляет день, `не ГВГ` убирает его.
+    let mut marks: Vec<(String, bool)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT date,marked FROM gvg_marks") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for (date, marked) in rows.flatten() {
+                marks.push((date, marked != 0));
+            }
+        }
+    }
+    for (date, marked) in marks {
+        if !marked {
+            days.remove(&date);
+            continue;
+        }
+        let d = days.entry(date.clone()).or_default();
+        if d.spans.is_empty() {
+            // Окно неизвестно: берём время записей этого дня, иначе номинал.
+            let mut hours: BTreeSet<String> = BTreeSet::new();
+            for (_, (_, _, started)) in sessions.iter() {
+                if *started > 0 && crate::msk_date(*started) == date {
+                    if let Some((_, hour)) = event_window_at(*started as f64) {
+                        hours.insert(format!("{hour:02}:00"));
+                    }
+                }
+            }
+            if hours.is_empty() {
+                hours.insert("20:00".to_string());
+            }
+            for hour in hours {
+                d.spans.push(GvgWindowSpan {
+                    window: hour,
+                    start: 0.0,
+                    end: 0.0,
+                    dragons: 0,
+                });
+            }
+        }
     }
 
     let own_root = crate::paths::recordings_root();

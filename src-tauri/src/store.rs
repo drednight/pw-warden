@@ -789,6 +789,11 @@ impl Db {
                     excluded_at TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (entity, entity_id)
                  );
+                 CREATE TABLE IF NOT EXISTS gvg_marks (
+                    date TEXT PRIMARY KEY,
+                    marked INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                 );
                  CREATE TABLE IF NOT EXISTS deleted_entities (
                     entity TEXT NOT NULL,
                     entity_id INTEGER NOT NULL,
