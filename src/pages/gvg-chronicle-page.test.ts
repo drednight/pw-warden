@@ -80,7 +80,25 @@ const fixture = vi.hoisted(() => {
       players: [],
       pairs: [],
     },
-    journal: { rows: [], kinds: [], periods: [], note: "" },
+    journal: {
+      rows: [
+        {
+          kind: "урон",
+          skill: 100,
+          skill_name: "Удар",
+          actors: 1,
+          targets: 1,
+          hits: 3,
+          amount: 100000,
+          first: 0,
+          last: 20,
+          buckets: [{ t: 0, hits: 3, amount: 100000 }],
+        },
+      ],
+      kinds: ["урон"],
+      periods: ["20:00"],
+      note: "",
+    },
     deaths: {
       session: "s1",
       period: "20:00",
@@ -100,6 +118,26 @@ const fixture = vi.hoisted(() => {
 
 vi.mock("../api", () => ({
   gvgEvents: vi.fn(async () => [fixture.event]),
+  gvgChronicle: vi.fn(async () => ({
+    report: fixture.data.report,
+    players: fixture.data.players,
+    heal: fixture.data.heal,
+    journal: fixture.data.journal,
+    deaths: fixture.data.deaths,
+    map: fixture.data.map,
+  })),
+  gvgStructuresMany: vi.fn(async () => ({
+    series: [], map_series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "",
+  })),
+  gvgJournalPairs: vi.fn(async () => ({
+    kind: "урон",
+    skill: 100,
+    skill_name: "Удар",
+    pairs: [
+      { actor: 1, actor_name: "Герой", target: 2, target_name: "Враг", hits: 3, amount: 100000, first: 0, last: 20 },
+    ],
+    note: "",
+  })),
   gvgReportManyPeriod: vi.fn(async () => fixture.data.report),
   gvgReportMany: vi.fn(async () => fixture.data.report),
   gvgPlayersMany: vi.fn(async () => fixture.data.players),
@@ -155,6 +193,42 @@ describe("ГВГ · Хроника: страница", () => {
     playerSelect.dispatchEvent(new Event("change"));
     expect(root.querySelector("#chr-dossier")?.textContent).toContain("Герой");
 
+    // Детализация: таблица игроков открывается в модальном окне.
+    root.querySelector<HTMLElement>('[data-chr-open="players"]')?.click();
+    const modal = root.querySelector<HTMLElement>("#chr-modal")!;
+    expect(modal.hidden).toBe(false);
+    expect(root.querySelector("#chr-modal-title")?.textContent).toContain("Полная статистика игроков");
+    expect(root.querySelector("#chr-modal-body")?.textContent).toContain("Скрипт");
+    expect(root.querySelectorAll("#chr-modal-body table.chr-table tbody tr").length).toBeGreaterThan(0);
+    root.querySelector<HTMLElement>("[data-chr-modal-close]")?.click();
+    expect(modal.hidden).toBe(true);
+
+    // Журнал: полная таблица и пары по клику.
+    root.querySelector<HTMLElement>('[data-chr-open="journal"]')?.click();
+    expect(root.querySelector("#chr-modal-body")?.textContent).toContain("Удар");
+    root.querySelector<HTMLElement>("[data-chr-journal-pair]")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(root.querySelector("#chr-modal-body")?.textContent).toContain("Герой");
+    expect(root.querySelector("#chr-modal-body")?.textContent).toContain("пар");
+
+    root.remove();
+  });
+
+  it("строения и машины открываются по кнопке", async () => {
+    Object.defineProperty(HTMLCanvasElement.prototype, "getContext", {
+      configurable: true,
+      value: () => null,
+    });
+    const page = await renderGvgChronicle();
+    const root = document.createElement("div");
+    root.innerHTML = page.html;
+    document.body.appendChild(root);
+    page.mount?.(root);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    root.querySelector<HTMLElement>('[data-chr-open="structures"]')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(root.querySelector("#chr-modal-title")?.textContent).toContain("Строения и осадные машины");
+    expect(root.querySelector("#chr-modal-body")?.textContent).toContain("История HP строений");
     root.remove();
   });
 });

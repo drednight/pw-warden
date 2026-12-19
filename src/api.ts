@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgJournal, GvgJournalPairs, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgChronicle, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgJournal, GvgJournalPairs, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -620,11 +620,61 @@ export async function gvgReportManyPeriod(sessions: string[], period: string, da
 }
 
 /** Список ГВГ-событий (дата + окно) со всеми источниками. */
-export async function gvgEvents(): Promise<GvgEventRef[]> {
+let gvgEventsCache: { at: number; list: GvgEventRef[] } | null = null;
+let gvgEventsInflight: Promise<GvgEventRef[]> | null = null;
+const GVG_EVENTS_TTL = 30_000;
+
+/** Сбросить кэш событий (например, после импорта или переразбора записи). */
+export function invalidateGvgEvents(): void {
+  gvgEventsCache = null;
+}
+
+export async function gvgEvents(force = false): Promise<GvgEventRef[]> {
   const share = shareData();
   if (share) return share.gvgEvents;
   if (!inTauri()) return [];
-  return invoke<GvgEventRef[]>("gvg_events");
+  if (!force && gvgEventsCache && Date.now() - gvgEventsCache.at < GVG_EVENTS_TTL) {
+    return gvgEventsCache.list;
+  }
+  if (!force && gvgEventsInflight) return gvgEventsInflight;
+  const task = invoke<GvgEventRef[]>("gvg_events").then(
+    (list) => {
+      gvgEventsCache = { at: Date.now(), list };
+      gvgEventsInflight = null;
+      return list;
+    },
+    (err) => {
+      gvgEventsInflight = null;
+      throw err;
+    },
+  );
+  gvgEventsInflight = task;
+  return task;
+}
+
+/** Все данные «Хроники» одним запросом (меньше блокировок базы и IPC). */
+export async function gvgChronicle(
+  sessions: string[],
+  period?: string,
+  date?: string,
+): Promise<GvgChronicle> {
+  if (liveBridge()) {
+    return liveRpc<GvgChronicle>("gvg_chronicle", { sessions, period: period ?? null, date: date ?? null });
+  }
+  if (!inTauri()) {
+    return {
+      report: { session: sessions.join(" | "), events: [], summary: { dragons: [], clans: [] }, note: "только в приложении PW Warden" },
+      players: { periods: [], players: [], note: "только в приложении PW Warden" },
+      heal: { session: sessions.join(" | "), period: period ?? "", note: "только в приложении PW Warden", periods: [], total_heal: 0, total_events: 0, total_casts: 0, total_effects: 0, players: [], pairs: [] },
+      journal: { rows: [], kinds: [], periods: [], note: "только в приложении PW Warden" },
+      deaths: { session: sessions.join(" | "), period: period ?? "", note: "только в приложении PW Warden", periods: [], deaths: [], players: [], clan_stats: [], other_kills: 0, classes: [], clans: [] },
+      map: {
+        min_x: 0, max_x: 1, min_z: 0, max_z: 1, heat: [], tracks: [], dragons: [], machines: [], deaths: [], intervals: [],
+        players: 0, points: 0, recorder_id: null, recorder_nick: "", self_tracks: [], observers: [], periods: [], note: "только в приложении PW Warden",
+      },
+    };
+  }
+  return invoke<GvgChronicle>("gvg_chronicle", { sessions, period: period ?? null, date: date ?? null });
 }
 
 /** Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`. */

@@ -1,6 +1,7 @@
-/** Новый рендер карты ГВГ для «Хроники»: тёмный тактический план без старой обвязки. */
+/** Новый рендер карты ГВГ для «Хроники»: тёмный тактический план с подложкой. */
 import type { GvgDeath, GvgMap, GvgMapTrack } from "../types";
 import { isGap, machineStatus, pointAt, prepareTrack } from "./map-track";
+import type { PreparedTrack } from "./map-track";
 import { clanColor, fmtClock, shortNum, timeAtU } from "./gvg-chronicle-core";
 import type { ChronicleRange } from "./gvg-chronicle-core";
 
@@ -21,6 +22,81 @@ export interface ChronicleMapOptions {
 }
 
 type MapPoint = [number, number, number];
+
+/** Те же коэффициенты мира→пиксели подложки 600×450, что и в старом разборе. */
+const BG_AX = 0.4122958299;
+const BG_BX = 300.1453891;
+const BG_AY = -0.3958833598;
+const BG_BY = -179.4740546;
+const BG_X0 = (0 - BG_BX) / BG_AX;
+const BG_X1 = (600 - BG_BX) / BG_AX;
+const BG_ZTOP0 = (0 - BG_BY) / BG_AY;
+const BG_ZBOT0 = (450 - BG_BY) / BG_AY;
+const BG_CZ = (BG_ZTOP0 + BG_ZBOT0) / 2;
+const BG_ZSTEP = 2048;
+
+/**
+ * Обрезка подложки: убираем декоративную рамку и баннер, оставляя само поле
+ * боя. Доли считаются от полного изображения, поэтому привязка мира не едет.
+ */
+const BG_CROP = { fx: 64 / 600, fy: 42 / 450, fw: 472 / 600, fh: 366 / 450 };
+
+const MAP_BG_URL = "gvg-map.jpg";
+
+interface BgImage {
+  img: HTMLImageElement;
+  ready: boolean;
+}
+
+const bgImage: BgImage = { img: new Image(), ready: false };
+
+/** Готова ли подложка (нужно на случай, если картинка загрузилась до монтирования страницы). */
+export function mapBackgroundReady(): boolean {
+  return bgImage.ready;
+}
+
+function loadBackground(): void {
+  if (bgImage.ready) return;
+  bgImage.img.onload = () => {
+    bgImage.ready = true;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("chr-map-bg-ready"));
+    }
+  };
+  bgImage.img.onerror = () => {
+    bgImage.ready = false;
+  };
+  bgImage.img.src = MAP_BG_URL;
+}
+
+if (typeof window !== "undefined") {
+  loadBackground();
+}
+
+/** Прямоугольник мира, который занимает обрезанная подложка (с учётом окна 22:00). */
+function backgroundWorldRect(map: GvgMap): {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  shift: number;
+} {
+  const cz = (map.min_z + map.max_z) / 2;
+  const shift = Number.isFinite(cz) ? Math.round((cz - BG_CZ) / BG_ZSTEP) * BG_ZSTEP : 0;
+  const minX = BG_X0 + BG_CROP.fx * (BG_X1 - BG_X0);
+  const maxX = BG_X0 + (BG_CROP.fx + BG_CROP.fw) * (BG_X1 - BG_X0);
+  const zAtY = (fy: number) => {
+    const py = fy * 450;
+    return (py - BG_BY) / BG_AY + shift;
+  };
+  return {
+    minX,
+    maxX,
+    minZ: zAtY(BG_CROP.fy + BG_CROP.fh),
+    maxZ: zAtY(BG_CROP.fy),
+    shift,
+  };
+}
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
   const rad = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
@@ -61,24 +137,43 @@ function pill(
   ctx.restore();
 }
 
-function trackPoints(track: GvgMapTrack, cutoff: number): MapPoint[] {
-  const prep = prepareTrack(track.points);
-  const out: MapPoint[] = [];
-  for (const p of prep.points) {
-    if (p[0] <= cutoff) out.push(p);
-    else break;
-  }
-  const pos = pointAt(prep.points, cutoff);
-  if (pos && out.length) {
-    const last = out[out.length - 1];
-    if (pos.x !== last[1] || pos.z !== last[2]) out.push([cutoff, pos.x, pos.z]);
-  }
-  return out;
+interface TrackInfo {
+  prep: PreparedTrack;
+  first: number;
+  last: number;
 }
 
-function strokePoints(
+const trackInfoCache = new WeakMap<GvgMapTrack, TrackInfo>();
+function trackInfo(track: GvgMapTrack): TrackInfo {
+  let info = trackInfoCache.get(track);
+  if (!info) {
+    const prep = prepareTrack(track.points ?? []);
+    info = {
+      prep,
+      first: prep.points[0]?.[0] ?? Number.NaN,
+      last: prep.points[prep.points.length - 1]?.[0] ?? Number.NaN,
+    };
+    trackInfoCache.set(track, info);
+  }
+  return info;
+}
+
+function prefixEnd(points: MapPoint[], cutoff: number): number {
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid][0] <= cutoff) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Нарисовать префикс трека до cutoff, не копируя массив точек на каждом кадре. */
+function strokeTrackPrefix(
   ctx: CanvasRenderingContext2D,
-  pts: MapPoint[],
+  info: TrackInfo,
+  cutoff: number,
   px: (x: number) => number,
   pz: (z: number) => number,
   color: string,
@@ -86,7 +181,11 @@ function strokePoints(
   alpha = 1,
   glow = 0,
 ): void {
+  const pts = info.prep.points;
   if (pts.length < 2) return;
+  const count = prefixEnd(pts, cutoff);
+  if (count <= 0) return;
+  const endPos = pointAt(pts, cutoff);
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.strokeStyle = color;
@@ -97,57 +196,115 @@ function strokePoints(
     ctx.shadowColor = color;
     ctx.shadowBlur = glow;
   }
-  let seg: MapPoint[] = [];
-  const flush = () => {
-    if (seg.length < 2) {
-      seg = [];
-      return;
+  ctx.beginPath();
+  let inSeg = false;
+  let prev: MapPoint | undefined;
+  for (let i = 0; i < count; i++) {
+    const p = pts[i];
+    if (prev && isGap(prev, p)) {
+      inSeg = false;
     }
-    ctx.beginPath();
-    seg.forEach((p, i) => {
-      const x = px(p[1]);
-      const z = pz(p[2]);
-      if (i === 0) ctx.moveTo(x, z);
-      else ctx.lineTo(x, z);
-    });
-    ctx.stroke();
-    seg = [];
-  };
-  for (const p of pts) {
-    if (seg.length && isGap(seg[seg.length - 1], p)) flush();
-    seg.push(p);
+    const x = px(p[1]);
+    const y = pz(p[2]);
+    if (!inSeg) {
+      ctx.moveTo(x, y);
+      inSeg = true;
+    } else {
+      ctx.lineTo(x, y);
+    }
+    prev = p;
   }
-  flush();
+  if (endPos && prev) {
+    const last = pts[count - 1];
+    if (endPos.x !== last[1] || endPos.z !== last[2]) {
+      if (isGap(prev, [cutoff, endPos.x, endPos.z])) {
+        ctx.moveTo(px(endPos.x), pz(endPos.z));
+      } else {
+        ctx.lineTo(px(endPos.x), pz(endPos.z));
+      }
+    }
+  }
+  ctx.stroke();
   ctx.restore();
 }
 
-function deathPoint(d: GvgDeath, map: GvgMap): { x: number; z: number } | undefined {
-  if (d.x != null && d.z != null) return { x: d.x, z: d.z };
-  const tr = map.tracks.find((t) => t.id === d.victim);
-  if (!tr) return undefined;
-  const prep = prepareTrack(tr.points);
-  const pos = pointAt(prep.points, d.time);
-  if (pos) return { x: pos.x, z: pos.z };
-  let last: MapPoint | undefined;
-  for (const p of prep.points) {
-    if (p[0] <= d.time) last = p;
-    else break;
-  }
-  return last ? { x: last[1], z: last[2] } : undefined;
+interface DeathMark {
+  d: GvgDeath;
+  x: number;
+  z: number;
 }
 
-export function drawChronicleMap(
-  canvas: HTMLCanvasElement,
-  map: GvgMap,
-  opts: ChronicleMapOptions,
-): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const W = canvas.width;
-  const H = canvas.height;
-  const { range, cutoff, layers } = opts;
+interface MapViewCache {
+  tracksByWeight: GvgMapTrack[];
+  trackById: Map<number, GvgMapTrack>;
+  deaths: DeathMark[];
+  maxHeat: number;
+}
 
-  // Фон: глубокая ночная карта с мягкими световыми пятнами.
+const mapCache = new WeakMap<GvgMap, MapViewCache>();
+function mapViewCache(map: GvgMap): MapViewCache {
+  let cache = mapCache.get(map);
+  if (!cache) {
+    const trackById = new Map<number, GvgMapTrack>();
+    for (const t of map.tracks ?? []) trackById.set(t.id, t);
+    const marks: DeathMark[] = [];
+    for (const d of map.deaths ?? []) {
+      let x = d.x;
+      let z = d.z;
+      if (x == null || z == null) {
+        const tr = trackById.get(d.victim);
+        if (!tr) continue;
+        const pos = pointAt(trackInfo(tr).prep.points, d.time);
+        if (!pos) continue;
+        x = pos.x;
+        z = pos.z;
+      }
+      marks.push({ d, x, z });
+    }
+    cache = {
+      tracksByWeight: [...(map.tracks ?? [])].sort((a, b) => b.points.length - a.points.length),
+      trackById,
+      deaths: marks,
+      maxHeat: Math.max(1, ...(map.heat ?? []).map((c) => c.n)),
+    };
+    mapCache.set(map, cache);
+  }
+  return cache;
+}
+
+interface BackdropCache {
+  key: string;
+  canvas: HTMLCanvasElement;
+}
+
+let backdropCache: BackdropCache | null = null;
+
+/** Статичная часть фона (градиент, сетка, подложка) кэшируется между кадрами. */
+function drawBackdrop(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  frame: { x: number; y: number; w: number; h: number },
+): void {
+  const key = `${W}x${H}|${frame.x.toFixed(1)},${frame.y.toFixed(1)},${frame.w.toFixed(1)},${frame.h.toFixed(1)}|${bgImage.ready ? 1 : 0}`;
+  if (!backdropCache || backdropCache.key !== key) {
+    const off = document.createElement("canvas");
+    off.width = W;
+    off.height = H;
+    const octx = off.getContext("2d");
+    if (!octx) return;
+    paintBackdrop(octx, W, H, frame);
+    backdropCache = { key, canvas: off };
+  }
+  ctx.drawImage(backdropCache.canvas, 0, 0);
+}
+
+function paintBackdrop(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  frame: { x: number; y: number; w: number; h: number },
+): void {
   const bg = ctx.createLinearGradient(0, 0, W, H);
   bg.addColorStop(0, "#070d1b");
   bg.addColorStop(0.52, "#0b1427");
@@ -166,7 +323,7 @@ export function drawChronicleMap(
   ctx.fillStyle = glow2;
   ctx.fillRect(0, 0, W, H);
 
-  // Сетка.
+  // Сетка на фоне.
   ctx.save();
   ctx.strokeStyle = "rgba(130, 170, 255, .055)";
   ctx.lineWidth = 1;
@@ -184,38 +341,91 @@ export function drawChronicleMap(
   }
   ctx.restore();
 
-  const padX = 54;
-  const padTop = 82;
+  if (bgImage.ready) {
+    const img = bgImage.img;
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(
+      img,
+      BG_CROP.fx * img.naturalWidth,
+      BG_CROP.fy * img.naturalHeight,
+      BG_CROP.fw * img.naturalWidth,
+      BG_CROP.fh * img.naturalHeight,
+      frame.x,
+      frame.y,
+      frame.w,
+      frame.h,
+    );
+    // Тёмная тонировка под ночную палитру хроники.
+    ctx.fillStyle = "rgba(7, 14, 30, .4)";
+    ctx.fillRect(frame.x, frame.y, frame.w, frame.h);
+    const shade = ctx.createLinearGradient(frame.x, frame.y, frame.x + frame.w, frame.y + frame.h);
+    shade.addColorStop(0, "rgba(7, 13, 27, .2)");
+    shade.addColorStop(0.5, "rgba(7, 13, 27, 0)");
+    shade.addColorStop(1, "rgba(5, 10, 22, .42)");
+    ctx.fillStyle = shade;
+    ctx.fillRect(frame.x, frame.y, frame.w, frame.h);
+    ctx.restore();
+  } else {
+    // Схематичная подложка, пока картинка не загрузилась.
+    ctx.save();
+    ctx.fillStyle = "#101a2b";
+    ctx.fillRect(frame.x, frame.y, frame.w, frame.h);
+    ctx.strokeStyle = "rgba(106, 160, 240, .2)";
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(frame.x, frame.y, frame.w, frame.h);
+    ctx.restore();
+  }
+}
+
+export function drawChronicleMap(
+  canvas: HTMLCanvasElement,
+  map: GvgMap,
+  opts: ChronicleMapOptions,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const W = canvas.width;
+  const H = canvas.height;
+  const { range, cutoff, layers } = opts;
+
+  const padX = 42;
+  const padTop = 76;
   const padBottom = 58;
-  const innerW = W - padX * 2;
-  const innerH = H - padTop - padBottom;
-  const spanX = Math.max(1, map.max_x - map.min_x);
-  const spanZ = Math.max(1, map.max_z - map.min_z);
+  const innerW = Math.max(1, W - padX * 2);
+  const innerH = Math.max(1, H - padTop - padBottom);
+  const view = backgroundWorldRect(map);
+  const spanX = Math.max(1, view.maxX - view.minX);
+  const spanZ = Math.max(1, view.maxZ - view.minZ);
   const sc = Math.min(innerW / spanX, innerH / spanZ);
   const drawW = spanX * sc;
   const drawH = spanZ * sc;
   const ox = padX + (innerW - drawW) / 2;
   const oy = padTop + (innerH - drawH) / 2;
-  const px = (x: number) => ox + (x - map.min_x) * sc;
-  const pz = (z: number) => oy + (map.max_z - z) * sc;
+  const px = (x: number) => ox + (x - view.minX) * sc;
+  const pz = (z: number) => oy + (view.maxZ - z) * sc;
 
-  // Поле боя.
+  const frame = { x: ox, y: oy, w: drawW, h: drawH };
+  drawBackdrop(ctx, W, H, frame);
+
+  // Поле боя: лёгкая рамка и клип.
   ctx.save();
   roundRect(ctx, ox - 12, oy - 12, drawW + 24, drawH + 24, 18);
-  ctx.fillStyle = "rgba(10, 19, 38, .58)";
+  ctx.fillStyle = "rgba(10, 19, 38, .28)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(106, 160, 240, .22)";
+  ctx.strokeStyle = "rgba(106, 160, 240, .24)";
   ctx.lineWidth = 1.2;
   ctx.stroke();
   ctx.clip();
 
-  // Окна событий: вертикальные световые полосы.
+  // Окна событий: вертикальные световые полосы по времени.
   for (const i of map.intervals ?? []) {
     if (i.end < range.t0 || i.start > cutoff) continue;
     const a = Math.max(range.t0, i.start);
     const b = Math.min(cutoff, i.end);
-    const x = padX + ((a - range.t0) / range.duration) * (W - padX * 2);
-    const w = Math.max(1, ((b - a) / range.duration) * (W - padX * 2));
+    const x = ox + ((a - range.t0) / range.duration) * drawW;
+    const w = Math.max(1, ((b - a) / range.duration) * drawW);
     const col = i.side ? clanColor(i.side) : "#f0ba62";
     ctx.fillStyle = col;
     ctx.globalAlpha = 0.045;
@@ -225,13 +435,17 @@ export function drawChronicleMap(
     ctx.globalAlpha = 1;
   }
 
+  const cache = mapViewCache(map);
+
   // Тепло: где команды проводили больше всего времени.
   if (layers.heat) {
-    const maxN = Math.max(1, ...(map.heat ?? []).map((c) => c.n));
+    const maxN = cache.maxHeat;
     const gw = 96;
     const gh = 72;
-    const cw = spanX / (gw - 1);
-    const ch = spanZ / (gh - 1);
+    const mapSpanX = Math.max(1, map.max_x - map.min_x);
+    const mapSpanZ = Math.max(1, map.max_z - map.min_z);
+    const cw = mapSpanX / (gw - 1);
+    const ch = mapSpanZ / (gh - 1);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     for (const c of map.heat ?? []) {
@@ -249,21 +463,23 @@ export function drawChronicleMap(
   // Следы игроков.
   if (layers.tracks) {
     const selected = opts.selectedPlayer ?? null;
-    const ordered = [...(map.tracks ?? [])].sort((a, b) => {
-      if (a.id === selected) return 1;
-      if (b.id === selected) return -1;
-      return b.points.length - a.points.length;
-    });
-    for (const track of ordered) {
+    for (const track of cache.tracksByWeight) {
       if (track.id === selected) continue;
-      const first = track.points[0]?.[0];
-      const last = track.points[track.points.length - 1]?.[0];
-      if (first == null || first > cutoff || (last != null && cutoff > last + 24)) continue;
-      const pts = trackPoints(track, cutoff);
-      if (!pts.length) continue;
+      const info = trackInfo(track);
+      if (!Number.isFinite(info.first) || info.first > cutoff) continue;
+      if (Number.isFinite(info.last) && cutoff > info.last + 24) continue;
       const color = clanColor(track.guild);
-      strokePoints(ctx, pts, px, pz, color, selected != null ? 0.9 : 1.25, selected != null ? 0.1 : 0.28);
-      const pos = pointAt(prepareTrack(track.points).points, cutoff);
+      strokeTrackPrefix(
+        ctx,
+        info,
+        cutoff,
+        px,
+        pz,
+        color,
+        selected != null ? 0.9 : 1.25,
+        selected != null ? 0.1 : 0.3,
+      );
+      const pos = pointAt(info.prep.points, cutoff);
       if (pos) {
         const x = px(pos.x);
         const z = pz(pos.z);
@@ -278,12 +494,12 @@ export function drawChronicleMap(
     }
 
     if (selected != null) {
-      const track = map.tracks?.find((t) => t.id === selected);
+      const track = cache.trackById.get(selected);
       if (track) {
-        const pts = trackPoints(track, cutoff);
+        const info = trackInfo(track);
         const color = clanColor(track.guild);
-        strokePoints(ctx, pts, px, pz, color, 3.2, 1, 16);
-        const pos = pointAt(prepareTrack(track.points).points, cutoff);
+        strokeTrackPrefix(ctx, info, cutoff, px, pz, color, 3.2, 1, 16);
+        const pos = pointAt(info.prep.points, cutoff);
         if (pos) {
           const x = px(pos.x);
           const z = pz(pos.z);
@@ -316,15 +532,14 @@ export function drawChronicleMap(
   // Осадные машины.
   if (layers.machines) {
     for (const machine of map.machines ?? []) {
-      const first = machine.points[0]?.[0];
-      if (first == null || first > cutoff) continue;
+      const info = trackInfo(machine);
+      if (!Number.isFinite(info.first) || info.first > cutoff) continue;
       const status = machineStatus(machine, cutoff);
-      if (!status.alive && cutoff > (machine.points[machine.points.length - 1]?.[0] ?? cutoff) + 12) continue;
-      const pts = trackPoints(machine, cutoff);
-      strokePoints(ctx, pts, px, pz, "#f0ba62", 2, 0.85, 8);
-      const pos = pointAt(prepareTrack(machine.points).points, cutoff) ?? {
-        x: pts[pts.length - 1]?.[1],
-        z: pts[pts.length - 1]?.[2],
+      if (!status.alive && cutoff > (info.last || cutoff) + 12) continue;
+      strokeTrackPrefix(ctx, info, cutoff, px, pz, "#f0ba62", 2, 0.85, 8);
+      const pos = pointAt(info.prep.points, cutoff) ?? {
+        x: info.prep.points[info.prep.points.length - 1]?.[1],
+        z: info.prep.points[info.prep.points.length - 1]?.[2],
       };
       if (pos && pos.x != null && pos.z != null) {
         const x = px(pos.x);
@@ -345,16 +560,15 @@ export function drawChronicleMap(
   // Драконы.
   if (layers.dragons) {
     for (const dragon of map.dragons ?? []) {
-      const first = dragon.points[0]?.[0];
-      if (first == null || first > cutoff) continue;
-      const pts = trackPoints(dragon, cutoff);
+      const info = trackInfo(dragon);
+      if (!Number.isFinite(info.first) || info.first > cutoff) continue;
       ctx.save();
       ctx.setLineDash([7, 5]);
-      strokePoints(ctx, pts, px, pz, "#f0ba62", 2.4, 0.95, 12);
+      strokeTrackPrefix(ctx, info, cutoff, px, pz, "#f0ba62", 2.4, 0.95, 12);
       ctx.restore();
-      const pos = pointAt(prepareTrack(dragon.points).points, cutoff) ?? {
-        x: pts[pts.length - 1]?.[1],
-        z: pts[pts.length - 1]?.[2],
+      const pos = pointAt(info.prep.points, cutoff) ?? {
+        x: info.prep.points[info.prep.points.length - 1]?.[1],
+        z: info.prep.points[info.prep.points.length - 1]?.[2],
       };
       if (pos && pos.x != null && pos.z != null) {
         const x = px(pos.x);
@@ -381,12 +595,11 @@ export function drawChronicleMap(
 
   // Смерти: свежие — с пульсом и подписью, старые — приглушённые крестики.
   if (layers.deaths) {
-    for (const d of map.deaths ?? []) {
+    for (const mark of cache.deaths) {
+      const d = mark.d;
       if (d.time > cutoff) continue;
-      const p = deathPoint(d, map);
-      if (!p) continue;
-      const x = px(p.x);
-      const z = pz(p.z);
+      const x = px(mark.x);
+      const z = pz(mark.z);
       if (x < ox - 20 || x > ox + drawW + 20 || z < oy - 20 || z > oy + drawH + 20) continue;
       const age = cutoff - d.time;
       const fresh = age <= 14;

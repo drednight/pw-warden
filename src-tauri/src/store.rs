@@ -460,7 +460,9 @@ impl Db {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-131072;
+             PRAGMA temp_store=MEMORY;",
         )
         .map_err(|e| e.to_string())?;
         let db = Db {
@@ -634,6 +636,7 @@ impl Db {
                  );
                  CREATE INDEX IF NOT EXISTS deaths_session ON deaths(session_id, time);
                  CREATE INDEX IF NOT EXISTS damage_session ON damage_hits(session_id, time);
+                 CREATE INDEX IF NOT EXISTS damage_cap ON damage_hits(session_id, target, time) WHERE damage=100000;
                  CREATE TABLE IF NOT EXISTS heal_events (
                     id INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -689,6 +692,7 @@ impl Db {
                  );
                  CREATE INDEX IF NOT EXISTS positions_session ON positions(session_id, time);
                  CREATE INDEX IF NOT EXISTS positions_character ON positions(character_id, time);
+                 CREATE INDEX IF NOT EXISTS positions_session_stream ON positions(session_id, stream, time);
                  CREATE TABLE IF NOT EXISTS structures (
                     id INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

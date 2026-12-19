@@ -79,10 +79,18 @@ export function pointAt(
   points: MapPoint[],
   t: number,
 ): { x: number; z: number; idx: number; time: number } | undefined {
-  if (!points.length) return undefined;
+  const len = points.length;
+  if (!len) return undefined;
   if (t < points[0][0]) return undefined;
-  const idx = points.findIndex((p) => p[0] > t);
-  const i = idx < 0 ? points.length - 1 : Math.max(0, idx - 1);
+  // Бинарный поиск: карта вызывает pointAt для каждого трека на каждом кадре.
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid][0] <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  const i = lo === 0 ? 0 : Math.min(len - 1, lo - 1);
   const p = points[i];
   const n = points[i + 1];
   if (!n || p[0] === n[0] || t <= p[0] || t >= n[0]) {

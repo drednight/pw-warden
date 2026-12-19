@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
@@ -242,6 +242,8 @@ interface State {
   /** Страница «ГВГ»: слева события (дата + окно), а не папки записей. */
   eventMode?: boolean;
   gvgEvents?: GvgEventRef[];
+  /** Список событий ещё читается из базы (страница уже открыта). */
+  gvgEventsLoading?: boolean;
   gvgEventKey?: string;
   gvgEventDate?: string;
   gvgEventPeriod?: string;
@@ -514,7 +516,9 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
   const settings = await settingsGet();
   const share = shareData();
   // Страница «ГВГ» показывает события (дата + окно), а не папки записей.
-  const gvgEventRows = opts?.gvgOnly || share ? await gvgEvents().catch(() => []) : undefined;
+  // Список событий читаем уже после отрисовки страницы, чтобы вкладка
+  // открывалась мгновенно даже на холодной базе.
+  const gvgEventRows = share ? share.gvgEvents : opts?.gvgOnly ? [] : undefined;
   const gvgIds = new Set<ViewId>([
     "gvg",
     "gvg_structures",
@@ -570,6 +574,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         rec: share ? (shareIdx >= 0 ? shareIdx : -1) : -1,
         eventMode: share ? true : !!opts?.gvgOnly,
         gvgEvents: share ? share.gvgEvents : gvgEventRows,
+        gvgEventsLoading: !!opts?.gvgOnly && !share,
         gvgPick: share ? share.sessions : opts?.gvgOnly ? [] : undefined,
         ...(share
           ? {
@@ -878,15 +883,24 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           return;
         }
         if (t.closest("[data-gvg-events-reload]")) {
-          void gvgEvents()
+          state.gvgEventsLoading = true;
+          void draw();
+          invalidateGvgEvents();
+          void gvgEvents(true)
             .then((list) => {
               state.gvgEvents = list;
+              state.gvgEventsLoading = false;
               void draw();
             })
-            .catch((e) => alert(String(e)));
+            .catch((e) => {
+              state.gvgEventsLoading = false;
+              void draw();
+              alert(String(e));
+            });
           return;
         }
         if (t.closest("[data-reload-recs]")) {
+          invalidateGvgEvents();
           void recordings()
             .then(async (fresh) => {
               state.recs.splice(0, state.recs.length, ...fresh);
@@ -1477,6 +1491,19 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         if (count) count.textContent = String(set.size);
       });
       void draw();
+      if (opts?.gvgOnly && !share) {
+        // События догружаются после отрисовки: вкладка не ждёт базу.
+        void gvgEvents()
+          .then((list) => {
+            state.gvgEvents = list;
+            state.gvgEventsLoading = false;
+            void draw();
+          })
+          .catch(() => {
+            state.gvgEventsLoading = false;
+            void draw();
+          });
+      }
     },
   };
 }
@@ -1766,7 +1793,9 @@ function gvgEventList(s: State): string {
     ${gvgLiveBtn()}
     <button class="btn sm" data-gvg-events-reload title="Перечитать события из базы">Обновить</button>
   </div>`;
-  if (!events.length) return `${head}<div class="empty">ГВГ в базе нет</div>`;
+  if (!events.length) {
+    return `${head}<div class="empty">${s.gvgEventsLoading ? "Загружаю события…" : "ГВГ в базе нет"}</div>`;
+  }
   return (
     head +
     events

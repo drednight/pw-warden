@@ -1,5 +1,6 @@
 /** Общие загрузчики и экспорт для альтернативных страниц-концептов ГВГ. */
 import {
+  gvgChronicle,
   gvgDeaths,
   gvgEvents,
   gvgHeal,
@@ -122,19 +123,34 @@ export async function loadGvgEventsSorted(): Promise<GvgEventRef[]> {
     .map((e) => ({ ...e, sessions: e.sessions ?? [], sessions_names: e.sessions_names ?? [] }));
 }
 
+const variantChronicleCache = new Map<string, Promise<ChronicleData>>();
+
 export async function loadChronicleData(ev: GvgEventRef): Promise<ChronicleData> {
-  const [report, players, heal, journal, deaths, map] = await Promise.all([
-    safeLoad(
-      ev.event ? gvgReportManyPeriod(ev.sessions, ev.event, ev.date) : gvgReportMany(ev.sessions),
-      () => emptyReport(ev),
-    ),
-    safeLoad(gvgPlayersMany(ev.sessions, ev.event || undefined, ev.date), () => emptyPlayers()),
-    safeLoad(gvgHeal(ev.sessions, ev.event || undefined, ev.date), () => emptyHeal(ev)),
-    safeLoad(gvgJournal(ev.sessions, ev.event || undefined, ev.date), () => emptyJournal()),
-    safeLoad(gvgDeaths(ev.sessions, ev.event || undefined, ev.date), () => emptyDeaths(ev)),
-    safeLoad(gvgMapMany(ev.sessions, ev.event || undefined, ev.date), () => emptyMap()),
-  ]);
-  return { event: ev, report, players, heal, journal, deaths, map };
+  const key = `${(ev.sessions ?? []).join("|")}::${ev.date || ""}::${ev.event || ""}`;
+  const cached = variantChronicleCache.get(key);
+  if (cached) return cached;
+  const task = (async () => {
+    try {
+      const bundle = await gvgChronicle(ev.sessions, ev.event || undefined, ev.date || undefined);
+      return { event: ev, ...bundle };
+    } catch {
+      const [report, players, heal, journal, deaths, map] = await Promise.all([
+        safeLoad(
+          ev.event ? gvgReportManyPeriod(ev.sessions, ev.event, ev.date) : gvgReportMany(ev.sessions),
+          () => emptyReport(ev),
+        ),
+        safeLoad(gvgPlayersMany(ev.sessions, ev.event || undefined, ev.date), () => emptyPlayers()),
+        safeLoad(gvgHeal(ev.sessions, ev.event || undefined, ev.date), () => emptyHeal(ev)),
+        safeLoad(gvgJournal(ev.sessions, ev.event || undefined, ev.date), () => emptyJournal()),
+        safeLoad(gvgDeaths(ev.sessions, ev.event || undefined, ev.date), () => emptyDeaths(ev)),
+        safeLoad(gvgMapMany(ev.sessions, ev.event || undefined, ev.date), () => emptyMap()),
+      ]);
+      return { event: ev, report, players, heal, journal, deaths, map };
+    }
+  })();
+  variantChronicleCache.set(key, task);
+  task.catch(() => variantChronicleCache.delete(key));
+  return task;
 }
 
 export function emptyChronicleShell(ev: GvgEventRef): ChronicleData {

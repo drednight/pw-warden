@@ -118,6 +118,18 @@ const fixture = vi.hoisted(() => {
 
 vi.mock("../api", () => ({
   gvgEvents: vi.fn(async () => [fixture.event]),
+  gvgChronicle: vi.fn(async () => ({
+    report: fixture.report,
+    players: fixture.players,
+    heal: fixture.heal,
+    journal: fixture.journal,
+    deaths: fixture.deaths,
+    map: fixture.map,
+  })),
+  gvgStructuresMany: vi.fn(async () => ({
+    series: [], map_series: [], usage: [], machines: [], controls: [], losses: [], periods: [], intervals: [], machine_totals: [], note: "",
+  })),
+  gvgJournalPairs: vi.fn(async () => ({ kind: "урон", skill: 100, skill_name: "Удар", pairs: [], note: "" })),
   gvgReportManyPeriod: vi.fn(async () => fixture.report),
   gvgReportMany: vi.fn(async () => fixture.report),
   gvgPlayersMany: vi.fn(async () => fixture.players),

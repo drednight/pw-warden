@@ -964,6 +964,18 @@ export interface GvgEventRef {
   sessions: string[];
   sessions_names: string[];
   deaths: number;
+  /** Сколько драконов подтверждено в событии. */
+  dragons?: number;
+}
+
+/** Все данные «Хроники» одним ответом бэкенда. */
+export interface GvgChronicle {
+  report: GvgReport;
+  players: PlayersReport;
+  heal: GvgHealReport;
+  journal: GvgJournal;
+  deaths: GvgDeaths;
+  map: GvgMap;
 }
 
 /** Событие эффекта навыка на персонаже (команда 139). */

@@ -1428,6 +1428,11 @@ fn live_rpc_db(
             args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize,
         )?),
         "gvg_events" => rpc_out(gvg::event_list(db)?),
+        "gvg_chronicle" => rpc_out(gvg::chronicle(
+            db,
+            &rpc_strings(&args, "sessions")?,
+            &event_period(rpc_arg_str(&args, "period"), rpc_arg_str(&args, "date")),
+        )?),
         "gvg_report" => rpc_out(gvg::build(db, &rpc_req_str(&args, "session")?)?),
         "gvg_report_many" => rpc_out(gvg::build_many(db, &rpc_strings(&args, "sessions")?)?),
         "gvg_report_many_period" => rpc_out(gvg::build_period(
@@ -4869,15 +4874,21 @@ fn gvg_structures(
 
 /// Строения ГВГ по нескольким записям без задвоений.
 #[tauri::command]
-fn gvg_structures_many(
-    state: tauri::State<DbState>,
+async fn gvg_structures_many(
+    state: tauri::State<'_, DbState>,
     sessions: Vec<String>,
     period: Option<String>,
     date: Option<String>,
 ) -> Result<gvg::StructuresReport, String> {
-    let mut db = state.0.lock().map_err(|e| e.to_string())?;
-    db.ensure_synced()?;
-    gvg::structures_many(&db, &sessions, &event_period(period, date))
+    let db_arc = state.0.clone();
+    let period = event_period(period, date);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        gvg::structures_many(&db, &sessions, &period)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Карта ГВГ по позициям X/Z.
@@ -4910,16 +4921,22 @@ fn gvg_map_many(
 ///
 /// `period` — пусто (всё), `20:00` или `22:00` (окно ГВГ).
 #[tauri::command]
-fn gvg_focus(
-    state: tauri::State<DbState>,
+async fn gvg_focus(
+    state: tauri::State<'_, DbState>,
     sessions: Vec<String>,
     id: u32,
     period: Option<String>,
     date: Option<String>,
 ) -> Result<gvg::GvgFocus, String> {
-    let mut db = state.0.lock().map_err(|e| e.to_string())?;
-    db.ensure_synced()?;
-    gvg::focus_many(&db, &sessions, id, &event_period(period, date))
+    let db_arc = state.0.clone();
+    let period = event_period(period, date);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        gvg::focus_many(&db, &sessions, id, &period)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Единый журнал ГВГ: урон, лечение, эффекты и смерти одной таблицей.
@@ -4937,17 +4954,23 @@ fn gvg_journal(
 
 /// Пары «кто → кого» для строки журнала ГВГ.
 #[tauri::command]
-fn gvg_journal_pairs(
-    state: tauri::State<DbState>,
+async fn gvg_journal_pairs(
+    state: tauri::State<'_, DbState>,
     sessions: Vec<String>,
     period: Option<String>,
     date: Option<String>,
     kind: String,
     skill: u32,
 ) -> Result<gvg::GvgJournalPairs, String> {
-    let mut db = state.0.lock().map_err(|e| e.to_string())?;
-    db.ensure_synced()?;
-    gvg::journal_pairs(&db, &sessions, &event_period(period, date), &kind, skill)
+    let db_arc = state.0.clone();
+    let period = event_period(period, date);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        gvg::journal_pairs(&db, &sessions, &period, &kind, skill)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Сводка по игрокам: урон, полученный урон, машины, убийства/смерти.
@@ -5111,10 +5134,35 @@ fn arena_report(state: tauri::State<DbState>) -> Result<arena::ArenaReport, Stri
 
 /// Список ГВГ-событий (дата + окно) со всеми источниками.
 #[tauri::command]
-fn gvg_events(state: tauri::State<DbState>) -> Result<Vec<gvg::GvgEventRef>, String> {
-    let mut db = state.0.lock().map_err(|e| e.to_string())?;
-    db.ensure_synced()?;
-    gvg::event_list(&db)
+async fn gvg_events(state: tauri::State<'_, DbState>) -> Result<Vec<gvg::GvgEventRef>, String> {
+    let db_arc = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        gvg::event_list(&db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// «ГВГ · Хроника»: отчёт, игроки, лечение, журнал, смерти и карта за один
+/// вызов. Команда асинхронная, чтобы тяжёлые запросы не блокировали UI.
+#[tauri::command]
+async fn gvg_chronicle(
+    state: tauri::State<'_, DbState>,
+    sessions: Vec<String>,
+    period: Option<String>,
+    date: Option<String>,
+) -> Result<gvg::GvgChronicle, String> {
+    let db_arc = state.0.clone();
+    let period = event_period(period, date);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.ensure_synced()?;
+        gvg::chronicle(&db, &sessions, &period)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`.
@@ -6150,7 +6198,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

@@ -1,14 +1,17 @@
 /** «ГВГ · Хроника»: новый концепт просмотра всего ГВГ как живой истории боя. */
 import {
+  gvgChronicle,
   gvgDeaths,
   gvgEvents,
   gvgFocus,
   gvgHeal,
   gvgJournal,
+  gvgJournalPairs,
   gvgMapMany,
   gvgPlayersMany,
   gvgReportMany,
   gvgReportManyPeriod,
+  gvgStructuresMany,
   saveHtmlPdf,
   saveMapPng,
   saveMedia,
@@ -20,11 +23,13 @@ import type {
   GvgFocus,
   GvgHealReport,
   GvgJournal,
+  GvgJournalPairs,
   GvgMap,
   GvgReport,
   PageResult,
   PlayerSummary,
   PlayersReport,
+  StructuresReport,
 } from "../types";
 import { esc } from "../util";
 import { skillIconHtml } from "../skill-icons";
@@ -58,6 +63,7 @@ import type {
 import {
   blobToBase64,
   drawChronicleMap,
+  mapBackgroundReady,
   recordChronicleMapVideo,
 } from "./gvg-chronicle-map";
 import type { ChronicleMapLayers } from "./gvg-chronicle-map";
@@ -66,6 +72,15 @@ import {
   buildChroniclePrintHtml,
   renderChroniclePosterPng,
 } from "./gvg-chronicle-export";
+import {
+  drillMeta,
+  renderDrill,
+} from "./gvg-chronicle-details";
+import type {
+  ChronicleDrillKind,
+  ChronicleDrillContext,
+  ChronicleJournalPairsState,
+} from "./gvg-chronicle-details";
 
 const RHYTHM_W = 1000;
 const RHYTHM_H = 170;
@@ -94,6 +109,84 @@ interface ChronicleState {
   journalKind: string;
   activeBeatId: string;
   recording: boolean;
+  structures?: StructuresReport;
+  structuresLoading: boolean;
+  structuresPromise?: Promise<StructuresReport | undefined>;
+  modalKind: ChronicleDrillKind | null;
+  modalJournalPairs?: ChronicleJournalPairsState;
+}
+
+const chronicleCache = new Map<string, ChronicleData>();
+const chroniclePending = new Map<string, Promise<ChronicleData>>();
+const structuresCache = new Map<string, Promise<StructuresReport>>();
+const focusCache = new Map<string, GvgFocus>();
+const focusPending = new Map<string, Promise<GvgFocus>>();
+const journalPairsCache = new Map<string, GvgJournalPairs>();
+
+function eventCacheKey(ev: GvgEventRef): string {
+  return `${(ev.sessions ?? []).join("|")}::${ev.date || ""}::${ev.event || ""}`;
+}
+
+function focusCacheKey(ev: GvgEventRef, id: number): string {
+  return `${eventCacheKey(ev)}::${id}`;
+}
+
+function emptyStructures(): StructuresReport {
+  return {
+    series: [],
+    map_series: [],
+    usage: [],
+    machines: [],
+    controls: [],
+    losses: [],
+    periods: [],
+    intervals: [],
+    machine_totals: [],
+    note: "",
+  };
+}
+
+async function loadChronicleData(ev: GvgEventRef, force = false): Promise<ChronicleData> {
+  const key = eventCacheKey(ev);
+  if (!force) {
+    const cached = chronicleCache.get(key);
+    if (cached) return cached;
+    const pending = chroniclePending.get(key);
+    if (pending) return pending;
+  } else {
+    chronicleCache.delete(key);
+    structuresCache.delete(key);
+  }
+  const task = (async () => {
+    try {
+      const bundle = await gvgChronicle(ev.sessions, ev.event || undefined, ev.date || undefined);
+      const data: ChronicleData = { event: ev, ...bundle };
+      chronicleCache.set(key, data);
+      return data;
+    } catch (e) {
+      // Резерв, если команда объединённой загрузки недоступна (старая сборка).
+      const [report, players, heal, journal, deaths, map] = await Promise.all([
+        safeLoad(
+          ev.event ? gvgReportManyPeriod(ev.sessions, ev.event, ev.date) : gvgReportMany(ev.sessions),
+          () => emptyReport(ev),
+        ),
+        safeLoad(gvgPlayersMany(ev.sessions, ev.event || undefined, ev.date), () => emptyPlayers()),
+        safeLoad(gvgHeal(ev.sessions, ev.event || undefined, ev.date), () => emptyHeal(ev)),
+        safeLoad(gvgJournal(ev.sessions, ev.event || undefined, ev.date), () => emptyJournal()),
+        safeLoad(gvgDeaths(ev.sessions, ev.event || undefined, ev.date), () => emptyDeaths(ev)),
+        safeLoad(gvgMapMany(ev.sessions, ev.event || undefined, ev.date), () => emptyMap()),
+      ]);
+      const data: ChronicleData = { event: ev, report, players, heal, journal, deaths, map };
+      if (report.events?.length || players.players.length) {
+        chronicleCache.set(key, data);
+      }
+      return data;
+    } finally {
+      chroniclePending.delete(key);
+    }
+  })();
+  chroniclePending.set(key, task);
+  return task;
 }
 
 function emptyReport(ev: GvgEventRef): GvgReport {
@@ -232,7 +325,7 @@ function kpiCardsHtml(kpi: ChronicleKpis, data: ChronicleData): string {
   ];
   return cards
     .map(
-      (c) => `<div class="chr-kpi" style="--a:${c.accent}">
+      (c) => `<div class="chr-kpi" data-chr-open="overview" title="Открыть подробную сводку" style="--a:${c.accent}">
         <div class="chr-kpi-label">${esc(c.label)}</div>
         <div class="chr-kpi-value">${esc(c.value)}</div>
         <div class="chr-kpi-sub">${esc(c.sub)}</div>
@@ -587,6 +680,7 @@ function dossierHtml(data: ChronicleData, id: number | null, focus?: GvgFocus, l
           : ""
     }
     <div class="chr-dossier-hint">Путь игрока подсвечен на карте · время синхронизировано с хроникой.</div>
+    <button class="chr-btn chr-btn-ghost chr-dossier-full" data-chr-open="player">Полная таблица игрока →</button>
   </div>`;
 }
 
@@ -612,7 +706,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         <div class="chr-hero-actions">
           <label class="chr-select-label">Событие
             <select id="chr-event" class="chr-select">
-              ${events.map((ev, i) => `<option value="${i}">${esc(eventHeading(ev))} · ${ev.sessions.length} ${ev.sessions.length === 1 ? "запись" : "записи"}</option>`).join("")}
+              ${events.map((ev, i) => `<option value="${i}">${esc(eventHeading(ev))}${ev.dragons ? ` · ${ev.dragons} др.` : ""} · ${ev.sessions.length} ${ev.sessions.length === 1 ? "запись" : "записи"}</option>`).join("")}
             </select>
           </label>
           <div class="chr-export-row">
@@ -652,16 +746,37 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       </div>
       <div id="chr-loading" class="chr-loading"><span></span><b>Собираю хронику боя…</b></div>
       <div id="chr-body" class="chr-body" hidden>
+        <div class="chr-drillbar">
+          <span class="chr-drillbar-label">ДЕТАЛИЗАЦИЯ</span>
+          <div class="chr-drillbar-items">
+            <button class="chr-drill-chip" data-chr-open="overview">сводка</button>
+            <button class="chr-drill-chip" data-chr-open="players">игроки</button>
+            <button class="chr-drill-chip" data-chr-open="clans">кланы</button>
+            <button class="chr-drill-chip" data-chr-open="dragons">драконы</button>
+            <button class="chr-drill-chip" data-chr-open="heal">лечение</button>
+            <button class="chr-drill-chip" data-chr-open="journal">журнал</button>
+            <button class="chr-drill-chip" data-chr-open="deaths">смерти</button>
+            <button class="chr-drill-chip" data-chr-open="map">карта</button>
+            <button class="chr-drill-chip" data-chr-open="structures">строения и машины</button>
+          </div>
+        </div>
+        <section class="chr-kpis-head">
+          <div><div class="chr-eyebrow">КЛЮЧЕВЫЕ ПОКАЗАТЕЛИ</div><h2>Сводка боя</h2></div>
+          <button class="chr-drill-btn" data-chr-open="overview">Полная таблица →</button>
+        </section>
         <section class="chr-kpis" id="chr-kpis"></section>
 
         <section class="chr-panel chr-rhythm-panel">
           <div class="chr-panel-head">
             <div><div class="chr-eyebrow">БОЕВОЙ ПУЛЬС</div><h2>Ритм урона, лечения и поддержки</h2></div>
-            <div class="chr-legend">
-              <span><i style="background:#ff8a80"></i>урон</span>
-              <span><i style="background:#6ee7d0"></i>лечение</span>
-              <span><i style="background:#f0ba62"></i>поддержка</span>
-              <span><i style="background:#ff7a80;width:2px"></i>смерти</span>
+            <div class="chr-panel-right">
+              <div class="chr-legend">
+                <span><i style="background:#ff8a80"></i>урон</span>
+                <span><i style="background:#6ee7d0"></i>лечение</span>
+                <span><i style="background:#f0ba62"></i>поддержка</span>
+                <span><i style="background:#ff7a80;width:2px"></i>смерти</span>
+              </div>
+              <button class="chr-drill-btn" data-chr-open="rhythm">Таблица ритма →</button>
             </div>
           </div>
           <div class="chr-rhythm-chart" id="chr-rhythm-chart"></div>
@@ -681,8 +796,12 @@ export async function renderGvgChronicle(): Promise<PageResult> {
                 <label class="chr-check"><input type="checkbox" data-chr-layer="deaths" checked /> смерти</label>
               </div>
             </div>
+            <div class="chr-drill-row">
+              <button class="chr-drill-btn" data-chr-open="map">Таблица карты и треков →</button>
+              <button class="chr-drill-btn" data-chr-open="structures">Строения и машины →</button>
+            </div>
             <div class="chr-map-stage">
-              <canvas id="chr-map" width="1280" height="760"></canvas>
+              <canvas id="chr-map" width="1200" height="840"></canvas>
             </div>
             <div class="chr-map-footer">
               <div class="chr-map-status" id="chr-map-status">колесо не требуется: карта уже живёт по времени хроники</div>
@@ -705,7 +824,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           <aside class="chr-panel chr-chronicle-panel">
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">ЛЕНТА СОБЫТИЙ</div><h2>Хроника</h2></div>
-              <span class="chr-chip" id="chr-beats-count">0</span>
+              <div class="chr-panel-right">
+                <span class="chr-chip" id="chr-beats-count">0</span>
+                <button class="chr-drill-btn" data-chr-open="beats">Вся лента →</button>
+              </div>
             </div>
             <div class="chr-beats" id="chr-beats"></div>
           </aside>
@@ -715,7 +837,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           <div class="chr-panel chr-constellation-panel">
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">СОЗВЕЗДИЕ СИЛЫ</div><h2>Игроки как звёзды</h2></div>
-              <span class="chr-panel-hint">размер звезды — вклад · клик — досье</span>
+              <div class="chr-panel-right">
+                <span class="chr-panel-hint">размер звезды — вклад · клик — досье</span>
+                <button class="chr-drill-btn" data-chr-open="players">Все игроки →</button>
+              </div>
             </div>
             <div class="chr-constellation-wrap">
               <div class="chr-constellation" id="chr-constellation"></div>
@@ -726,7 +851,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           <div class="chr-panel chr-heal-panel">
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">ПОТОКИ ПОДДЕРЖКИ</div><h2>Кто держит союзников</h2></div>
-              <span class="chr-panel-hint" id="chr-heal-total"></span>
+              <div class="chr-panel-right">
+                <span class="chr-panel-hint" id="chr-heal-total"></span>
+                <button class="chr-drill-btn" data-chr-open="heal">Лечение и пары →</button>
+              </div>
             </div>
             <div class="chr-healers" id="chr-healers"></div>
           </div>
@@ -735,7 +863,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         <section class="chr-panel chr-dragons-panel">
           <div class="chr-panel-head">
             <div><div class="chr-eyebrow">ДРАКОНЬИ ДУЭЛИ</div><h2>За кого сражались</h2></div>
-            <span class="chr-panel-hint">вклад кланов и главные охотники</span>
+            <div class="chr-panel-right">
+              <span class="chr-panel-hint">вклад кланов и главные охотники</span>
+              <button class="chr-drill-btn" data-chr-open="dragons">Все драконы →</button>
+            </div>
           </div>
           <div class="chr-dragons" id="chr-dragons"></div>
         </section>
@@ -744,7 +875,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           <div class="chr-panel chr-journal-panel" id="chr-journal">
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">ПОТОК НАВЫКОВ</div><h2>Журнал как спектр</h2></div>
-              <span class="chr-panel-hint">топ по сумме и частоте</span>
+              <div class="chr-panel-right">
+                <span class="chr-panel-hint">топ по сумме и частоте</span>
+                <button class="chr-drill-btn" data-chr-open="journal">Весь журнал →</button>
+              </div>
             </div>
             <div class="chr-kind-chips" id="chr-kind-chips"></div>
             <div class="chr-journal-list" id="chr-journal-list"></div>
@@ -753,10 +887,32 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           <div class="chr-panel chr-deaths-panel">
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">ЛЕНТА ПАДЕНИЙ</div><h2>Кто кого выбил</h2></div>
-              <span class="chr-panel-hint">K/D кланов и последние смерти</span>
+              <div class="chr-panel-right">
+                <span class="chr-panel-hint">K/D кланов и последние смерти</span>
+                <button class="chr-drill-btn" data-chr-open="deaths">Все смерти →</button>
+              </div>
             </div>
             <div id="chr-deaths"></div>
           </div>
+        </section>
+      </div>
+      <div class="chr-modal" id="chr-modal" hidden>
+        <div class="chr-modal-backdrop" data-chr-modal-close></div>
+        <section class="chr-modal-card" role="dialog" aria-modal="true" aria-labelledby="chr-modal-title">
+          <header class="chr-modal-head">
+            <div class="chr-modal-titles">
+              <div class="chr-eyebrow" id="chr-modal-eyebrow"></div>
+              <h2 id="chr-modal-title"></h2>
+              <p id="chr-modal-sub"></p>
+            </div>
+            <div class="chr-modal-tools">
+              <input id="chr-modal-search" class="chr-modal-search" type="search" placeholder="Фильтр по строкам…" aria-label="Фильтр по таблицам" />
+              <button class="chr-btn chr-btn-ghost" id="chr-modal-csv" title="Сохранить таблицы в CSV">CSV</button>
+              <button class="chr-modal-close" data-chr-modal-close title="Закрыть (Esc)">✕</button>
+            </div>
+          </header>
+          <div class="chr-modal-body" id="chr-modal-body"></div>
+          <footer class="chr-modal-foot"><span id="chr-modal-count"></span><span>Клик по заголовку столбца сортирует таблицу</span></footer>
         </section>
       </div>`);
 
@@ -790,6 +946,11 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         journalKind: "",
         activeBeatId: "",
         recording: false,
+        structures: undefined,
+        structuresLoading: false,
+        structuresPromise: undefined,
+        modalKind: null,
+        modalJournalPairs: undefined,
       };
 
       const el = <T extends Element>(sel: string): T => root.querySelector<T>(sel)!;
@@ -809,6 +970,14 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const videoBtn = el<HTMLButtonElement>("#chr-map-video");
       const videoDuration = el<HTMLSelectElement>("#chr-video-duration");
       const videoProgress = el<HTMLElement>("#chr-video-progress");
+      const modalRoot = el<HTMLElement>("#chr-modal");
+      const modalEyebrow = el<HTMLElement>("#chr-modal-eyebrow");
+      const modalTitle = el<HTMLElement>("#chr-modal-title");
+      const modalSub = el<HTMLElement>("#chr-modal-sub");
+      const modalBody = el<HTMLElement>("#chr-modal-body");
+      const modalSearch = el<HTMLInputElement>("#chr-modal-search");
+      const modalCount = el<HTMLElement>("#chr-modal-count");
+      const modalCsv = el<HTMLButtonElement>("#chr-modal-csv");
 
       const stopPlayback = () => {
         state.playing = false;
@@ -865,6 +1034,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           layers: state.layers,
         });
       };
+      const onBgReady = () => drawMapNow();
+      window.addEventListener("chr-map-bg-ready", onBgReady);
+      // Картинка могла загрузиться ещё до монтирования страницы — тогда события не будет.
+      if (mapBackgroundReady()) drawMapNow();
 
       const updateTimeUi = () => {
         seek.value = String(Math.round(state.u * 1000));
@@ -946,6 +1119,65 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         );
       };
 
+      const ensureFocus = (id: number) => {
+        if (!state.data) return;
+        const ev = state.data.event;
+        const key = focusCacheKey(ev, id);
+        const cached = focusCache.get(key);
+        if (cached) {
+          if (state.selectedPlayer === id) state.focus = cached;
+          if (state.modalKind === "player" && state.selectedPlayer === id) {
+            state.focus = cached;
+            state.focusLoadingId = null;
+            renderModal();
+          }
+          return;
+        }
+        let task = focusPending.get(key);
+        if (!task) {
+          task = gvgFocus(ev.sessions, id, ev.event || undefined, ev.date || undefined)
+            .then((f) => {
+              focusCache.set(key, f);
+              return f;
+            })
+            .finally(() => {
+              focusPending.delete(key);
+            });
+          focusPending.set(key, task);
+        }
+        if (state.selectedPlayer === id) {
+          state.focusLoadingId = id;
+          renderDossier();
+        }
+        if (state.modalKind === "player" && state.selectedPlayer === id) {
+          state.focusLoadingId = id;
+          renderModal();
+        }
+        void task
+          .then((f) => {
+            if (state.selectedPlayer === id) {
+              state.focus = f;
+              state.focusLoadingId = null;
+              renderDossier();
+            }
+            if (state.modalKind === "player" && state.selectedPlayer === id) {
+              state.focus = f;
+              state.focusLoadingId = null;
+              renderModal();
+            }
+          })
+          .catch(() => {
+            if (state.selectedPlayer === id) {
+              state.focusLoadingId = null;
+              renderDossier();
+            }
+            if (state.modalKind === "player" && state.selectedPlayer === id) {
+              state.focusLoadingId = null;
+              renderModal();
+            }
+          });
+      };
+
       const selectPlayer = (id: number | null) => {
         if (!state.data) return;
         if (state.selectedPlayer === id) return;
@@ -953,29 +1185,168 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         state.focus = undefined;
         state.focusLoadingId = null;
         playerSelect.value = id == null ? "" : String(id);
+        if (id != null) {
+          const cached = focusCache.get(focusCacheKey(state.data.event, id));
+          if (cached) state.focus = cached;
+        }
         renderConstellation();
         renderDossier();
         drawMapNow();
         updateMapMeta();
         if (id != null) {
-          state.focusLoadingId = id;
-          renderDossier();
-          const ev = state.data.event;
-          void gvgFocus(ev.sessions, id, ev.event || undefined, ev.date || undefined)
-            .then((f) => {
-              if (state.selectedPlayer === id) {
-                state.focus = f;
-                state.focusLoadingId = null;
-                renderDossier();
+          if (state.focus) {
+            renderDossier();
+          } else {
+            state.focusLoadingId = id;
+            renderDossier();
+            ensureFocus(id);
+          }
+        }
+      };
+
+      const drillContext = (): ChronicleDrillContext => ({
+        data: state.data!,
+        range: state.range,
+        rhythm: state.rhythm,
+        beats: state.beats,
+        structures: state.structures,
+        structuresLoading: state.structuresLoading,
+        selectedPlayer: state.selectedPlayer,
+        focus: state.focus,
+        focusLoading: state.focusLoadingId === state.selectedPlayer,
+        journalPairs: state.modalJournalPairs,
+      });
+
+      const applyModalFilter = () => {
+        const q = modalSearch.value.trim().toLowerCase();
+        let visible = 0;
+        const rows = modalBody.querySelectorAll<HTMLTableRowElement>("table.chr-table tbody tr");
+        rows.forEach((tr) => {
+          const hit = !q || (tr.textContent || "").toLowerCase().includes(q);
+          tr.hidden = !hit;
+          if (hit) visible++;
+        });
+        modalCount.textContent = q ? `Показано строк: ${visible} из ${rows.length}` : `Строк в таблицах: ${rows.length}`;
+      };
+
+      const renderModal = () => {
+        if (!state.data || !state.modalKind) return;
+        const ctx = drillContext();
+        const meta = drillMeta(state.modalKind, ctx);
+        modalEyebrow.textContent = meta.eyebrow;
+        modalTitle.textContent = meta.title;
+        modalSub.textContent = meta.sub;
+        modalBody.innerHTML = renderDrill(state.modalKind, ctx);
+        applyModalFilter();
+      };
+
+      const closeModal = () => {
+        if (modalRoot.hidden) return;
+        modalRoot.hidden = true;
+        state.modalKind = null;
+        state.modalJournalPairs = undefined;
+        state.structuresLoading = false;
+        document.body.classList.remove("chr-modal-open");
+      };
+
+      const ensureStructures = (): Promise<StructuresReport | undefined> => {
+        if (!state.data) return Promise.resolve(undefined);
+        if (state.structures) return Promise.resolve(state.structures);
+        const data = state.data;
+        const key = eventCacheKey(data.event);
+        let task = structuresCache.get(key);
+        if (!task) {
+          task = gvgStructuresMany(data.event.sessions, data.event.event || undefined, data.event.date || undefined)
+            .catch(() => emptyStructures());
+          structuresCache.set(key, task);
+        }
+        if (!state.structuresPromise || state.structuresPromise !== task) {
+          state.structuresPromise = task;
+          state.structuresLoading = true;
+          void task
+            .then((report) => {
+              if (state.data === data) {
+                state.structures = report;
+                state.structuresLoading = false;
+                if (state.modalKind === "structures") renderModal();
               }
             })
             .catch(() => {
-              if (state.selectedPlayer === id) {
-                state.focusLoadingId = null;
-                renderDossier();
+              if (state.data === data) {
+                state.structuresLoading = false;
+                if (state.modalKind === "structures") renderModal();
               }
             });
         }
+        return task;
+      };
+
+      const loadJournalPairs = (kind: string, skill: number, label: string) => {
+        if (!state.data) return;
+        const key = `${eventCacheKey(state.data.event)}::${kind}::${skill}`;
+        const cached = journalPairsCache.get(key);
+        if (cached) {
+          state.modalJournalPairs = { kind, skill, label, data: cached };
+          renderModal();
+          return;
+        }
+        state.modalJournalPairs = { kind, skill, label, loading: true };
+        renderModal();
+        void gvgJournalPairs(state.data.event.sessions, kind, skill, state.data.event.event || undefined, state.data.event.date || undefined)
+          .then((res) => {
+            journalPairsCache.set(key, res);
+            if (state.modalJournalPairs?.kind === kind && state.modalJournalPairs.skill === skill) {
+              state.modalJournalPairs = { kind, skill, label, data: res };
+              renderModal();
+            }
+          })
+          .catch((e) => {
+            if (state.modalJournalPairs?.kind === kind && state.modalJournalPairs.skill === skill) {
+              state.modalJournalPairs = { kind, skill, label, error: String(e) };
+              renderModal();
+            }
+          });
+      };
+
+      const exportModalCsv = () => {
+        if (!state.data || !state.modalKind) return;
+        const lines: string[] = [];
+        const quote = (s: string) => `"${s.replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
+        modalBody.querySelectorAll<HTMLTableElement>("table.chr-table").forEach((table, ti) => {
+          if (ti) lines.push("");
+          table.querySelectorAll("tr").forEach((tr) => {
+            const cells = Array.from(tr.querySelectorAll("th,td"))
+              .filter((cell) => !(cell as HTMLElement).hidden && (cell as HTMLElement).style.display !== "none")
+              .map((cell) => quote((cell.textContent || "").replace(/\s+/g, " ").trim()));
+            if (cells.length) lines.push(cells.join(";"));
+          });
+        });
+        if (!lines.length) return;
+        const name = `${chronicleStem(state.data.event)}_${state.modalKind}`;
+        void saveTextFile("\uFEFF" + lines.join("\n"), name, "csv")
+          .then((path) => {
+            modalCsv.textContent = path ? "CSV ✓" : "CSV";
+          })
+          .catch(() => {
+            modalCsv.textContent = "CSV";
+          });
+      };
+
+      const openModal = (kind: ChronicleDrillKind) => {
+        if (!state.data) return;
+        state.modalKind = kind;
+        state.modalJournalPairs = undefined;
+        modalSearch.value = "";
+        modalCsv.textContent = "CSV";
+        modalRoot.hidden = false;
+        document.body.classList.add("chr-modal-open");
+        if (kind === "structures") {
+          void ensureStructures();
+        }
+        if (kind === "player" && state.selectedPlayer != null && !state.focus) {
+          ensureFocus(state.selectedPlayer);
+        }
+        renderModal();
       };
 
       const renderJournal = () => {
@@ -997,6 +1368,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       };
 
       const applyData = (data: ChronicleData) => {
+        closeModal();
         state.data = data;
         state.range = mapRange(data.map);
         state.rhythm = buildChronicleRhythm(data, state.range);
@@ -1008,6 +1380,11 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         state.focusLoadingId = null;
         state.journalKind = "";
         state.activeBeatId = "";
+        state.structures = undefined;
+        state.structuresPromise = undefined;
+        state.structuresLoading = false;
+        state.modalKind = null;
+        state.modalJournalPairs = undefined;
         stopPlayback();
 
         el<HTMLElement>("#chr-head-chips").innerHTML = eventChipsHtml(data);
@@ -1046,37 +1423,103 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         loading.hidden = true;
         body.hidden = false;
         updateAllTimeUi();
+        // Строения и машины догружаем в фоне, чтобы не задерживать первый экран.
+        const dataRef = data;
+        window.setTimeout(() => {
+          if (!root.isConnected || state.data !== dataRef || state.modalKind === "structures") return;
+          void ensureStructures();
+        }, 900);
       };
 
-      const loadEvent = async (index: number) => {
+      const loadEvent = async (index: number, force = false) => {
         const ev = state.events[index];
         if (!ev) return;
         stopPlayback();
+        closeModal();
+        state.structures = undefined;
+        state.structuresPromise = undefined;
+        state.structuresLoading = false;
         body.hidden = true;
         loading.hidden = false;
         loading.innerHTML = `<span></span><b>Собираю хронику: ${esc(eventHeading(ev))}…</b>`;
         downloadStatus(root, "");
         mapStatus.textContent = "";
         try {
-          const [report, players, heal, journal, deaths, map] = await Promise.all([
-            safeLoad(
-              ev.event
-                ? gvgReportManyPeriod(ev.sessions, ev.event, ev.date)
-                : gvgReportMany(ev.sessions),
-              () => emptyReport(ev),
-            ),
-            safeLoad(gvgPlayersMany(ev.sessions, ev.event || undefined, ev.date), () => emptyPlayers()),
-            safeLoad(gvgHeal(ev.sessions, ev.event || undefined, ev.date), () => emptyHeal(ev)),
-            safeLoad(gvgJournal(ev.sessions, ev.event || undefined, ev.date), () => emptyJournal()),
-            safeLoad(gvgDeaths(ev.sessions, ev.event || undefined, ev.date), () => emptyDeaths(ev)),
-            safeLoad(gvgMapMany(ev.sessions, ev.event || undefined, ev.date), () => emptyMap()),
-          ]);
+          const data = await loadChronicleData(ev, force);
           if (!root.isConnected) return;
-          applyData({ event: ev, report, players, heal, journal, deaths, map });
+          applyData(data);
         } catch (e) {
           loading.innerHTML = `<b>Не удалось собрать хронику</b><span>${esc(String(e))}</span>`;
         }
       };
+
+      // Детализация: кнопки-таблицы в панелях и модальное окно.
+      root.addEventListener("click", (e) => {
+        const opener = (e.target as HTMLElement).closest<HTMLElement>("[data-chr-open]");
+        if (!opener || !state.data) return;
+        e.preventDefault();
+        openModal(opener.dataset.chrOpen as ChronicleDrillKind);
+      });
+      const sortTableByColumn = (th: HTMLElement) => {
+        const table = th.closest<HTMLTableElement>("table.chr-table");
+        const tbody = table?.tBodies[0];
+        if (!tbody) return;
+        const idx = Number(th.dataset.chrSort);
+        if (!Number.isFinite(idx)) return;
+        const dir = th.dataset.dir === "asc" ? "desc" : "asc";
+        table!.querySelectorAll<HTMLElement>("th[data-chr-sort]").forEach((node) => {
+          if (node !== th) delete node.dataset.dir;
+        });
+        th.dataset.dir = dir;
+        const rows = Array.from(tbody.rows);
+        const valueOf = (tr: HTMLTableRowElement) => (tr.cells[idx]?.textContent || "").replace(/\s+/g, " ").trim();
+        const numeric = rows.every((tr) => /^-?[\d\s\u00a0]+([.,]\d+)?%?$/.test(valueOf(tr)));
+        const parse = (s: string) => Number(s.replace(/[\s\u00a0%]/g, "").replace(",", "."));
+        rows.sort((a, b) => {
+          const av = valueOf(a);
+          const bv = valueOf(b);
+          const cmp = numeric ? parse(av) - parse(bv) : av.localeCompare(bv, "ru");
+          return dir === "asc" ? cmp : -cmp;
+        });
+        rows.forEach((tr) => tbody.appendChild(tr));
+        applyModalFilter();
+      };
+      modalRoot.addEventListener("click", (e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest("[data-chr-modal-close]")) {
+          closeModal();
+          return;
+        }
+        const th = target.closest<HTMLElement>("th[data-chr-sort]");
+        if (th) {
+          sortTableByColumn(th);
+          return;
+        }
+        const pick = target.closest<HTMLElement>("[data-chr-pick-player]");
+        if (pick) {
+          const id = Number(pick.dataset.chrPickPlayer);
+          if (Number.isFinite(id) && id > 0) {
+            closeModal();
+            selectPlayer(id);
+          }
+          return;
+        }
+        const pairBtn = target.closest<HTMLElement>("[data-chr-journal-pair]");
+        if (pairBtn && state.data) {
+          const [kind, skillRaw] = (pairBtn.dataset.chrJournalPair || "").split("|");
+          const skill = Number(skillRaw);
+          if (kind && Number.isFinite(skill)) {
+            const row = state.data.journal.rows.find((r) => r.kind === kind && r.skill === skill);
+            loadJournalPairs(kind, skill, row?.skill_name || `Навык #${skill}`);
+          }
+        }
+      });
+      modalSearch.addEventListener("input", applyModalFilter);
+      modalCsv.addEventListener("click", exportModalCsv);
+      const onModalKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape" && !modalRoot.hidden) closeModal();
+      };
+      document.addEventListener("keydown", onModalKey);
 
       // Транспорт.
       playBtn.addEventListener("click", togglePlayback);
@@ -1166,7 +1609,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         void loadEvent(Number(eventSelect.value) || 0);
       });
       el<HTMLElement>("#chr-reload").addEventListener("click", () => {
-        void loadEvent(Number(eventSelect.value) || 0);
+        void loadEvent(Number(eventSelect.value) || 0, true);
       });
 
       // Карта: PNG и мини-видео.
@@ -1279,6 +1722,9 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const guard = window.setInterval(() => {
         if (!root.isConnected) {
           stopPlayback();
+          document.removeEventListener("keydown", onModalKey);
+          window.removeEventListener("chr-map-bg-ready", onBgReady);
+          document.body.classList.remove("chr-modal-open");
           window.clearInterval(guard);
         }
       }, 700);
