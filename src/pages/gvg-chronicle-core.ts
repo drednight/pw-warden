@@ -173,11 +173,25 @@ function windowSpan(hour: string): string {
   return `${hour}–${String((h + 2) % 24).padStart(2, "0")}:00`;
 }
 
+function mskClock(epoch: number): string {
+  if (!epoch) return "";
+  const d = new Date((epoch + 3 * 3600) * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+/** Промежуток окна: реальные границы по HP строений, иначе номинальные 2 часа. */
+export function eventWindowSpan(ev: GvgEventRef, hour: string): string {
+  const span = ev.spans?.find((s) => s.window === hour);
+  if (span && span.end > span.start) return `${mskClock(span.start)}–${mskClock(span.end)}`;
+  return windowSpan(hour);
+}
+
 /** Название события: дата · промежутки записей · ники (мои записи — «моя»). */
 export function eventHeading(ev: GvgEventRef): string {
   const windows = ev.windows?.length ? ev.windows : ev.event ? [ev.event] : [];
   const parts = [ev.date || "дата неизвестна"];
-  if (windows.length) parts.push(windows.map(windowSpan).join(", "));
+  if (windows.length) parts.push(windows.map((w) => eventWindowSpan(ev, w)).join(", "));
   const recorders = (ev.recorders ?? []).filter(Boolean);
   if (recorders.length) parts.push(recorders.join("+"));
   return parts.join(" · ");

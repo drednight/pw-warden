@@ -2,6 +2,7 @@
 import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc, mskTime, weekLabel, weekStartOf } from "../util";
+import { groupRecordingsByDay } from "./rec-groups";
 
 export async function renderDecode(): Promise<PageResult> {
   const recs = await recordings();
@@ -88,6 +89,7 @@ export async function renderDecode(): Promise<PageResult> {
       let showAll = false;
       let query = "";
       let week = "";
+      const openDays = new Set<string>();
       // Новые записи сверху; окно списка вмещает 10 строк, остальное — прокрутка.
       const drawRecs = () => {
         for (const p of [...selected]) {
@@ -97,10 +99,7 @@ export async function renderDecode(): Promise<PageResult> {
         const shown = recs
           .map((r, i) => ({ r, i }))
           .filter(({ r }) => (showAll || !r.decoded || r.busy) && (!q || r.name.toLowerCase().includes(q)) && (!week || weekStartOf(r.started ?? 0) === week));
-        listEl.innerHTML = shown.length
-          ? shown
-              .map(
-                ({ r, i }) => `<div class="file">
+        const rowHtml = ({ r, i }: { r: Recording; i: number }) => `<div class="file">
                   <input type="checkbox" data-pick-rec="${i}" ${selected.has(r.path) ? "checked" : ""} ${r.pcap ? "" : "disabled"} title="${r.pcap ? "Отметить для объединения" : "Нет pcap"}" />
                   <span>▣</span><span class="nm">${esc(r.name)}</span>
                   <span class="sz">${bytes(r.size)}</span>
@@ -108,13 +107,32 @@ export async function renderDecode(): Promise<PageResult> {
                   ${r.pcap ? `<button class="btn sm" data-decode="${i}">расшифровать</button>` : ""}
                   <button class="btn sm" data-open="${i}" title="Открыть папку записи">папка</button>
                   <button class="btn sm danger" data-del="${i}">удалить</button>
-                </div>`,
-              )
+                </div>`;
+        const groups = groupRecordingsByDay(shown);
+        listEl.innerHTML = shown.length
+          ? groups
+              .map((g) => {
+                if (g.items.length === 1) return rowHtml(g.items[0]);
+                const open = openDays.has(g.key);
+                const head = `<div class="file" data-day-toggle="${esc(g.key)}" style="background:rgba(120,150,220,.07);cursor:pointer">
+                  <span>📁</span><span class="nm">${esc(g.label)}</span>
+                  <span class="sz">${g.items.length} записей</span>
+                  <span class="muted" style="font-size:11px">${open ? "свернуть" : "развернуть"}</span>
+                </div>`;
+                return head + (open ? g.items.map(rowHtml).join("") : "");
+              })
               .join("")
           : `<div class="muted">${recs.length ? "Все записи уже разобраны. Нажмите «Все записи», чтобы увидеть их." : "Записей нет."}</div>`;
+        listEl.querySelectorAll<HTMLElement>("[data-day-toggle]").forEach((h) => {
+          h.onclick = () => {
+            const key = h.dataset.dayToggle ?? "";
+            if (openDays.has(key)) openDays.delete(key);
+            else openDays.add(key);
+            drawRecs();
+          };
+        });
         const countEl = root.querySelector("#rec-count");
-        if (countEl) countEl.textContent = shown.length === recs.length ? String(recs.length) : `${shown.length} из ${recs.length}`;
-        const allBtn = root.querySelector<HTMLElement>("#rec-show-all");
+        if (countEl) countEl.textContent = shown.length === recs.length ? String(recs.length) : `${shown.length} из ${recs.length}`;        const allBtn = root.querySelector<HTMLElement>("#rec-show-all");
         if (allBtn) allBtn.classList.toggle("pri", showAll);
         const weekSel = root.querySelector<HTMLSelectElement>("#rec-week");
         if (weekSel) {

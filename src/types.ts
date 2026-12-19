@@ -957,6 +957,14 @@ export interface GvgHistory {
   note: string;
 }
 
+/** Границы окна ГВГ по HP строений. */
+export interface GvgWindowSpan {
+  window: string;
+  start: number;
+  end: number;
+  dragons: number;
+}
+
 /** ГВГ-событие: день и все источники, где оно встречается. */
 export interface GvgEventRef {
   date: string;
@@ -964,6 +972,8 @@ export interface GvgEventRef {
   event: string;
   /** Окна ГВГ этого дня: `20:00`, `22:00`. */
   windows?: string[];
+  /** Границы окон по HP строений. */
+  spans?: GvgWindowSpan[];
   sessions: string[];
   sessions_names: string[];
   /** Параллельно sessions: запись сделана мной. */

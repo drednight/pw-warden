@@ -2243,7 +2243,7 @@ pub fn structures_many(
     let mut periods: BTreeSet<String> = BTreeSet::new();
     let mut intervals: BTreeMap<(String, u32, i64, i64), MapInterval> = BTreeMap::new();
     let mut machine_spans: Vec<MachineOwner> = Vec::new();
-    let mut controls: BTreeMap<String, MachineControlView> = BTreeMap::new();
+    let mut controls: Vec<MachineControlView> = Vec::new();
     let mut losses: BTreeMap<String, MachineLoss> = BTreeMap::new();
     for r in reports {
         periods.extend(r.periods);
@@ -2272,20 +2272,26 @@ pub fn structures_many(
             machine_spans.push(m);
         }
         for c in r.controls {
-            let key = format!("{}|{}|{}", c.machine, c.player, c.t.round() as i64);
-            match controls.get_mut(&key) {
-                Some(e) => {
-                    if e.nick.is_empty() {
-                        e.nick = c.nick;
-                    }
-                    if e.guild.is_empty() {
-                        e.guild = c.guild;
-                    }
+            // Одна и та же команда из разных записей: время может отличаться
+            // на пару секунд из-за часов отправителей, поэтому сводим с допуском.
+            if let Some(e) = controls.iter_mut().find(|e| {
+                e.machine == c.machine
+                    && e.player == c.player
+                    && e.item == c.item
+                    && (e.t - c.t).abs() <= 3.0
+            }) {
+                if e.nick.is_empty() {
+                    e.nick = c.nick;
                 }
-                None => {
-                    controls.insert(key, c);
+                if e.guild.is_empty() {
+                    e.guild = c.guild;
                 }
+                if c.t < e.t {
+                    e.t = c.t;
+                }
+                continue;
             }
+            controls.push(c);
         }
         for l in r.losses {
             let key = format!("{}|{}", l.side, l.t.round() as i64);
@@ -2320,12 +2326,13 @@ pub fn structures_many(
     let machines = merge_machine_owners(machine_spans);
     let mut machine_totals = machine_totals(&machines);
     machine_totals.sort_by(|a, b| b.seconds.partial_cmp(&a.seconds).unwrap_or(std::cmp::Ordering::Equal));
+    controls.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     Ok(StructuresReport {
         series,
         map_series,
         usage: Vec::new(),
         machines,
-        controls: controls.into_values().collect(),
+        controls,
         losses: losses.into_values().collect(),
         periods: periods.into_iter().collect(),
         intervals: intervals.into_values().collect(),
@@ -2942,6 +2949,15 @@ pub struct GvgHistory {
     pub note: String,
 }
 
+/// Границы одного окна ГВГ по времени HP строений.
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgWindowSpan {
+    pub window: String,
+    pub start: f64,
+    pub end: f64,
+    pub dragons: usize,
+}
+
 /// Одно ГВГ-событие (день) со всеми источниками, где оно встречается.
 #[derive(Clone, Debug, Serialize)]
 pub struct GvgEventRef {
@@ -2950,6 +2966,8 @@ pub struct GvgEventRef {
     pub event: String,
     /// Окна ГВГ этого дня: `20:00`, `22:00`.
     pub windows: Vec<String>,
+    /// Границы окон по HP строений.
+    pub spans: Vec<GvgWindowSpan>,
     pub sessions: Vec<String>,
     pub sessions_names: Vec<String>,
     /// Параллельно `sessions`: запись сделана мной.
@@ -4777,21 +4795,13 @@ pub fn history(db: &Db) -> Result<GvgHistory, String> {
     })
 }
 
-/// Список настоящих ГВГ-событий: `дата · 20:00/22:00`.
+/// Список ГВГ-событий: день считается ГВГ, если в нём есть HP строений.
 ///
-/// Опора события — окно четверга/воскресенья и хотя бы один дракон
-/// (потолочные удары по WID дракона). Смерти и HP строений добавляют
-/// источники к уже найденным окнам, но сами по себе событие не создают:
-/// иначе в список попадали обычные стычки и предстартовые записи.
+/// Окна (`20:00`/`22:00`) и их границы берутся по времени HP строений:
+/// остальной промежуток времени нас не интересует. Драконы и смерти
+/// только дополняют уже найденные окна и не создают событие сами по себе.
 pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     let conn = db.connection();
-    struct Acc {
-        sessions: BTreeSet<String>,
-        names: BTreeSet<String>,
-        deaths: usize,
-        dragons: usize,
-    }
-    let mut groups: BTreeMap<(String, String), Acc> = BTreeMap::new();
 
     // Папки записей проверяем один раз на сессию, а не на каждую строку.
     let mut sessions: HashMap<i64, (String, String)> = HashMap::new();
@@ -4818,91 +4828,17 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
         }
     }
 
-    // Окна с драконами по каждой записи: WID с >=20 потолочными ударами.
-    let mut dragon_windows: HashMap<i64, BTreeMap<(String, String), usize>> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id,target,MIN(time),MAX(time) FROM damage_hits
-                 WHERE damage=100000 AND (target & 2147483648)!=0 AND time IS NOT NULL
-                 GROUP BY session_id,target HAVING COUNT(*)>=20",
-            )
-            .map_err(|e| e.to_string())?;
-        let it = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, Option<f64>>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in it.flatten() {
-            let (sid, first, last) = row;
-            if !sessions.contains_key(&sid) {
-                continue;
-            }
-            let mut windows: BTreeSet<(String, String)> = BTreeSet::new();
-            for t in [first, last].into_iter().flatten() {
-                if let Some((date, hour)) = event_window_at(t) {
-                    windows.insert((date, format!("{hour:02}:00")));
-                }
-            }
-            let entry = dragon_windows.entry(sid).or_default();
-            for w in windows {
-                *entry.entry(w).or_default() += 1;
-            }
-        }
+    #[derive(Default)]
+    struct WinAcc {
+        sessions: BTreeSet<String>,
+        names: BTreeSet<String>,
+        start: f64,
+        end: f64,
+        dragons: BTreeSet<u32>,
     }
-    for (sid, wins) in &dragon_windows {
-        let Some((path, name)) = sessions.get(sid) else { continue };
-        for ((date, event), count) in wins {
-            let e = groups
-                .entry((date.clone(), event.clone()))
-                .or_insert_with(|| Acc {
-                sessions: BTreeSet::new(),
-                names: BTreeSet::new(),
-                deaths: 0,
-                dragons: 0,
-            });
-            e.sessions.insert(path.clone());
-            e.names.insert(name.clone());
-            e.dragons = e.dragons.max(*count);
-        }
-    }
+    let mut windows: BTreeMap<(String, String), WinAcc> = BTreeMap::new();
 
-    // Смерти: у записей с драконами учитываем только окна с драконами,
-    // чтобы поздняя запись не прилипала к чужому 20:00 из-за 21:58.
-    {
-        let mut stmt = conn
-            .prepare("SELECT session_id,time FROM deaths WHERE time IS NOT NULL")
-            .map_err(|e| e.to_string())?;
-        let it = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for (sid, t) in it.flatten() {
-            let Some((path, name)) = sessions.get(&sid) else { continue };
-            let Some((date, hour)) = event_window_at(t) else { continue };
-            let key = (date, format!("{hour:02}:00"));
-            if let Some(wins) = dragon_windows.get(&sid) {
-                if !wins.contains_key(&key) {
-                    continue;
-                }
-            }
-            let e = groups.entry(key).or_insert_with(|| Acc {
-                sessions: BTreeSet::new(),
-                names: BTreeSet::new(),
-                deaths: 0,
-                dragons: 0,
-            });
-            e.sessions.insert(path.clone());
-            e.names.insert(name.clone());
-            e.deaths += 1;
-        }
-    }
-
-    // HP строений добавляет источники к окнам; событие без драконов
-    // отфильтруется ниже.
+    // HP строений: именно он определяет ГВГ и границы окон.
     {
         let mut stmt = conn
             .prepare("SELECT session_id,time FROM structure_hp WHERE time IS NOT NULL")
@@ -4913,20 +4849,72 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
         for (sid, t) in it.flatten() {
             let Some((path, name)) = sessions.get(&sid) else { continue };
             let Some((date, hour)) = event_window_at(t) else { continue };
-            let key = (date, format!("{hour:02}:00"));
-            if let Some(wins) = dragon_windows.get(&sid) {
-                if !wins.contains_key(&key) {
-                    continue;
-                }
-            }
-            let e = groups.entry(key).or_insert_with(|| Acc {
-                sessions: BTreeSet::new(),
-                names: BTreeSet::new(),
-                deaths: 0,
-                dragons: 0,
-            });
+            let e = windows
+                .entry((date, format!("{hour:02}:00")))
+                .or_default();
             e.sessions.insert(path.clone());
             e.names.insert(name.clone());
+            if e.start == 0.0 || t < e.start {
+                e.start = t;
+            }
+            e.end = e.end.max(t);
+        }
+    }
+
+    // Драконы: потолочные удары по WID. Каждый удар относим к его окну,
+    // чтобы бой через границу 22:00 не попадал сразу в оба окна.
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id,target,time FROM damage_hits
+                 WHERE damage=100000 AND (target & 2147483648)!=0 AND time IS NOT NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut per: HashMap<(String, String, u32), usize> = HashMap::new();
+        for (sid, target, t) in it.flatten() {
+            if !sessions.contains_key(&sid) {
+                continue;
+            }
+            let Some((date, hour)) = event_window_at(t) else { continue };
+            *per.entry((date, format!("{hour:02}:00"), target as u32)).or_default() += 1;
+        }
+        for ((date, hour, target), n) in per {
+            if n < 20 {
+                continue;
+            }
+            if let Some(e) = windows.get_mut(&(date, hour)) {
+                e.dragons.insert(target);
+            }
+        }
+    }
+
+    // Смерти внутри уже найденных окон ГВГ.
+    let mut deaths: HashMap<(String, String), usize> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT session_id,time FROM deaths WHERE time IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for (sid, t) in it.flatten() {
+            if !sessions.contains_key(&sid) {
+                continue;
+            }
+            let Some((date, hour)) = event_window_at(t) else { continue };
+            let key = (date, format!("{hour:02}:00"));
+            if windows.contains_key(&key) {
+                *deaths.entry(key).or_default() += 1;
+            }
         }
     }
 
@@ -4935,24 +4923,30 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     struct DayAcc {
         sessions: BTreeSet<String>,
         names: BTreeSet<String>,
-        windows: BTreeSet<String>,
+        spans: Vec<GvgWindowSpan>,
         deaths: usize,
         dragons: usize,
     }
     let mut days: BTreeMap<String, DayAcc> = BTreeMap::new();
-    for ((date, hour), a) in groups {
+    for ((date, hour), a) in windows {
+        let key = (date.clone(), hour.clone());
         let d = days.entry(date).or_default();
         d.sessions.extend(a.sessions);
         d.names.extend(a.names);
-        d.windows.insert(hour);
-        d.deaths += a.deaths;
-        d.dragons = d.dragons.max(a.dragons);
+        d.deaths += deaths.get(&key).copied().unwrap_or(0);
+        d.dragons += a.dragons.len();
+        d.spans.push(GvgWindowSpan {
+            window: hour,
+            start: a.start,
+            end: a.end,
+            dragons: a.dragons.len(),
+        });
     }
 
     let own_root = crate::paths::recordings_root();
     let mut out: Vec<GvgEventRef> = Vec::new();
     for (date, a) in days {
-        if a.dragons == 0 || a.sessions.is_empty() {
+        if a.sessions.is_empty() || a.spans.is_empty() {
             continue;
         }
         let sessions: Vec<String> = a.sessions.into_iter().collect();
@@ -4977,10 +4971,14 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
             let mine = recorders.remove(pos);
             recorders.push(mine);
         }
+        let mut spans = a.spans;
+        spans.sort_by(|x, y| x.window.cmp(&y.window));
+        let windows = spans.iter().map(|s| s.window.clone()).collect();
         out.push(GvgEventRef {
             date,
             event: String::new(),
-            windows: a.windows.into_iter().collect(),
+            windows,
+            spans,
             sessions,
             sessions_names: a.names.into_iter().collect(),
             sessions_mine,
@@ -9610,10 +9608,13 @@ mod tests {
         }
         let events = event_list(&db).unwrap();
         for e in &events {
-            assert!(e.dragons > 0, "событие без дракона: {}", e.date);
             assert!(!e.sessions.is_empty());
+            assert!(!e.spans.is_empty(), "у события нет окон: {}", e.date);
             assert_eq!(e.sessions.len(), e.sessions_mine.len());
             assert!(e.event.is_empty(), "день должен быть без фильтра периода: {:?}", e.event);
+            for sp in &e.spans {
+                assert!(sp.end >= sp.start, "кривое окно {} {}: {}..{}", e.date, sp.window, sp.start, sp.end);
+            }
         }
         // Одна папка на день: у 13.12.2026 оба окна в одной записи списка.
         let days: Vec<&str> = events.iter().map(|e| e.date.as_str()).collect();
@@ -9626,8 +9627,8 @@ mod tests {
             assert!(e13.windows.iter().any(|w| w == "22:00"), "окна: {:?}", e13.windows);
             assert!(e13.recorders.iter().any(|r| r == "моя"), "ники: {:?}", e13.recorders);
         }
-        // Стычки без драконов (17.12 22:36) не считаются ГВГ.
-        assert!(!events.iter().any(|e| e.date == "17.12.2026"));
+        // 17.12.2026: драконов нет, но HP строений есть — это тоже ГВГ.
+        assert!(events.iter().any(|e| e.date == "17.12.2026"), "нет события 17.12 по HP строений");
         // Ник вытаскивается из имени папки записи.
         assert_eq!(recorder_nick("13-12-2026 20-45 мешок").as_deref(), Some("мешок"));
         assert_eq!(recorder_nick("13.12 ГВГ объединенный"), None);

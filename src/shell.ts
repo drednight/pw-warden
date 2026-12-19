@@ -2,9 +2,6 @@
 import type { PageResult } from "./types";
 import { renderAnalysis } from "./pages/analysis";
 import { renderGvgChronicle } from "./pages/gvg-chronicle";
-import { renderGvgDeck } from "./pages/gvg-deck";
-import { renderGvgEditorial } from "./pages/gvg-editorial";
-import { renderGvgStories } from "./pages/gvg-stories";
 import { renderArena } from "./pages/arena";
 import { renderBase } from "./pages/base";
 import { renderChat } from "./pages/chat";
@@ -55,27 +52,6 @@ export const NAV: NavGroup[] = [
         hint: "новый концепт: живая история боя, карта, экспорт PDF/PNG/MD/видео",
         render: renderGvgChronicle,
       },
-      {
-        id: "gvg_deck",
-        icon: "⌘",
-        title: "ГВГ · Пульт",
-        hint: "командный монитор боя: телеметрия, карта и сканер целей",
-        render: renderGvgDeck,
-      },
-      {
-        id: "gvg_editorial",
-        icon: "▤",
-        title: "ГВГ · Репортаж",
-        hint: "журнальный разбор боя на светлом фоне",
-        render: renderGvgEditorial,
-      },
-      {
-        id: "gvg_stories",
-        icon: "◉",
-        title: "ГВГ · Истории",
-        hint: "вертикальная лента карточек боя",
-        render: renderGvgStories,
-      },
     ],
   },
   {
@@ -98,7 +74,7 @@ export const NAV: NavGroup[] = [
 
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
-  gvg: "ГВГ", gvg_chronicle: "ГВГ · Хроника", gvg_deck: "ГВГ · Пульт", gvg_editorial: "ГВГ · Репортаж", gvg_stories: "ГВГ · Истории",
+  gvg: "ГВГ", gvg_chronicle: "ГВГ · Хроника",
   arena: "Арена",
   base: "База", chat: "Чат", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
 };

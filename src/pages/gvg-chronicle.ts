@@ -30,6 +30,7 @@ import type {
   PlayerSummary,
   PlayersReport,
   StructuresReport,
+  GvgWindowSpan,
 } from "../types";
 import { esc } from "../util";
 import { skillIconHtml } from "../skill-icons";
@@ -91,6 +92,8 @@ const RHYTHM_PAD_B = 22;
 
 interface ChronicleState {
   events: GvgEventRef[];
+  /** Выбранное окно дня (`20:00`/`22:00`) или пусто для всего дня. */
+  period?: string;
   data?: ChronicleData;
   range: ChronicleRange;
   rhythm?: ChronicleRhythm;
@@ -123,8 +126,8 @@ const focusCache = new Map<string, GvgFocus>();
 const focusPending = new Map<string, Promise<GvgFocus>>();
 const journalPairsCache = new Map<string, GvgJournalPairs>();
 
-function eventCacheKey(ev: GvgEventRef): string {
-  return `${(ev.sessions ?? []).join("|")}::${ev.date || ""}::${ev.event || ""}`;
+function eventCacheKey(ev: GvgEventRef, period?: string): string {
+  return `${(ev.sessions ?? []).join("|")}::${ev.date || ""}::${period || ev.event || ""}`;
 }
 
 function focusCacheKey(ev: GvgEventRef, id: number): string {
@@ -146,8 +149,8 @@ function emptyStructures(): StructuresReport {
   };
 }
 
-async function loadChronicleData(ev: GvgEventRef, force = false): Promise<ChronicleData> {
-  const key = eventCacheKey(ev);
+async function loadChronicleData(ev: GvgEventRef, force = false, period?: string): Promise<ChronicleData> {
+  const key = eventCacheKey(ev, period);
   if (!force) {
     const cached = chronicleCache.get(key);
     if (cached) return cached;
@@ -159,7 +162,7 @@ async function loadChronicleData(ev: GvgEventRef, force = false): Promise<Chroni
   }
   const task = (async () => {
     try {
-      const bundle = await gvgChronicle(ev.sessions, ev.event || undefined, ev.date || undefined);
+      const bundle = await gvgChronicle(ev.sessions, period || ev.event || undefined, ev.date || undefined);
       const data: ChronicleData = { event: ev, ...bundle };
       chronicleCache.set(key, data);
       return data;
@@ -691,8 +694,54 @@ function downloadStatus(root: HTMLElement, text: string, tone: "ok" | "err" | ""
   el.className = `chr-status${tone ? ` ${tone}` : ""}`;
 }
 
+interface EventChoice {
+  ev: GvgEventRef;
+  /** Пусто — весь день, иначе конкретное окно `20:00`/`22:00`. */
+  period?: string;
+  /** Границы окна по HP строений. */
+  span?: GvgWindowSpan;
+}
+
+function eventChoices(events: GvgEventRef[]): EventChoice[] {
+  return events.flatMap((ev) => {
+    const spans = ev.spans?.length
+      ? ev.spans
+      : (ev.windows?.length ? ev.windows : ev.event ? [ev.event] : []).map((window) => ({
+          window,
+          start: 0,
+          end: 0,
+          dragons: 0,
+        }));
+    return [{ ev }, ...spans.map((span) => ({ ev, period: span.window, span }))];
+  });
+}
+
+const LAST_CHOICE_KEY = "pwan:chronicle:last-choice";
+
+function readLastChoice(): { date?: string; period?: string } {
+  try {
+    return JSON.parse(localStorage.getItem(LAST_CHOICE_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function saveLastChoice(c: EventChoice): void {
+  try {
+    localStorage.setItem(LAST_CHOICE_KEY, JSON.stringify({ date: c.ev.date, period: c.period ?? "" }));
+  } catch {
+    /* приватный режим — не критично */
+  }
+}
+
+function choiceHeading(c: EventChoice): string {
+  const base = eventHeading(c.ev);
+  return c.period ? `${base} · окно ${c.period}` : `${base} · весь день`;
+}
+
 export async function renderGvgChronicle(): Promise<PageResult> {
   const events = sortedEvents(await gvgEvents().catch(() => []));
+  const choices = eventChoices(events);
 
   const shell = (content: string): string => `
     <div class="chr-page">
@@ -706,7 +755,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         <div class="chr-hero-actions">
           <label class="chr-select-label">Событие
             <select id="chr-event" class="chr-select">
-              ${events.map((ev, i) => `<option value="${i}">${esc(eventHeading(ev))}${ev.dragons ? ` · ${ev.dragons} др.` : ""} · ${ev.sessions.length} ${ev.sessions.length === 1 ? "запись" : "записи"}</option>`).join("")}
+              ${choices.map((c, i) => `<option value="${i}">${esc(choiceHeading(c))}${c.ev.dragons ? ` · ${c.ev.dragons} др.` : ""} · ${c.ev.sessions.length} ${c.ev.sessions.length === 1 ? "запись" : "записи"}</option>`).join("")}
             </select>
           </label>
           <div class="chr-export-row">
@@ -1253,10 +1302,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         if (!state.data) return Promise.resolve(undefined);
         if (state.structures) return Promise.resolve(state.structures);
         const data = state.data;
-        const key = eventCacheKey(data.event);
+        const key = eventCacheKey(data.event, state.period);
         let task = structuresCache.get(key);
         if (!task) {
-          task = gvgStructuresMany(data.event.sessions, data.event.event || undefined, data.event.date || undefined)
+          task = gvgStructuresMany(data.event.sessions, state.period || undefined, data.event.date || undefined)
             .catch(() => emptyStructures());
           structuresCache.set(key, task);
         }
@@ -1367,10 +1416,13 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         );
       };
 
-      const applyData = (data: ChronicleData) => {
+      const applyData = (data: ChronicleData, span?: GvgWindowSpan) => {
         closeModal();
         state.data = data;
-        state.range = mapRange(data.map);
+        const r = mapRange(data.map);
+        state.range = span && span.end > span.start
+          ? { t0: span.start, t1: span.end, duration: span.end - span.start }
+          : r;
         state.rhythm = buildChronicleRhythm(data, state.range);
         state.beats = buildChronicleBeats(data, state.range);
         state.kpis = chronicleKpis(data);
@@ -1432,22 +1484,33 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       };
 
       const loadEvent = async (index: number, force = false) => {
-        const ev = state.events[index];
+        const choice = choices[index];
+        const ev = choice?.ev;
         if (!ev) return;
+        saveLastChoice(choice);
+        state.period = choice.period;
         stopPlayback();
         closeModal();
+        if (!force) {
+          // Уже собранное показываем сразу, без «пересборки» и спиннера.
+          const cached = chronicleCache.get(eventCacheKey(ev, choice.period));
+          if (cached) {
+            applyData(cached, choice.span);
+            return;
+          }
+        }
         state.structures = undefined;
         state.structuresPromise = undefined;
         state.structuresLoading = false;
         body.hidden = true;
         loading.hidden = false;
-        loading.innerHTML = `<span></span><b>Собираю хронику: ${esc(eventHeading(ev))}…</b>`;
+        loading.innerHTML = `<span></span><b>Собираю хронику: ${esc(choiceHeading(choice))}…</b>`;
         downloadStatus(root, "");
         mapStatus.textContent = "";
         try {
-          const data = await loadChronicleData(ev, force);
+          const data = await loadChronicleData(ev, force, choice.period);
           if (!root.isConnected) return;
-          applyData(data);
+          applyData(data, choice.span);
         } catch (e) {
           loading.innerHTML = `<b>Не удалось собрать хронику</b><span>${esc(String(e))}</span>`;
         }
@@ -1729,7 +1792,13 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         }
       }, 700);
 
-      void loadEvent(0);
+      const last = readLastChoice();
+      let startIdx = choices.findIndex(
+        (c) => c.ev.date === last.date && (c.period ?? "") === (last.period ?? ""),
+      );
+      if (startIdx < 0) startIdx = 0;
+      eventSelect.value = String(startIdx);
+      void loadEvent(startIdx);
     },
   };
 }
