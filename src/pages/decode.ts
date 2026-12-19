@@ -76,7 +76,7 @@ export async function renderDecode(): Promise<PageResult> {
         log("расшифровка " + r.name);
         try {
           log(await decodePcap(r.pcap || r.path + "\\запись.pcap", r.path));
-          const fresh = (await recordings()).find((x) => x.path === r.path);
+          const fresh = (await recordings(true)).find((x) => x.path === r.path);
           if (fresh) Object.assign(r, fresh);
           drawRecs();
         } catch (e) {
@@ -201,7 +201,7 @@ export async function renderDecode(): Promise<PageResult> {
             try {
               dirs = await removeRecordingDir(dir);
               log("папка убрана: " + dir);
-              recs.splice(0, recs.length, ...(await recordings()));
+              recs.splice(0, recs.length, ...(await recordings(true)));
               drawRecs();
               drawDirs();
             } catch (e) {
@@ -214,7 +214,7 @@ export async function renderDecode(): Promise<PageResult> {
         log("ищу ключи в записях…");
         try {
           log(await deriveKeys());
-          recs.splice(0, recs.length, ...(await recordings()));
+          recs.splice(0, recs.length, ...(await recordings(true)));
           drawRecs();
         } catch (e) {
           log(String(e));
@@ -225,7 +225,7 @@ export async function renderDecode(): Promise<PageResult> {
         if (!dir) return;
         try {
           log(await importIncomingFolder(dir));
-          recs.splice(0, recs.length, ...(await recordings()));
+          recs.splice(0, recs.length, ...(await recordings(true)));
           drawRecs();
         } catch (e) {
           log(String(e));
@@ -256,7 +256,7 @@ export async function renderDecode(): Promise<PageResult> {
           log("переношу источники в архив…");
           log(await archiveMergedSources(sources.map((r) => r.path), dir));
           selected.clear();
-          recs.splice(0, recs.length, ...(await recordings()));
+          recs.splice(0, recs.length, ...(await recordings(true)));
           drawRecs();
         } catch (e) {
           log(String(e));
@@ -273,7 +273,7 @@ export async function renderDecode(): Promise<PageResult> {
           try {
             const dir = await importIncomingZip(zip);
             log("ZIP распакован: " + dir);
-            recs.splice(0, recs.length, ...(await recordings()));
+            recs.splice(0, recs.length, ...(await recordings(true)));
             drawRecs();
             const added = recs.filter((r) => !before.has(r.path) && r.pcap);
             if (!added.length) {
@@ -315,7 +315,7 @@ export async function renderDecode(): Promise<PageResult> {
             try {
               log("возврат: " + (await restoreRecording(r.path)));
               trash = await deletedRecordings();
-              recs.splice(0, recs.length, ...(await recordings()));
+              recs.splice(0, recs.length, ...(await recordings(true)));
               drawRecs();
               drawTrash();
             } catch (e) {
@@ -352,7 +352,7 @@ export async function renderDecode(): Promise<PageResult> {
             const dir = await importIncomingRecording(file, keys);
             log("папка записи: " + dir);
             log(await decodePcap(`${dir}\\запись.pcap`, dir));
-            recs.splice(0, recs.length, ...(await recordings()));
+            recs.splice(0, recs.length, ...(await recordings(true)));
             drawRecs();
           } catch (e) {
             log(String(e));
@@ -375,7 +375,7 @@ export async function renderDecode(): Promise<PageResult> {
           const dir = await mergePcaps(files, keys, name);
           log("объединённая запись: " + dir);
           log(await decodePcap(`${dir}\\запись.pcap`, dir));
-          recs.splice(0, recs.length, ...(await recordings()));
+          recs.splice(0, recs.length, ...(await recordings(true)));
           drawRecs();
         } catch (e) {
           log(String(e));

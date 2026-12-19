@@ -648,7 +648,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           return;
         }
         try {
-          const fresh = await recordings();
+          const fresh = await recordings(true);
           const changed =
             fresh.length !== state.recs.length ||
             fresh.some((r, i) => r.path !== state.recs[i]?.path || r.decoded !== state.recs[i]?.decoded);
@@ -707,7 +707,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
       void onDecodeDone((msg) => {
         state.decoding = false;
         state.decodeText = msg.split("\n")[0];
-        void recordings()
+        void recordings(true)
           .then(async (fresh) => {
             state.recs.splice(0, state.recs.length, ...fresh);
             state.gvgPick = undefined;
@@ -718,13 +718,19 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           .catch((e) => alert(String(e)));
       }).then((un) => decodeUnlisten.push(un));
       // Watcher «Присланных»: не ждём очередного опроса, а сразу проверяем
-      // новую папку. Опрос остаётся запасным вариантом.
+      // новую папку. Опрос остаётся запасным вариантом. События watcher'а
+      // приходят пачками на каждый файл, поэтому склеиваем их с задержкой.
+      let incomingTimer: number | undefined;
       void onIncomingChanged(() => {
         if (!state.autoRefresh) return;
         const list = root.querySelector<HTMLElement>("#an-list");
         if (!list || !list.isConnected) return;
-        stopAuto();
-        void autoTick(list);
+        window.clearTimeout(incomingTimer);
+        incomingTimer = window.setTimeout(() => {
+          if (!state.autoRefresh || !list.isConnected) return;
+          stopAuto();
+          void autoTick(list);
+        }, 900);
       }).then((un) => decodeUnlisten.push(un));
       root.addEventListener("click", (e) => {
         const t = e.target as HTMLElement;
@@ -839,7 +845,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
             .then(async (files) => {
               if (!files.length) return;
               const dir = await importIncomingZip(files[0]);
-              const fresh = await recordings();
+              const fresh = await recordings(true);
               state.recs.splice(0, state.recs.length, ...fresh);
               // ZIP может содержать папку человека с записями внутри.
               const base = dir.replace(/[\\/]+$/, "");
@@ -918,7 +924,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         }
         if (t.closest("[data-reload-recs]")) {
           invalidateGvgEvents();
-          void recordings()
+          void recordings(true)
             .then(async (fresh) => {
               state.recs.splice(0, state.recs.length, ...fresh);
               const vis = visibleRecs(state);
@@ -1031,7 +1037,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           }
           void setRecordingExcluded(cur.path, want)
             .then(async (msg) => {
-              const fresh = await recordings();
+              const fresh = await recordings(true);
               state.recs.splice(0, state.recs.length, ...fresh);
               const i = state.recs.findIndex((r) => r.path === cur.path);
               state.rec = i;
@@ -1053,7 +1059,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
           }
           void deleteRecording(cur.path)
             .then(async (msg) => {
-              const fresh = await recordings();
+              const fresh = await recordings(true);
               state.recs.splice(0, state.recs.length, ...fresh);
               state.rec = -1;
               state.gvgPick = undefined;

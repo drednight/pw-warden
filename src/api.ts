@@ -157,10 +157,37 @@ export async function diskStats(): Promise<DiskStats> {
   return invoke<DiskStats>("disk_stats");
 }
 
-export async function recordings(): Promise<Recording[]> {
+let recordingsCache: { at: number; list: Recording[] } | null = null;
+let recordingsInflight: Promise<Recording[]> | null = null;
+// Короткий кэш: переключение вкладок не перечитывает папки заново,
+// а явные действия и события приложения сбрасывают его.
+const RECORDINGS_TTL = 15_000;
+
+export function invalidateRecordings(): void {
+  recordingsCache = null;
+}
+
+export async function recordings(force = false): Promise<Recording[]> {
   const share = shareData();
   if (share) return share.recordings;
-  return inTauri() ? invoke<Recording[]>("recordings") : DEMO_RECORDINGS;
+  if (!inTauri()) return DEMO_RECORDINGS;
+  if (!force && recordingsCache && Date.now() - recordingsCache.at < RECORDINGS_TTL) {
+    return recordingsCache.list;
+  }
+  if (!force && recordingsInflight) return recordingsInflight;
+  const task = invoke<Recording[]>("recordings").then(
+    (list) => {
+      recordingsCache = { at: Date.now(), list };
+      recordingsInflight = null;
+      return list;
+    },
+    (err) => {
+      recordingsInflight = null;
+      throw err;
+    },
+  );
+  recordingsInflight = task;
+  return task;
 }
 
 /** Подробная проверка папки записи: pcap, ключи, разбор, база. */
