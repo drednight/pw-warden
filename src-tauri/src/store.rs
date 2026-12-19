@@ -5,7 +5,7 @@
 //! «Базы» и сквозного чата. Ручные правки лежат отдельно (`manual_overrides`)
 //! и никогда не перезаписываются импортом.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -1804,20 +1804,41 @@ impl Db {
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 )
                 .map_err(|e| e.to_string())?;
+            // Прореживание: позиция нужна для карты и треков, а не каждая
+            // сетевая точка. Храним первую точку, каждую секунду стояния и
+            // смещение больше двух игровых единиц. Это в разы уменьшает базу
+            // и ускоряет карту, не меняя видимый путь.
+            let mut last: HashMap<(i64, i64), (f64, f64, f64)> = HashMap::new();
             for r in &rows {
                 let Ok(character_id) = cell(r, c_id).parse::<i64>() else { continue };
                 if character_id == 0 {
                     continue;
                 }
+                let x = cell(r, c_x).parse::<f64>().unwrap_or(0.0);
+                let z = cell(r, c_z).parse::<f64>().unwrap_or(0.0);
+                let time = cell(r, c_time).parse::<f64>().ok();
+                let stream = cell(r, c_stream).parse::<i64>().unwrap_or(0);
+                if let Some(t) = time {
+                    let key = (character_id, stream);
+                    if let Some((px, pz, pt)) = last.get(&key).copied() {
+                        let moved = (x - px) * (x - px) + (z - pz) * (z - pz) >= 4.0;
+                        let waited = t - pt >= 1.0;
+                        // Обратный ход времени (склейка записей) не режем.
+                        if !moved && !waited && t >= pt {
+                            continue;
+                        }
+                    }
+                    last.insert(key, (x, z, t));
+                }
                 stmt.execute(params![
                     sid,
                     character_id,
-                    cell(r, c_x).parse::<f64>().unwrap_or(0.0),
+                    x,
                     cell(r, c_y).parse::<f64>().unwrap_or(0.0),
-                    cell(r, c_z).parse::<f64>().unwrap_or(0.0),
-                    cell(r, c_time).parse::<f64>().ok(),
+                    z,
+                    time,
                     cell(r, c_off).parse::<i64>().unwrap_or(0),
-                    cell(r, c_stream).parse::<i64>().unwrap_or(0)
+                    stream
                 ])
                 .map_err(|e| e.to_string())?;
             }

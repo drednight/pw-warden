@@ -7,6 +7,8 @@ import { esc } from "../util";
 interface ChatState {
   pick: string;
   channel: string;
+  /** Поиск по тексту сообщения или автору. */
+  query: string;
   rows?: TableData;
   key: string;
 }
@@ -33,6 +35,7 @@ export async function renderChat(): Promise<PageResult> {
           <select id="chat-channel" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px">
             <option value="">все каналы</option>
           </select>
+          <input id="chat-search" placeholder="поиск по тексту или автору" style="flex:1;min-width:180px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 9px" />
           <button class="btn sm" id="chat-csv" disabled>⇩ CSV</button>
           <button class="btn sm" id="chat-md" disabled>⇩ Markdown</button>
         </div>
@@ -43,9 +46,10 @@ export async function renderChat(): Promise<PageResult> {
         <div data-gridbox="chat-grid"></div>
       </div>`,
     mount: (root) => {
-      const state: ChatState = { pick: "", channel: "", key: "" };
+      const state: ChatState = { pick: "", channel: "", query: "", key: "" };
       const recSelect = root.querySelector<HTMLSelectElement>("#chat-rec")!;
       const channelSelect = root.querySelector<HTMLSelectElement>("#chat-channel")!;
+      const searchInput = root.querySelector<HTMLInputElement>("#chat-search")!;
       const status = root.querySelector<HTMLElement>("#chat-status")!;
       const title = root.querySelector<HTMLElement>("#chat-title")!;
       const count = root.querySelector<HTMLElement>("#chat-count")!;
@@ -57,7 +61,21 @@ export async function renderChat(): Promise<PageResult> {
         const rows = state.rows?.rows ?? [];
         const header = state.rows?.header ?? [];
         const ch = header.indexOf("канал");
-        return rows.filter((r) => !state.channel || (ch >= 0 && r[ch] === state.channel));
+        const tx = header.indexOf("текст");
+        const au = header.indexOf("автор");
+        const q = state.query.trim().toLowerCase();
+        return rows.filter((r) => {
+          if (state.channel && (ch < 0 || r[ch] !== state.channel)) return false;
+          if (!q) return true;
+          const text = tx >= 0 ? (r[tx] ?? "") : "";
+          const author = au >= 0 ? (r[au] ?? "") : "";
+          // Весь ряд тоже участвует: поиск по времени и ID не мешает.
+          return (
+            text.toLowerCase().includes(q) ||
+            author.toLowerCase().includes(q) ||
+            r.join(" ").toLowerCase().includes(q)
+          );
+        });
       };
 
       const draw = () => {
@@ -99,6 +117,8 @@ export async function renderChat(): Promise<PageResult> {
           state.rows = paths.length > 1 ? await chatMany(paths) : await chat(paths[0]);
           state.key = key;
           state.channel = "";
+          state.query = "";
+          searchInput.value = "";
           const rec = recs.find((r) => r.path === state.pick);
           title.textContent = `Сообщения · ${state.pick === "__all__" ? `все записи (${paths.length})` : rec?.name ?? ""}`;
           status.textContent = `записей: ${paths.length}`;
@@ -115,6 +135,10 @@ export async function renderChat(): Promise<PageResult> {
       };
       channelSelect.onchange = () => {
         state.channel = channelSelect.value;
+        draw();
+      };
+      searchInput.oninput = () => {
+        state.query = searchInput.value;
         draw();
       };
       csvBtn.onclick = () => {

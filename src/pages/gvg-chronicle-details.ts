@@ -947,8 +947,48 @@ function renderMapDetails(ctx: ChronicleDrillContext): string {
     esc(t.points[0] ? coin(t.points[0][0]) : "—"),
     esc(t.points.length ? coin(t.points[t.points.length - 1][0]) : "—"),
   ]);
+  // Покрытие боя: где была активность (окна драконов) и где запись «молчит».
+  const spans = (m.intervals ?? [])
+    .map((i) => [Math.max(ctx.range.t0, i.start), Math.min(ctx.range.t1, i.end)] as [number, number])
+    .filter(([a, b]) => b > a)
+    .sort((x, y) => x[0] - y[0]);
+  const merged: [number, number][] = [];
+  for (const s of spans) {
+    const last = merged[merged.length - 1];
+    if (last && s[0] <= last[1] + 30) last[1] = Math.max(last[1], s[1]);
+    else merged.push([s[0], s[1]]);
+  }
+  const covered = merged.reduce((n, [a, b]) => n + (b - a), 0);
+  const gaps: [number, number][] = [];
+  let cursor = ctx.range.t0;
+  for (const [a, b] of merged) {
+    if (a - cursor >= 60) gaps.push([cursor, a]);
+    cursor = Math.max(cursor, b);
+  }
+  if (ctx.range.t1 - cursor >= 60) gaps.push([cursor, ctx.range.t1]);
+  const share = ctx.range.duration ? (100 * covered) / ctx.range.duration : 0;
+  const longest = gaps.reduce((n, [a, b]) => Math.max(n, b - a), 0);
+  const coverageRows = [
+    ["Покрыто", `${fmtClock(covered)} · ${share.toFixed(1)}%`],
+    ["Окон активности", String(merged.length)],
+    ["Пропусков (≥ 1 мин)", String(gaps.length)],
+    ["Самый длинный пропуск", longest ? fmtClock(longest) : "—"],
+  ].map(([a, b]) => [esc(a), esc(b)]);
+  const gapRows = gaps.map(([a, b]) => [
+    esc(coin(a)),
+    esc(coin(b)),
+    esc(fmtClock(b - a)),
+  ]);
   return [
     section("Параметры карты", tbl([{ label: "Параметр" }, { label: "Значение", num: true }], infoRows)),
+    section(
+      "Покрытие боя",
+      tbl([{ label: "Метрика" }, { label: "Значение", num: true }], coverageRows) +
+        (gaps.length
+          ? tbl([{ label: "Пропуск с" }, { label: "по" }, { label: "Длит., с", num: true }], gapRows)
+          : `<div class="chr-empty-mini">Пропусков больше минуты нет.</div>`),
+      "где были окна активности, а где запись молчит",
+    ),
     section(
       "Окна драконов",
       tbl(
