@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GvgEventRef, Recording } from "../types";
-import { groupRecordingsByDay, recorderNick } from "./rec-groups";
+import { groupRecordingsByDay, recorderNicks } from "./rec-groups";
 import { eventHeading } from "./gvg-chronicle-core";
 
 function rec(over: Partial<Recording>): Recording {
@@ -13,9 +13,12 @@ const t2 = Date.UTC(2026, 11, 13, 18, 56) / 1000; // 21:56 МСК
 
 describe("группировка записей по дням", () => {
   it("вытаскивает ник из имени папки", () => {
-    expect(recorderNick("13-12-2026 20-45 мешок")).toBe("мешок");
-    expect(recorderNick("13.12 ГВГ объединенный")).toBeNull();
-    expect(recorderNick("13-12-2026 21-56 Дреднайт")).toBe("Дреднайт");
+    expect(recorderNicks("13-12-2026 20-45 мешок")).toEqual(["мешок"]);
+    expect(recorderNicks("13.12 ГВГ объединенный")).toEqual([]);
+    expect(recorderNicks("13-12-2026 21-56 Дреднайт")).toEqual(["Дреднайт"]);
+    expect(
+      recorderNicks("13.12.2026 21_56 (13-12-2026 21-56 Дреднайт + 13-12-2026 21-52 мeшок + 13-12-2026 20-45 мeшок)"),
+    ).toEqual(["Дреднайт", "мeшок"]);
   });
 
   it("объединяет мои и чужие записи одного дня", () => {

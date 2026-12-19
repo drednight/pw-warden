@@ -19,6 +19,10 @@ export interface ChronicleMapOptions {
   title?: string;
   selectedPlayer?: number | null;
   layers: ChronicleMapLayers;
+  /** Приближение карты: 1 — вписать целиком, до 6. */
+  zoom?: number;
+  panX?: number;
+  panY?: number;
 }
 
 type MapPoint = [number, number, number];
@@ -285,15 +289,17 @@ function drawBackdrop(
   W: number,
   H: number,
   frame: { x: number; y: number; w: number; h: number },
+  clip?: { x: number; y: number; w: number; h: number },
 ): void {
-  const key = `${W}x${H}|${frame.x.toFixed(1)},${frame.y.toFixed(1)},${frame.w.toFixed(1)},${frame.h.toFixed(1)}|${bgImage.ready ? 1 : 0}`;
+  const ck = clip ? `${clip.x.toFixed(1)},${clip.y.toFixed(1)},${clip.w.toFixed(1)},${clip.h.toFixed(1)}` : "-";
+  const key = `${W}x${H}|${frame.x.toFixed(1)},${frame.y.toFixed(1)},${frame.w.toFixed(1)},${frame.h.toFixed(1)}|${ck}|${bgImage.ready ? 1 : 0}`;
   if (!backdropCache || backdropCache.key !== key) {
     const off = document.createElement("canvas");
     off.width = W;
     off.height = H;
     const octx = off.getContext("2d");
     if (!octx) return;
-    paintBackdrop(octx, W, H, frame);
+    paintBackdrop(octx, W, H, frame, clip);
     backdropCache = { key, canvas: off };
   }
   ctx.drawImage(backdropCache.canvas, 0, 0);
@@ -304,6 +310,7 @@ function paintBackdrop(
   W: number,
   H: number,
   frame: { x: number; y: number; w: number; h: number },
+  clip?: { x: number; y: number; w: number; h: number },
 ): void {
   const bg = ctx.createLinearGradient(0, 0, W, H);
   bg.addColorStop(0, "#070d1b");
@@ -341,6 +348,12 @@ function paintBackdrop(
   }
   ctx.restore();
 
+  ctx.save();
+  if (clip) {
+    ctx.beginPath();
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
+    ctx.clip();
+  }
   if (bgImage.ready) {
     const img = bgImage.img;
     ctx.save();
@@ -403,11 +416,19 @@ export function drawChronicleMap(
   const drawH = spanZ * sc;
   const ox = padX + (innerW - drawW) / 2;
   const oy = padTop + (innerH - drawH) / 2;
-  const px = (x: number) => ox + (x - view.minX) * sc;
-  const pz = (z: number) => oy + (view.maxZ - z) * sc;
+
+  // Приближение: масштабируем проекцию вокруг центра поля.
+  const zoom = Math.max(1, Math.min(6, opts.zoom ?? 1));
+  const zW = drawW * zoom;
+  const zH = drawH * zoom;
+  const zX = ox - (zW - drawW) / 2 + (opts.panX ?? 0);
+  const zY = oy - (zH - drawH) / 2 + (opts.panY ?? 0);
+  const scZ = sc * zoom;
+  const px = (x: number) => zX + (x - view.minX) * scZ;
+  const pz = (z: number) => zY + (view.maxZ - z) * scZ;
 
   const frame = { x: ox, y: oy, w: drawW, h: drawH };
-  drawBackdrop(ctx, W, H, frame);
+  drawBackdrop(ctx, W, H, { x: zX, y: zY, w: zW, h: zH }, frame);
 
   // Поле боя: лёгкая рамка и клип.
   ctx.save();
@@ -552,7 +573,12 @@ export function drawChronicleMap(
         ctx.shadowBlur = 14;
         ctx.fillRect(-4.5, -4.5, 9, 9);
         ctx.restore();
-        if (status.hp != null) pill(ctx, x + 10, z - 7, `машина · ${shortNum(status.hp)} HP`, "#ffe7a8");
+        // Время, а не только миллионы HP: сколько машина уже в бою.
+        const alive = Math.max(0, cutoff - info.first);
+        const mm = Math.floor(alive / 60);
+        const ss = Math.floor(alive % 60);
+        const hp = status.hp != null ? ` · ${shortNum(status.hp)} HP` : "";
+        pill(ctx, x + 10, z - 7, `машина · ${mm}:${String(ss).padStart(2, "0")}${hp}`, "#ffe7a8");
       }
     }
   }

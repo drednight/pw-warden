@@ -31,19 +31,22 @@ const SERVICE_WORDS = [
   "все",
 ];
 
-/** Ник из имени папки записи: «13-12-2026 20-45 мешок» → «мешок». */
-export function recorderNick(name: string): string | null {
-  const looksDate = (w: string): boolean => {
-    const t = w.replace(/[()]/g, "");
-    return /[-.]/.test(t) && /^[\d._-]+$/.test(t);
-  };
-  const looksTime = (w: string): boolean => /^\d{1,2}[-:]\d{2}$/.test(w);
+/** Ники из имени папки записи: «13-12-2026 20-45 мешок» → [«мешок»].
+ *  Объединённые папки вида «13.12.2026 21_56 (… Дреднайт + … мeшок)» разбираются по частям. */
+export function recorderNicks(name: string): string[] {
+  const looksDate = (w: string): boolean => /[-.]/.test(w) && /^[\d._-]+$/.test(w);
+  const looksTime = (w: string): boolean => /^\d{1,2}[-:_]\d{2}$/.test(w);
   const skip = (w: string): boolean => SERVICE_WORDS.includes(w.toLowerCase());
-  const kept = name
-    .split(/\s+/)
-    .filter((w) => w && !looksDate(w) && !looksTime(w) && !skip(w));
-  const nick = kept.join(" ").trim();
-  return nick || null;
+  const out: string[] = [];
+  for (const part of name.replace(/[()]/g, " ").split("+")) {
+    const nick = part
+      .split(/\s+/)
+      .filter((w) => w && !looksDate(w) && !looksTime(w) && !skip(w))
+      .join(" ")
+      .trim();
+    if (nick && !out.includes(nick)) out.push(nick);
+  }
+  return out;
 }
 
 /** Сгруппировать записи по дню; порядок групп и элементов сохраняется. */
@@ -60,8 +63,10 @@ export function groupRecordingsByDay(items: RecItem[]): RecDayGroup[] {
     }
     g.items.push(it);
     if (time && !g.times.includes(time)) g.times.push(time);
-    const nick = it.r.incoming ? recorderNick(it.r.name) : "моя";
-    if (nick && !g.recorders.includes(nick)) g.recorders.push(nick);
+    const nicks = it.r.incoming ? recorderNicks(it.r.name) : ["моя"];
+    for (const nick of nicks) {
+      if (!g.recorders.includes(nick)) g.recorders.push(nick);
+    }
   }
   const groups = [...map.values()];
   for (const g of groups) {

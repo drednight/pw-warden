@@ -107,6 +107,10 @@ interface ChronicleState {
   lastTs: number;
   lastMapDraw: number;
   selectedPlayer: number | null;
+  /** Приближение карты и сдвиг (в пикселях канвы). */
+  mapZoom: number;
+  mapPanX: number;
+  mapPanY: number;
   focus?: GvgFocus;
   focusLoadingId: number | null;
   journalKind: string;
@@ -957,6 +961,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             <div class="chr-modal-tools">
               <input id="chr-modal-search" class="chr-modal-search" type="search" placeholder="Фильтр по строкам…" aria-label="Фильтр по таблицам" />
               <button class="chr-btn chr-btn-ghost" id="chr-modal-csv" title="Сохранить таблицы в CSV">CSV</button>
+              <button class="chr-btn chr-btn-ghost" id="chr-modal-md" title="Сохранить таблицы в Markdown">MD</button>
+              <button class="chr-btn chr-btn-ghost" id="chr-modal-pdf" title="Сохранить таблицы в PDF">PDF</button>
               <button class="chr-modal-close" data-chr-modal-close title="Закрыть (Esc)">✕</button>
             </div>
           </header>
@@ -991,6 +997,9 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         lastTs: 0,
         lastMapDraw: 0,
         selectedPlayer: null,
+        mapZoom: 1,
+        mapPanX: 0,
+        mapPanY: 0,
         focusLoadingId: null,
         journalKind: "",
         activeBeatId: "",
@@ -1027,6 +1036,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const modalSearch = el<HTMLInputElement>("#chr-modal-search");
       const modalCount = el<HTMLElement>("#chr-modal-count");
       const modalCsv = el<HTMLButtonElement>("#chr-modal-csv");
+      const modalMd = el<HTMLButtonElement>("#chr-modal-md");
+      const modalPdf = el<HTMLButtonElement>("#chr-modal-pdf");
 
       const stopPlayback = () => {
         state.playing = false;
@@ -1081,12 +1092,57 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           title: eventHeading(state.data.event),
           selectedPlayer: state.selectedPlayer,
           layers: state.layers,
+          zoom: state.mapZoom,
+          panX: state.mapPanX,
+          panY: state.mapPanY,
         });
       };
       const onBgReady = () => drawMapNow();
       window.addEventListener("chr-map-bg-ready", onBgReady);
       // Картинка могла загрузиться ещё до монтирования страницы — тогда события не будет.
       if (mapBackgroundReady()) drawMapNow();
+
+      // Карта: колесо приближает, перетаскивание сдвигает, двойной клик сбрасывает.
+      mapCanvas.addEventListener(
+        "wheel",
+        (e) => {
+          if (!state.data) return;
+          e.preventDefault();
+          const next = state.mapZoom * (e.deltaY < 0 ? 1.2 : 1 / 1.2);
+          state.mapZoom = Math.max(1, Math.min(6, next));
+          if (state.mapZoom === 1) {
+            state.mapPanX = 0;
+            state.mapPanY = 0;
+          }
+          drawMapNow();
+        },
+        { passive: false },
+      );
+      let mapDrag: { x: number; y: number; px: number; py: number } | null = null;
+      mapCanvas.addEventListener("pointerdown", (e) => {
+        if (state.mapZoom <= 1) return;
+        mapDrag = { x: e.clientX, y: e.clientY, px: state.mapPanX, py: state.mapPanY };
+        mapCanvas.setPointerCapture(e.pointerId);
+      });
+      mapCanvas.addEventListener("pointermove", (e) => {
+        if (!mapDrag) return;
+        const rect = mapCanvas.getBoundingClientRect();
+        const k = rect.width ? mapCanvas.width / rect.width : 1;
+        state.mapPanX = mapDrag.px + (e.clientX - mapDrag.x) * k;
+        state.mapPanY = mapDrag.py + (e.clientY - mapDrag.y) * k;
+        drawMapNow();
+      });
+      const endMapDrag = () => {
+        mapDrag = null;
+      };
+      mapCanvas.addEventListener("pointerup", endMapDrag);
+      mapCanvas.addEventListener("pointercancel", endMapDrag);
+      mapCanvas.addEventListener("dblclick", () => {
+        state.mapZoom = 1;
+        state.mapPanX = 0;
+        state.mapPanY = 0;
+        drawMapNow();
+      });
 
       const updateTimeUi = () => {
         seek.value = String(Math.round(state.u * 1000));
@@ -1381,12 +1437,85 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           });
       };
 
+      const modalStem = () => `${chronicleStem(state.data!.event)}_${state.modalKind}`;
+
+      /** Содержимое модального окна как Markdown: заголовки секций и таблицы. */
+      const modalMarkdown = (): string => {
+        const lines: string[] = [`# ${modalTitle.textContent || "Таблица"}`, ""];
+        const sub = modalSub.textContent?.trim();
+        if (sub) lines.push(`_${sub}_`, "");
+        modalBody.querySelectorAll<HTMLElement>(".chr-table-title, table.chr-table").forEach((node) => {
+          if (node.matches(".chr-table-title")) {
+            lines.push(`## ${(node.textContent || "").replace(/\s+/g, " ").trim()}`, "");
+            return;
+          }
+          const table = node as HTMLTableElement;
+          const rows = Array.from(table.rows).filter((tr) => !tr.hidden);
+          if (!rows.length) return;
+          const cells = (tr: HTMLTableRowElement) =>
+            Array.from(tr.cells)
+              .filter((c) => !c.hidden)
+              .map((c) => (c.textContent || "").replace(/\s+/g, " ").trim());
+          const head = cells(rows[0]);
+          if (head.length) {
+            lines.push(`| ${head.join(" | ")} |`);
+            lines.push(`| ${head.map(() => "---").join(" | ")} |`);
+          }
+          for (const tr of rows.slice(1)) {
+            const cs = cells(tr);
+            if (cs.length) lines.push(`| ${cs.join(" | ")} |`);
+          }
+          lines.push("");
+        });
+        return lines.join("\n");
+      };
+
+      const exportModalMd = () => {
+        if (!state.data || !state.modalKind) return;
+        void saveTextFile(modalMarkdown(), modalStem(), "md")
+          .then((path) => {
+            modalMd.textContent = path ? "MD ✓" : "MD";
+          })
+          .catch(() => {
+            modalMd.textContent = "MD";
+          });
+      };
+
+      const exportModalPdf = () => {
+        if (!state.data || !state.modalKind) return;
+        const title = modalTitle.textContent || "Таблица";
+        const body = modalBody.innerHTML.replace(/ hidden/g, ' style="display:none"');
+        const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
+<style>
+  @page { size: A4; margin: 10mm; }
+  body { font-family: "Segoe UI", Arial, sans-serif; color: #1b1b1b; font-size: 11px; }
+  h1 { font-size: 18px; margin: 0 0 4px; } .sub { color: #666; margin-bottom: 10px; }
+  h2 { font-size: 13px; margin: 12px 0 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 4px 0 10px; }
+  th, td { border: 1px solid #cfcfcf; padding: 3px 5px; text-align: right; }
+  th { background: #efefef; }
+  td:first-child, th:first-child { text-align: left; }
+</style></head><body>
+<h1>${esc(title)}</h1><div class="sub">${esc(modalSub.textContent || "")}</div>
+${body}
+</body></html>`;
+        void saveHtmlPdf(html, modalStem())
+          .then((path) => {
+            modalPdf.textContent = path ? "PDF ✓" : "PDF";
+          })
+          .catch(() => {
+            modalPdf.textContent = "PDF";
+          });
+      };
+
       const openModal = (kind: ChronicleDrillKind) => {
         if (!state.data) return;
         state.modalKind = kind;
         state.modalJournalPairs = undefined;
         modalSearch.value = "";
         modalCsv.textContent = "CSV";
+        modalMd.textContent = "MD";
+        modalPdf.textContent = "PDF";
         modalRoot.hidden = false;
         document.body.classList.add("chr-modal-open");
         if (kind === "structures") {
@@ -1428,6 +1557,9 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         state.kpis = chronicleKpis(data);
         state.u = 0;
         state.selectedPlayer = null;
+        state.mapZoom = 1;
+        state.mapPanX = 0;
+        state.mapPanY = 0;
         state.focus = undefined;
         state.focusLoadingId = null;
         state.journalKind = "";
@@ -1562,8 +1694,12 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         if (pick) {
           const id = Number(pick.dataset.chrPickPlayer);
           if (Number.isFinite(id) && id > 0) {
-            closeModal();
-            selectPlayer(id);
+            // Остаёмся в модальном окне и открываем полное досье игрока:
+            // закрытие окна выглядело так, будто ничего не произошло.
+            if (state.selectedPlayer !== id) selectPlayer(id);
+            state.modalKind = "player";
+            if (!state.focus) ensureFocus(id);
+            renderModal();
           }
           return;
         }
@@ -1579,6 +1715,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       });
       modalSearch.addEventListener("input", applyModalFilter);
       modalCsv.addEventListener("click", exportModalCsv);
+      modalMd.addEventListener("click", exportModalMd);
+      modalPdf.addEventListener("click", exportModalPdf);
       const onModalKey = (e: KeyboardEvent) => {
         if (e.key === "Escape" && !modalRoot.hidden) closeModal();
       };

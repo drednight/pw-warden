@@ -544,7 +544,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
     views = views.filter(([id]) => allowed.includes(id));
   }
   const viewPrefKey = opts?.gvgOnly ? "pwan:view:gvg" : "pwan:view:main";
-  const savedView = share ? null : prefGet(viewPrefKey);
+  const savedView = share || !opts?.gvgOnly ? null : prefGet(viewPrefKey);
   const restoredView =
     savedView && views.some(([id]) => id === savedView) ? (savedView as ViewId) : undefined;
   let initialView: ViewId =
@@ -1956,7 +1956,7 @@ function recDayHeader(g: RecDayGroup, open: boolean): string {
 function recList(s: State): string {
   if (s.eventMode) return gvgEventList(s);
   const vis = visibleRecs(s);
-  const row = ({ r, i }: RecItem) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
+  const row = ({ r, i }: RecItem, grouped = false) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}"${grouped ? ` style="margin-left:10px;border-left:3px solid rgba(120,150,220,.55);background:rgba(120,150,220,.05)"` : ""}>
       <div class="l1">${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
@@ -1967,7 +1967,7 @@ function recList(s: State): string {
     groups.map((g) => {
       if (g.items.length === 1) return row(g.items[0]);
       const open = (s.openDays ?? []).includes(g.key) || g.items.some((x) => x.i === s.rec);
-      return recDayHeader(g, open) + (open ? g.items.map(row).join("") : "");
+      return recDayHeader(g, open) + (open ? g.items.map((it) => row(it, true)).join("") : "");
     }).join("");
 }
 
@@ -1997,7 +1997,7 @@ function dropGvgCaches(s: State): void {
 function recListPick(s: State, picked: Set<string>): string {
   if (s.eventMode) return gvgEventList(s);
   const vis = visibleRecs(s);
-  const row = ({ r, i }: RecItem) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}">
+  const row = ({ r, i }: RecItem, grouped = false) => `<div class="row ${i === s.rec ? "on" : ""}" data-rec="${i}"${grouped ? ` style="margin-left:10px;border-left:3px solid rgba(120,150,220,.55);background:rgba(120,150,220,.05)"` : ""}>
       <div class="l1"><input type="checkbox" data-pick="${i}" ${picked.has(r.path) ? "checked" : ""} /> ${esc(r.name)}</div>
       <div class="l2">${recStatus(r)}<span>${bytes(r.size)}</span></div>
       ${r.started ? `<div class="l2"><span>${mskTime(r.started)} МСК</span></div>` : ""}
@@ -2016,7 +2016,7 @@ function recListPick(s: State, picked: Set<string>): string {
     groups.map((g) => {
       if (g.items.length === 1) return row(g.items[0]);
       const open = (s.openDays ?? []).includes(g.key) || g.items.some((x) => picked.has(x.r.path));
-      return recDayHeader(g, open) + (open ? g.items.map(row).join("") : "");
+      return recDayHeader(g, open) + (open ? g.items.map((it) => row(it, true)).join("") : "");
     }).join("");
 }
 

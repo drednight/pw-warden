@@ -213,7 +213,7 @@ export async function renderDecode(): Promise<PageResult> {
           summary.textContent = `${recs.length} записей · с pcap ${withPcap} · расшифровано ${decoded} · ждут ${pending} · прислано ${incoming} · ${bytes(totalSize)}`;
         }
 
-        const rowHtml = ({ r, i }: { r: Recording; i: number }) => `<div class="file">
+        const rowHtml = ({ r, i }: { r: Recording; i: number }, grouped = false) => `<div class="file"${grouped ? ` style="margin-left:10px;border-left:3px solid rgba(120,150,220,.55);background:rgba(120,150,220,.05)"` : ""}>
                   <input type="checkbox" data-pick-rec="${i}" ${selected.has(r.path) ? "checked" : ""} ${r.pcap ? "" : "disabled"} title="${r.pcap ? "Отметить для расшифровки/объединения" : "Нет pcap"}" />
                   <span>${r.decoded ? "▣" : "▢"}</span><span class="nm">${esc(r.name)}</span>
                   <span class="sz">${bytes(r.size)}</span>
@@ -234,7 +234,7 @@ export async function renderDecode(): Promise<PageResult> {
                   <span class="sz">${g.items.length} записей</span>
                   <span class="muted" style="font-size:11px">${open ? "свернуть" : "развернуть"}</span>
                 </div>`;
-                return head + (open ? g.items.map(rowHtml).join("") : "");
+                return head + (open ? g.items.map((it) => rowHtml(it, true)).join("") : "");
               })
               .join("")
           : `<div class="muted">${recs.length ? "Под фильтр ничего не подходит." : "Записей нет."}</div>`;

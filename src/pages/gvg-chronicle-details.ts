@@ -500,9 +500,8 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       esc(pct(c.share)),
     ]),
   );
-  const playerRows = raw.flatMap((d) =>
+  const playerRowsOf = (d: typeof raw[number]) =>
     (d.all_players?.length ? d.all_players : d.top_players ?? []).map((p) => [
-      esc(d.title || d.name),
       esc(String(p.rank)),
       esc(p.nick || `#${p.id}`),
       esc(p.class || "—"),
@@ -514,8 +513,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       esc(exactNum(p.zero)),
       esc(exactNum(p.caps)),
       `<span class="chr-skills-cell">${esc(p.skills || "—")}</span>`,
-    ]),
-  );
+    ]);
   const skillRows = raw.flatMap((d) =>
     (d.skills ?? []).map((s) => [
       esc(d.title || d.name),
@@ -561,25 +559,26 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         "Нет разбивки по кланам.",
       ),
     ),
-    section(
-      "Все игроки по драконам",
-      tbl(
-        [
-          { label: "Дракон" },
-          { label: "Ранг", num: true },
-          { label: "Игрок" },
-          { label: "Класс" },
-          { label: "Клан" },
-          { label: "Урон", num: true },
-          { label: "Доля", num: true },
-          { label: "Записей", num: true },
-          { label: "С уроном", num: true },
-          { label: "Нулевых", num: true },
-          { label: "Потолок", num: true },
-          { label: "Навыки" },
-        ],
-        playerRows,
-        "Нет игроков по драконам.",
+    ...raw.map((d) =>
+      section(
+        `Все игроки · ${d.title || d.name}`,
+        tbl(
+          [
+            { label: "Ранг", num: true },
+            { label: "Игрок" },
+            { label: "Класс" },
+            { label: "Клан" },
+            { label: "Урон", num: true },
+            { label: "Доля", num: true },
+            { label: "Записей", num: true },
+            { label: "С уроном", num: true },
+            { label: "Нулевых", num: true },
+            { label: "Потолок", num: true },
+            { label: "Навыки" },
+          ],
+          playerRowsOf(d),
+          "Нет игроков по этому дракону.",
+        ),
       ),
     ),
     section(

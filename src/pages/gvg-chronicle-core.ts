@@ -355,19 +355,14 @@ export function buildChronicleRhythm(
     deaths: 0,
   }));
   const rows = data.journal?.rows ?? [];
-  let maxJournalT = 0;
-  for (const row of rows) {
-    for (const b of row.buckets ?? []) {
-      if (Number.isFinite(b.t) && b.t > maxJournalT) maxJournalT = b.t;
-    }
-    if (Number.isFinite(row.last) && row.last > maxJournalT) maxJournalT = row.last;
-  }
-  if (maxJournalT <= 0) maxJournalT = 1;
 
   for (const row of rows) {
     const group = journalKindGroup(row.kind);
     for (const b of row.buckets ?? []) {
-      const idx = Math.min(n - 1, Math.max(0, Math.round((b.t / maxJournalT) * (n - 1))));
+      // Время журнала абсолютное: раскладываем по всему диапазону боя,
+      // а не по максимуму журнала (иначе всё сжимается в правый край).
+      const u = Math.min(1, Math.max(0, (b.t - range.t0) / range.duration));
+      const idx = Math.min(n - 1, Math.max(0, Math.round(u * (n - 1))));
       const value = group === "utility" ? b.hits : b.amount || b.hits;
       if (group === "damage") points[idx].damage += value;
       else if (group === "heal") points[idx].heal += value;

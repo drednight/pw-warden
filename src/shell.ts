@@ -86,7 +86,7 @@ function findNav(id: string): NavItem {
 
 function currentRoute(): string {
   const hash = location.hash.replace(/^#\/?/, "");
-  return hash || "summary";
+  return hash || "overview";
 }
 
 export function renderShell(root: HTMLElement): void {

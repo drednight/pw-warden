@@ -4960,9 +4960,11 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
                 if !recorders.iter().any(|r| r == "моя") {
                     recorders.push("моя".to_string());
                 }
-            } else if let Some(nick) = path_names.get(p).and_then(|n| recorder_nick(n)) {
-                if !recorders.contains(&nick) {
-                    recorders.push(nick);
+            } else if let Some(n) = path_names.get(p) {
+                for nick in recorder_nicks(n) {
+                    if !recorders.contains(&nick) {
+                        recorders.push(nick);
+                    }
                 }
             }
         }
@@ -4991,16 +4993,18 @@ pub fn event_list(db: &Db) -> Result<Vec<GvgEventRef>, String> {
     Ok(out)
 }
 
-/// Ник из имени папки записи: `13-12-2026 20-45 мешок` → `мешок`.
-fn recorder_nick(name: &str) -> Option<String> {
+/// Ники из имени папки записи: `13-12-2026 20-45 мешок` → `мешок`.
+///
+/// Объединённые папки вида `13.12.2026 21_56 (13-12-2026 21-56 Дреднайт +
+/// 13-12-2026 21-52 мeшок + ...)` разбираются по частям.
+fn recorder_nicks(name: &str) -> Vec<String> {
     let looks_date = |w: &str| {
-        let t = w.trim_matches(|c: char| c == '(' || c == ')');
-        t.chars().any(|c| c == '-' || c == '.')
-            && t.chars()
+        w.chars().any(|c| c == '-' || c == '.')
+            && w.chars()
                 .all(|c| c.is_ascii_digit() || c == '-' || c == '.' || c == '_')
     };
     let looks_time = |w: &str| {
-        let mut it = w.split(|c| c == '-' || c == ':');
+        let mut it = w.split(|c| c == '-' || c == ':' || c == '_');
         matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None)
             if !a.is_empty()
                 && a.len() <= 2
@@ -5014,16 +5018,19 @@ fn recorder_nick(name: &str) -> Option<String> {
             "гвг" | "объединенный" | "объединённый" | "merged" | "combined" | "запись" | "моя" | "my" | "all" | "все"
         )
     };
-    let kept: Vec<&str> = name
-        .split_whitespace()
-        .filter(|w| !looks_date(w) && !looks_time(w) && !skip(w))
-        .collect();
-    let nick = kept.join(" ").trim().to_string();
-    if nick.is_empty() {
-        None
-    } else {
-        Some(nick)
+    let mut out: Vec<String> = Vec::new();
+    let cleaned = name.replace(['(', ')'], " ");
+    for part in cleaned.split('+') {
+        let kept: Vec<&str> = part
+            .split_whitespace()
+            .filter(|w| !looks_date(w) && !looks_time(w) && !skip(w))
+            .collect();
+        let nick = kept.join(" ").trim().to_string();
+        if !nick.is_empty() && !out.contains(&nick) {
+            out.push(nick);
+        }
     }
+    out
 }
 
 /// Выгрузка истории ГВГ: по дракону и клану.
@@ -7066,7 +7073,25 @@ struct GvgSessionRow {
     started: i64,
 }
 
+fn prune_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<String>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 fn prune_covered_sessions(db: &Db, sessions: &[String]) -> Vec<String> {
+    // Десятки вызовов за один разбор (отчёт, игроки, лечение, журнал, карта)
+    // не должны по десять раз пересчитывать одни и те же потоки позиций.
+    let mut sorted = sessions.to_vec();
+    sorted.sort();
+    let key = sorted.join("|");
+    if let Ok(cache) = prune_cache().lock() {
+        if let Some((at, value)) = cache.get(&key) {
+            if at.elapsed() < std::time::Duration::from_secs(120) {
+                return value.clone();
+            }
+        }
+    }
     let conn = db.connection();
     struct Sig {
         path: String,
@@ -7139,10 +7164,17 @@ fn prune_covered_sessions(db: &Db, sessions: &[String]) -> Vec<String> {
             }
         }
     }
-    list.into_iter()
+    let result: Vec<String> = list
+        .into_iter()
         .zip(drop)
         .filter_map(|(s, d)| (!d).then_some(s.path))
-        .collect()
+        .collect();
+    if let Ok(mut cache) = prune_cache().lock() {
+        let ttl = std::time::Duration::from_secs(300);
+        cache.retain(|_, (at, _)| at.elapsed() < ttl);
+        cache.insert(key, (std::time::Instant::now(), result.clone()));
+    }
+    result
 }
 
 fn resolve_gvg_sessions(db: &Db, sessions: &[String]) -> Result<Vec<GvgSessionRow>, String> {
@@ -9615,6 +9647,9 @@ mod tests {
             for sp in &e.spans {
                 assert!(sp.end >= sp.start, "кривое окно {} {}: {}..{}", e.date, sp.window, sp.start, sp.end);
             }
+            if e.sessions_mine.iter().any(|m| *m) {
+                assert!(e.recorders.iter().any(|r| r == "моя"), "мои записи без пометки: {:?}", e.recorders);
+            }
         }
         // Одна папка на день: у 13.12.2026 оба окна в одной записи списка.
         let days: Vec<&str> = events.iter().map(|e| e.date.as_str()).collect();
@@ -9625,14 +9660,17 @@ mod tests {
         if let Some(e13) = events.iter().find(|e| e.date == "13.12.2026") {
             assert!(e13.windows.iter().any(|w| w == "20:00"), "окна: {:?}", e13.windows);
             assert!(e13.windows.iter().any(|w| w == "22:00"), "окна: {:?}", e13.windows);
-            assert!(e13.recorders.iter().any(|r| r == "моя"), "ники: {:?}", e13.recorders);
         }
         // 17.12.2026: драконов нет, но HP строений есть — это тоже ГВГ.
         assert!(events.iter().any(|e| e.date == "17.12.2026"), "нет события 17.12 по HP строений");
         // Ник вытаскивается из имени папки записи.
-        assert_eq!(recorder_nick("13-12-2026 20-45 мешок").as_deref(), Some("мешок"));
-        assert_eq!(recorder_nick("13.12 ГВГ объединенный"), None);
-        assert_eq!(recorder_nick("13-12-2026 21-56 Дреднайт").as_deref(), Some("Дреднайт"));
+        assert_eq!(recorder_nicks("13-12-2026 20-45 мешок"), vec!["мешок"]);
+        assert!(recorder_nicks("13.12 ГВГ объединенный").is_empty());
+        assert_eq!(recorder_nicks("13-12-2026 21-56 Дреднайт"), vec!["Дреднайт"]);
+        assert_eq!(
+            recorder_nicks("13.12.2026 21_56 (13-12-2026 21-56 Дреднайт + 13-12-2026 21-52 мeшок + 13-12-2026 20-45 мeшок)"),
+            vec!["Дреднайт", "мeшок"]
+        );
     }
 
     #[test]
