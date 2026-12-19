@@ -196,6 +196,12 @@ export async function recordingCheck(path: string): Promise<TableData> {
   return invoke<TableData>("recording_check", { path });
 }
 
+/** Удалить исходный pcap записи (расшифровка и таблицы остаются). */
+export async function dropRecordingPcap(path: string): Promise<string> {
+  if (!inTauri()) return "удаление pcap доступно только в приложении PW Warden";
+  return invoke<string>("drop_recording_pcap", { path });
+}
+
 /** Дополнительные папки, которые приложение просматривает вместе с Данные\Записи. */
 export async function recordingDirs(): Promise<string[]> {
   return inTauri() ? invoke<string[]>("recording_dirs") : [];
@@ -363,6 +369,12 @@ export async function dbStats(): Promise<string> {
 export async function dbBackup(): Promise<string> {
   if (!inTauri()) return "бэкап доступен только в приложении PW Warden";
   return invoke<string>("db_backup");
+}
+
+/** Оставить несколько самых свежих бэкапов, старые удалить. */
+export async function dbPruneBackups(keep = 5): Promise<string> {
+  if (!inTauri()) return "очистка бэкапов доступна только в приложении PW Warden";
+  return invoke<string>("db_prune_backups", { keep });
 }
 
 /** Поиск по персонажам и чату во всей базе. */

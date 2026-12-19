@@ -1,5 +1,5 @@
 import type { PageResult } from "../types";
-import { dbBackup, dbStats, importLegacy, settingsGet, settingsSave } from "../api";
+import { dbBackup, dbPruneBackups, dbStats, importLegacy, settingsGet, settingsSave } from "../api";
 
 export function renderSettings(): PageResult {
   return {
@@ -50,6 +50,7 @@ export function renderSettings(): PageResult {
           <button class="btn" id="import-legacy">Импортировать PWtool…</button>
           <button class="btn" id="db-stats">Сводка базы</button>
           <button class="btn" id="db-backup">Снимок базы</button>
+          <button class="btn" id="db-prune-backups" title="Оставить 5 самых свежих снимков базы, остальные удалить">Почистить бэкапы</button>
           <span class="muted" id="legacy-log" style="font-size:12px">ключи и CSV-база, если своих файлов ещё нет</span>
         </div>
       </div></div>
@@ -109,6 +110,15 @@ export function renderSettings(): PageResult {
         show("делаю снимок…");
         try {
           show("снимок: " + (await dbBackup()));
+        } catch (e) {
+          show(String(e));
+        }
+      });
+      root.querySelector("#db-prune-backups")?.addEventListener("click", async () => {
+        if (!confirm("Удалить старые снимки базы?\n\nОстанутся 5 самых свежих. Сама база и записи не затрагиваются.")) return;
+        show("чищу бэкапы…");
+        try {
+          show(await dbPruneBackups(5));
         } catch (e) {
           show(String(e));
         }

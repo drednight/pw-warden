@@ -5825,6 +5825,36 @@ fn db_backup(state: tauri::State<DbState>) -> Result<String, String> {
     db.backup()
 }
 
+/// Оставить `keep` самых свежих бэкапов базы, остальные удалить.
+#[tauri::command]
+fn db_prune_backups(state: tauri::State<DbState>, keep: usize) -> Result<String, String> {
+    let db = state.0.lock().map_err(|e| e.to_string())?;
+    let (removed, freed) = db.prune_backups(keep.max(1))?;
+    Ok(format!(
+        "удалено снимков: {removed}, освобождено {:.1} МБ",
+        freed as f64 / 1_000_000.0
+    ))
+}
+
+/// Удалить исходный pcap записи, оставив расшифровку и таблицы.
+#[tauri::command]
+fn drop_recording_pcap(path: String) -> Result<String, String> {
+    let dir = PathBuf::from(&path);
+    if !recording_roots().iter().any(|r| dir.starts_with(r)) {
+        return Err("запись вне папок записей".into());
+    }
+    let Some(pcap) = pcap_in(&dir) else {
+        return Err("в записи нет pcap".into());
+    };
+    let size = std::fs::metadata(&pcap).map(|m| m.len()).unwrap_or(0);
+    std::fs::remove_file(&pcap).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "удалён {} ({:.1} МБ)",
+        pcap.file_name().unwrap_or_default().to_string_lossy(),
+        size as f64 / 1_000_000.0
+    ))
+}
+
 /// Дописать строки `conn=...` в keys.txt, не дублируя соединения.
 fn merge_key_lines(dst: &Path, lines: impl IntoIterator<Item = String>) -> Result<usize, String> {
     let mut text = std::fs::read_to_string(dst).unwrap_or_default();
@@ -6198,7 +6228,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs, db_prune_backups, drop_recording_pcap,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,

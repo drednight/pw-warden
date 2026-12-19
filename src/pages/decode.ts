@@ -1,5 +1,5 @@
 /** «Расшифровка»: все записи, сторонние файлы и ключи, восстановление ключа. */
-import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc, mskTime, weekLabel, weekStartOf } from "../util";
 import { groupRecordingsByDay } from "./rec-groups";
@@ -105,6 +105,7 @@ export async function renderDecode(): Promise<PageResult> {
                   <span class="sz">${bytes(r.size)}</span>
                   <span class="${r.excluded ? "warn-text" : r.decoded ? "ok-text" : "warn-text"}" style="font-size:11px">${r.excluded ? "не в базе" : r.decoded ? "расшифровано" : "исходная"}</span>
                   ${r.pcap ? `<button class="btn sm" data-decode="${i}">расшифровать</button>` : ""}
+                  ${r.pcap ? `<button class="btn sm" data-droppcap="${i}" title="Удалить исходный pcap, оставив расшифровку и таблицы">pcap −</button>` : ""}
                   <button class="btn sm" data-open="${i}" title="Открыть папку записи">папка</button>
                   <button class="btn sm danger" data-del="${i}">удалить</button>
                 </div>`;
@@ -155,6 +156,21 @@ export async function renderDecode(): Promise<PageResult> {
             const r = recs[Number(b.dataset.open)];
             if (!r) return;
             void openFolder(r.path).catch((e) => log(String(e)));
+          };
+        });
+        listEl.querySelectorAll<HTMLElement>("[data-droppcap]").forEach((b) => {
+          b.onclick = async () => {
+            const i = Number(b.dataset.droppcap);
+            const r = recs[i];
+            if (!r) return;
+            if (!confirm(`Удалить pcap записи «${r.name}»?\n\nРасшифровка и таблицы останутся, но заново расшифровать запись будет нельзя.`)) return;
+            try {
+              log(await dropRecordingPcap(r.path));
+              recs.splice(0, recs.length, ...(await recordings(true)));
+              drawRecs();
+            } catch (e) {
+              log(String(e));
+            }
           };
         });
         listEl.querySelectorAll<HTMLInputElement>("[data-pick-rec]").forEach((cb) => {

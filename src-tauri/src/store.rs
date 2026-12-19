@@ -17,7 +17,10 @@ use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 pub const SCHEMA_VERSION: i64 = 18;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
-const KEEP_AUTO_BACKUPS: usize = 20;
+const KEEP_AUTO_BACKUPS: usize = 5;
+/// Потолок места под автоматические бэкапы: старые удаляются, даже если
+/// их меньше KEEP_AUTO_BACKUPS (база растёт, и 5 копий могут весить много).
+const AUTO_BACKUPS_MAX_BYTES: u64 = 1_200_000_000;
 
 pub struct Db {
     conn: Connection,
@@ -3450,10 +3453,57 @@ impl Db {
                 .map(|t| (t, p.clone()))
         });
         let excess = autos.len().saturating_sub(KEEP_AUTO_BACKUPS);
-        for old in autos.into_iter().take(excess) {
+        for old in autos.drain(..excess).collect::<Vec<_>>() {
             let _ = std::fs::remove_file(old);
         }
+        // Ограничиваем суммарный размер: свежие оставляем, старые убираем.
+        let mut sizes: Vec<(PathBuf, u64)> = autos
+            .into_iter()
+            .filter_map(|p| {
+                let sz = std::fs::metadata(&p).map(|m| m.len()).ok()?;
+                Some((p, sz))
+            })
+            .collect();
+        let mut total: u64 = sizes.iter().map(|(_, sz)| *sz).sum();
+        for (p, sz) in sizes.drain(..) {
+            if total <= AUTO_BACKUPS_MAX_BYTES {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(sz);
+            }
+        }
         Ok(path)
+    }
+
+    /// Оставить `keep` самых свежих бэкапов базы, остальные удалить.
+    /// Возвращает (сколько удалено, сколько байт освобождено).
+    pub fn prune_backups(&self, keep: usize) -> Result<(usize, u64), String> {
+        let dir = crate::paths::backups_dir();
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Ok((0, 0));
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf, u64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() || p.extension().map(|x| x != "db").unwrap_or(true) {
+                    return None;
+                }
+                let meta = std::fs::metadata(&p).ok()?;
+                Some((meta.modified().ok()?, p, meta.len()))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        for (_, p, sz) in files.into_iter().skip(keep) {
+            if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+                freed += sz;
+            }
+        }
+        Ok((removed, freed))
     }
 
     fn backup_with_prefix(&self, prefix: &str) -> Result<String, String> {
