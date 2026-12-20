@@ -330,6 +330,45 @@ function renderBeats(ctx: ChronicleDrillContext): string {
 function renderPlayers(ctx: ChronicleDrillContext): string {
   const players = ctx.data.players.players.slice().sort((a, b) => b.damage_out - a.damage_out || b.heal_out - a.heal_out);
   const totalDmg = players.reduce((n, p) => n + (p.damage_out || 0), 0) || 1;
+  // Распределение по классам и кланам: урон, лечение, убийства и смерти.
+  const agg = (key: (p: (typeof players)[number]) => string) => {
+    const m = new Map<string, { dmg: number; heal: number; kills: number; deaths: number; n: number }>();
+    for (const p of players) {
+      const k = key(p) || "неизвестно";
+      const e = m.get(k) ?? { dmg: 0, heal: 0, kills: 0, deaths: 0, n: 0 };
+      e.dmg += p.damage_out || 0;
+      e.heal += p.heal_out || 0;
+      e.kills += p.kills || 0;
+      e.deaths += p.deaths || 0;
+      e.n += 1;
+      m.set(k, e);
+    }
+    return [...m.entries()].sort((a, b) => b[1].dmg - a[1].dmg);
+  };
+  const aggTable = (title: string, key: (p: (typeof players)[number]) => string) =>
+    section(
+      title,
+      tbl(
+        [
+          { label: "Группа" },
+          { label: "Игроков", num: true },
+          { label: "Урон", num: true },
+          { label: "Доля", num: true },
+          { label: "Лечение", num: true },
+          { label: "Убил / умер", num: true },
+        ],
+        agg(key).map(([k, e]) => [
+          esc(k),
+          esc(String(e.n)),
+          esc(exactNum(e.dmg)),
+          esc(pct((100 * e.dmg) / totalDmg)),
+          esc(exactNum(e.heal)),
+          esc(`${e.kills} / ${e.deaths}`),
+        ]),
+      ),
+    );
+  const byClass = aggTable("Урон по классам", (p) => p.class || "");
+  const byClan = aggTable("Урон по кланам", (p) => p.guild || "");
   const rows = players.map((p, i) => {
     const color = clanColor(p.guild || "");
     return [
@@ -374,7 +413,7 @@ function renderPlayers(ctx: ChronicleDrillContext): string {
       "В выбранном событии нет игроков.",
     ),
     `${players.length} игроков`,
-  );
+  ) + byClass + byClan;
 }
 
 function renderClans(ctx: ChronicleDrillContext): string {
