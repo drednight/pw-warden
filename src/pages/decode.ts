@@ -409,9 +409,9 @@ export async function renderDecode(): Promise<PageResult> {
           const dir = await mergePcaps(paths, undefined, name);
           log("объединённая запись: " + dir);
           log(await decodePcap(`${dir}\\запись.pcap`, dir));
-          // Источники больше не выбираются в разборах: они уезжают в
-          // `_Объединённые`, а база пересобирается без двойного счёта.
-          log("переношу источники в архив…");
+          // Источники больше не выбираются в разборах: их pcap уезжает
+          // в `_pcap\<дата>`, а старые разборы удаляются.
+          log("убираю источники: pcap в архив по датам…");
           log(await archiveMergedSources(sources.map((r) => r.path), dir));
           selected.clear();
           recs.splice(0, recs.length, ...(await recordings(true)));

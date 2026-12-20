@@ -4415,19 +4415,19 @@ fn merge_pcaps(
     Ok(dir.display().to_string())
 }
 
-/// Архив исходных записей, из которых собраны объединённые.
+/// Отдельный архив исходных pcap: `Записи\_pcap\<ГГГГ-ММ-ДД>\<имя>.pcap`.
 ///
-/// Лежит вне корней записей, поэтому в списки разборов не попадает.
-fn merged_archive_root() -> PathBuf {
-    data_root().join("Записи").join("_Объединённые")
+/// Начинается с `_`, поэтому в списки разборов не попадает. Pcap лежат
+/// по датам и с понятными именами, а тяжёлые таблицы источников удаляются.
+fn pcap_archive_root() -> PathBuf {
+    data_root().join("Записи").join("_pcap")
 }
 
-/// Убрать исходные записи в архив после объединения.
+/// Разложить pcap источников по датам и убрать их старые разборы.
 ///
-/// Объединённая запись остаётся на месте, а её источники переезжают в
-/// `Записи\_Объединённые\<имя объединённой>`. Папка начинается с `_` и не
-/// входит в корни записей, поэтому разборы её не показывают. Сессии
-/// источников убираются из базы, чтобы не считать их дважды.
+/// Объединённая запись остаётся на месте, а её источники чистятся:
+/// pcap переносится в `_pcap\<дата>\<имя>.pcap`, остальные файлы
+/// (таблицы, расшифровка, чат) удаляются, сессии убираются из базы.
 #[tauri::command]
 fn archive_merged_sources(
     state: tauri::State<DbState>,
@@ -4439,17 +4439,12 @@ fn archive_merged_sources(
     }
     let roots = recording_roots();
     let merged_dir = PathBuf::from(&merged);
-    let merged_name = merged_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "объединённая".to_string());
-    let root = merged_archive_root();
+    let root = pcap_archive_root();
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let archive = unique_dir(&root, &safe_folder_name(&merged_name));
-    std::fs::create_dir_all(&archive).map_err(|e| e.to_string())?;
     let mut moved = 0usize;
     let mut moved_paths = Vec::new();
     let mut skipped = Vec::new();
+    let mut pcap_dirs: BTreeSet<String> = BTreeSet::new();
     for source in &sources {
         let dir = PathBuf::from(source);
         if !dir.is_dir() {
@@ -4467,30 +4462,37 @@ fn archive_merged_sources(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "запись".to_string());
-        let dst = unique_dir(&archive, &name);
-        match std::fs::rename(&dir, &dst) {
-            Ok(()) => {
-                moved += 1;
-                moved_paths.push(source.clone());
+        // Сначала pcap в архив по дате, только потом удаляем разбор.
+        if let Some(pcap) = pcap_in(&dir) {
+            let day = day_dir(&root, &name, path_epoch(&pcap).or_else(|| path_epoch(&dir)));
+            let dst = unique_dir(&day, &format!("{}.pcap", safe_folder_name(&name)));
+            match std::fs::rename(&pcap, &dst) {
+                Ok(()) => {}
+                Err(_) => {
+                    std::fs::copy(&pcap, &dst)
+                        .map_err(|e| format!("не удалось скопировать {}: {e}", pcap.display()))?;
+                    std::fs::remove_file(&pcap)
+                        .map_err(|e| format!("скопировано, но не удалён {}: {e}", pcap.display()))?;
+                }
             }
-            Err(_) => {
-                // Другой диск: копируем и только потом удаляем исходник.
-                copy_dir_all(&dir, &dst)?;
-                std::fs::remove_dir_all(&dir)
-                    .map_err(|e| format!("скопировано, но не удалён {}: {e}", dir.display()))?;
-                moved += 1;
-                moved_paths.push(source.clone());
-            }
+            pcap_dirs.insert(day.display().to_string());
         }
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("не удалось удалить старый разбор {}: {e}", dir.display()))?;
+        moved += 1;
+        moved_paths.push(source.clone());
     }
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     let removed = db.remove_sessions(&moved_paths)?;
     let stats = db.ensure_synced()?;
     let mut msg = format!(
-        "в архив перенесено: {moved} → {}\nиз базы убрано сессий: {removed}; осталось записей: {}",
-        archive.display(),
+        "источников убрано: {moved}; pcap разложены по датам в {}\nиз базы убрано сессий: {removed}; осталось записей: {}",
+        root.display(),
         stats.sessions
     );
+    for d in &pcap_dirs {
+        msg.push_str(&format!("\n  {}", d));
+    }
     if !skipped.is_empty() {
         msg.push_str("\nпропущено:\n");
         msg.push_str(&skipped.join("\n"));

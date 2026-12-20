@@ -1508,6 +1508,25 @@ ${body}
           });
       };
 
+      /// PDF одной вкладки без открытия окна: рендерим её в модальное тело
+      /// и сразу выгружаем, затем возвращаем прежнее состояние.
+      const exportDrillPdf = (kind: ChronicleDrillKind) => {
+        if (!state.data) return;
+        const run = () => {
+          const prev = state.modalKind;
+          state.modalKind = kind;
+          renderModal();
+          exportModalPdf();
+          state.modalKind = prev;
+          if (prev) renderModal();
+        };
+        if (kind === "structures" && !state.structures) {
+          void ensureStructures().then(run);
+        } else {
+          run();
+        }
+      };
+
       const openModal = (kind: ChronicleDrillKind) => {
         if (!state.data) return;
         state.modalKind = kind;
@@ -1649,7 +1668,24 @@ ${body}
       };
 
       // Детализация: кнопки-таблицы в панелях и модальное окно.
+      // У каждой вкладки детализации рядом с чипом появляется выгрузка PDF.
+      root.querySelectorAll<HTMLElement>(".chr-drillbar [data-chr-open]").forEach((chip) => {
+        const kind = chip.dataset.chrOpen ?? "";
+        if (!kind) return;
+        const pdf = document.createElement("button");
+        pdf.className = "chr-drill-chip";
+        pdf.dataset.chrPdf = kind;
+        pdf.title = "Скачать эту вкладку в PDF";
+        pdf.textContent = "PDF";
+        chip.after(pdf);
+      });
       root.addEventListener("click", (e) => {
+        const pdfBtn = (e.target as HTMLElement).closest<HTMLElement>("[data-chr-pdf]");
+        if (pdfBtn && state.data) {
+          e.preventDefault();
+          exportDrillPdf(pdfBtn.dataset.chrPdf as ChronicleDrillKind);
+          return;
+        }
         const opener = (e.target as HTMLElement).closest<HTMLElement>("[data-chr-open]");
         if (!opener || !state.data) return;
         e.preventDefault();
