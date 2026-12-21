@@ -633,15 +633,11 @@ function renderDragons(ctx: ChronicleDrillContext): string {
     (d.gods ?? []).map((g) => [esc(d.title || d.name), esc(g.clan), esc(String(g.players))]),
   );
   // Подробности дракона: павшие/в контроле и массовые навыки.
-  const spanText = (sec: number): string => {
-    const s = Math.max(0, Math.round(sec));
-    return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s} с`;
-  };
-  const dragonTime = (x: { before?: number | null; at?: number | null; control_at?: number | null }): string => {
-    if (x.before != null) return `−${spanText(x.before)} до дракона`;
-    if (x.at != null) return `+${spanText(x.at)} дракона`;
-    if (x.control_at != null) return `контроль +${spanText(x.control_at)}`;
-    return "—";
+  // Ноль — первый удар по дракону; точность до миллисекунд.
+  const dragonTime = (t?: number | null): string => {
+    if (t == null) return "—";
+    const sign = t < 0 ? "-" : "+";
+    return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
   };
   const playerCell = (id: number, nick: string): string =>
     `<button class="chr-link" data-chr-pick-player="${id}" title="Открыть досье игрока">${esc(nick || `#${id}`)}</button>`;
@@ -665,17 +661,13 @@ function renderDragons(ctx: ChronicleDrillContext): string {
     const casualties = d.casualties ?? [];
     if (casualties.length) {
       const rows = casualties.map((x) => [
-        esc(dragonTime(x)),
+        esc(dragonTime(x.t)),
         playerCell(x.id, x.nick),
         sideCell(x.clan, x.class),
         esc([x.killer_nick, x.killer_class, x.killer_clan].filter(Boolean).join(" · ") || "—"),
         esc(exactNum(x.damage)),
         esc(exactNum(x.hits)),
-        esc(
-          [x.control, x.control_span != null ? spanText(x.control_span) : ""]
-            .filter(Boolean)
-            .join(" · ") || "—",
-        ),
+        esc(x.control || "—"),
       ]);
       out.push(
         fold(
@@ -699,6 +691,39 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         ),
       );
     }
+    const controls = d.controls ?? [];
+    if (controls.length) {
+      const rows = controls.map((c) => [
+        playerCell(c.source, c.source_nick),
+        playerCell(c.target, c.target_nick),
+        `${skillIconHtml(c.skill)}${esc(c.skill_name || `#${c.skill}`)}`,
+        esc(c.control || "—"),
+        esc(dragonTime(c.from)),
+        esc(dragonTime(c.to)),
+        esc(c.duration.toFixed(3)),
+      ]);
+      out.push(
+        fold(
+          `Контроль · ${d.title || d.name}`,
+          "конец контроля — смерть, следующее действие цели или конец боя",
+          controls.length,
+          tbl(
+            [
+              { label: "От" },
+              { label: "По" },
+              { label: "Навык" },
+              { label: "Контроль" },
+              { label: "С", num: true },
+              { label: "До", num: true },
+              { label: "Длит.", num: true },
+            ],
+            rows,
+            "Нет контроля.",
+          ),
+          true,
+        ),
+      );
+    }
     const mass = (d.mass ?? []).filter(
       (x) =>
         (!filter.dragonOnly || x.on_dragon) &&
@@ -714,7 +739,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         esc(exactNum(x.burst)),
         esc(x.on_dragon ? "да" : "нет"),
         esc(x.source || "—"),
-        esc(`+${spanText(x.at)}`),
+        esc(dragonTime(x.at)),
         esc(x.deadly ? "Смертельная связь" : "—"),
       ]);
       out.push(

@@ -114,19 +114,17 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
 
   // Подробности драконов: павшие/в контроле и массовые навыки.
   const rawDragons = (data.report?.events ?? []).flatMap((e) => e.dragons ?? []);
-  const detailDragons = rawDragons.filter((d) => d.casualties?.length || d.mass?.length);
+  const detailDragons = rawDragons.filter(
+    (d) => d.casualties?.length || d.controls?.length || d.mass?.length,
+  );
   if (detailDragons.length) {
     out.push("## Дракон подробно");
     out.push("");
-    const spanText = (sec: number): string => {
-      const s = Math.max(0, Math.round(sec));
-      return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s} с`;
-    };
-    const timeLabel = (x: { before?: number | null; at?: number | null; control_at?: number | null }): string => {
-      if (x.before != null) return `−${spanText(x.before)} до дракона`;
-      if (x.at != null) return `+${spanText(x.at)} дракона`;
-      if (x.control_at != null) return `контроль +${spanText(x.control_at)}`;
-      return "—";
+    // Ноль — первый удар по дракону; точность до миллисекунд.
+    const timeLabel = (t?: number | null): string => {
+      if (t == null) return "—";
+      const sign = t < 0 ? "-" : "+";
+      return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
     };
     for (const d of detailDragons) {
       out.push(`### ${d.title || d.name}`);
@@ -136,15 +134,33 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
         out.push("");
         out.push(
           mdTable(
-            ["Время", "Игрок", "Класс · клан", "Убийца", "Урон по дракону", "Контроль", "Длит. контроля"],
+            ["Время", "Игрок", "Класс · клан", "Убийца", "Урон по дракону", "Контроль"],
             d.casualties.map((x) => [
-              timeLabel(x),
+              timeLabel(x.t),
               x.nick || `#${x.id}`,
               [x.class, x.clan].filter(Boolean).join(" · "),
               x.killer_nick,
               exactNum(x.damage),
               x.control,
-              x.control_span != null ? spanText(x.control_span) : "",
+            ]),
+          ),
+        );
+        out.push("");
+      }
+      if (d.controls?.length) {
+        out.push("#### Контроль");
+        out.push("");
+        out.push(
+          mdTable(
+            ["От", "По", "Навык", "Контроль", "С", "До", "Длит."],
+            d.controls.map((c) => [
+              c.source_nick || `#${c.source}`,
+              c.target_nick || `#${c.target}`,
+              c.skill_name || `#${c.skill}`,
+              c.control,
+              timeLabel(c.from),
+              timeLabel(c.to),
+              c.duration.toFixed(3),
             ]),
           ),
         );
@@ -164,7 +180,7 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
               x.burst,
               x.on_dragon ? "да" : "нет",
               x.source,
-              `+${spanText(x.at)}`,
+              timeLabel(x.at),
               x.deadly ? "Смертельная связь" : "—",
             ]),
           ),

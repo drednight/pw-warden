@@ -88,10 +88,8 @@ pub struct GvgDragonCasualty {
     pub nick: String,
     pub class: String,
     pub clan: String,
-    /// Секунды до появления дракона, если умер раньше (положительное число).
-    pub before: Option<f64>,
-    /// Секунда дракона, на которой умер (если смерть внутри боя).
-    pub at: Option<f64>,
+    /// Точные секунды от первого удара по дракону: минус — до боя.
+    pub t: Option<f64>,
     /// Время смерти по МСК.
     pub time_text: String,
     pub killer: u32,
@@ -103,13 +101,30 @@ pub struct GvgDragonCasualty {
     pub hits: usize,
     /// Был под контролем во время дракона.
     pub controlled: bool,
-    /// Секунда дракона, когда наложен контроль.
-    pub control_at: Option<f64>,
-    /// Сколько секунд длился контроль: до смерти, следующего действия
-    /// или конца боя (точного снятия статуса в трафике нет).
-    pub control_span: Option<f64>,
     /// Навыки контроля через запятую.
     pub control: String,
+}
+
+/// Один контроль: кто, по кому, каким навыком и когда (время дракона).
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgDragonControl {
+    pub source: u32,
+    pub source_nick: String,
+    pub source_class: String,
+    pub source_clan: String,
+    pub target: u32,
+    pub target_nick: String,
+    pub target_class: String,
+    pub target_clan: String,
+    pub skill: u32,
+    pub skill_name: String,
+    /// Название контроля по навыку: флаги `139` не расшифрованы.
+    pub control: String,
+    /// Начало от первого удара (может быть меньше нуля).
+    pub from: f64,
+    /// Конец: смерть, следующее действие цели или конец боя.
+    pub to: f64,
+    pub duration: f64,
 }
 
 /// Массовый навык (или «Смертельная связь») во время дракона.
@@ -171,7 +186,9 @@ pub struct GvgDragon {
     pub all_players: Vec<GvgPlayer>,
     /// Подробно: кто не смог бить дракона (умер рядом или был в контроле).
     pub casualties: Vec<GvgDragonCasualty>,
-    /// Подробно: массовые навыки во время дракона.
+    /// Подробно: контроль по парам «кто → кого».
+    pub controls: Vec<GvgDragonControl>,
+    /// Подробно: массовые навыки во время боя с драконом.
     pub mass: Vec<GvgDragonMass>,
     /// Накопленный урон по 0.25 с: (Eternals, остальные). Только для PDF.
     #[serde(skip)]
@@ -3033,11 +3050,8 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
         .map(|c| {
             let mut c = c.clone();
             if shift != 0.0 {
-                if let Some(v) = c.at.as_mut() {
-                    *v = (*v + shift).max(0.0);
-                }
-                if let Some(v) = c.control_at.as_mut() {
-                    *v = (*v + shift).max(0.0);
+                if let Some(v) = c.t.as_mut() {
+                    *v += shift;
                 }
             }
             c
@@ -3052,30 +3066,16 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
                 e.controlled |= c.controlled;
                 if e.control.is_empty() {
                     e.control = c.control.clone();
-                    e.control_at = c.control_at;
-                    e.control_span = c.control_span;
                 }
-                let better = match (e.at, c.at, e.before, c.before) {
-                    (None, Some(_), _, _) => true,
-                    (Some(a), Some(b), _, _) => b < a,
-                    (None, None, Some(a), Some(b)) => b < a,
-                    _ => false,
-                };
-                if better {
-                    let (damage, ctrl, ctrl_at, ctrl_span, controlled) = (
-                        e.damage,
-                        e.control.clone(),
-                        e.control_at,
-                        e.control_span,
-                        e.controlled,
-                    );
+                if casualty_rank(c.t) < casualty_rank(e.t) {
+                    let (damage, hits, control, controlled) =
+                        (e.damage, e.hits, e.control.clone(), e.controlled);
                     *e = c.clone();
                     e.damage = e.damage.max(damage);
+                    e.hits = e.hits.max(hits);
                     e.controlled |= controlled;
                     if e.control.is_empty() {
-                        e.control = ctrl;
-                        e.control_at = ctrl_at;
-                        e.control_span = ctrl_span;
+                        e.control = control;
                     }
                 }
             }
@@ -3086,18 +3086,35 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
     }
     dst.casualties = fallen.into_values().collect();
     dst.casualties.sort_by(|a, b| {
-        let key = |c: &GvgDragonCasualty| {
-            c.before
-                .map(|v| -v)
-                .or(c.at)
-                .or(c.control_at)
-                .unwrap_or(f64::INFINITY)
-        };
-        key(a)
-            .partial_cmp(&key(b))
+        a.t.unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.nick.cmp(&b.nick))
     });
+
+    // Контроль: та же пара из двух записей не двоится.
+    let mut control_rows: Vec<GvgDragonControl> = dst.controls.clone();
+    for c in &src.controls {
+        let mut c = c.clone();
+        if shift != 0.0 {
+            c.from += shift;
+            c.to += shift;
+        }
+        if let Some(e) = control_rows.iter_mut().find(|e| {
+            e.source == c.source
+                && e.target == c.target
+                && e.skill == c.skill
+                && (e.from - c.from).abs() <= 2.0
+        }) {
+            e.from = e.from.min(c.from);
+            e.to = e.to.max(c.to);
+            e.duration = (e.to - e.from).max(0.0);
+        } else {
+            control_rows.push(c);
+        }
+    }
+    control_rows.sort_by(|a, b| a.from.partial_cmp(&b.from).unwrap_or(std::cmp::Ordering::Equal));
+    dst.controls = control_rows;
 
     let src_mass: Vec<GvgDragonMass> = src
         .mass
@@ -4524,17 +4541,28 @@ fn control_name(skill: u32, skill_names: &HashMap<u32, String>) -> String {
         .unwrap_or_else(|| format!("навык {skill}"))
 }
 
-/// Подробности одного дракона: павшие/в контроле и массовые навыки.
+/// Порядок выбора строки павшего: смерть в бою важнее смерти до дракона,
+/// из двух смертей до дракона ближе к нему, из двух в бою — раньше.
+fn casualty_rank(t: Option<f64>) -> (u8, f64) {
+    match t {
+        Some(v) if v >= 0.0 => (0, v),
+        Some(v) => (1, -v),
+        None => (2, f64::INFINITY),
+    }
+}
+
+/// Подробности одного дракона: павшие/в контроле, контроль по парам и
+/// массовые навыки.
 ///
-/// Дракон закрывается последним ударом (`end`): события после него уже
-/// относятся к следующему дракону. Время считается от появления (`t0`),
-/// если оно есть в чате, иначе от первого удара.
+/// Ноль времени — первый удар по дракону (`first`): до боя время
+/// отрицательное. Дракон закрывается последним ударом (`end`), массовые
+/// навыки считаются только в окне `[first, end]`.
 #[allow(clippy::too_many_arguments)]
 fn dragon_extras(
     conn: &rusqlite::Connection,
     sid: i64,
     mob: u32,
-    t0: f64,
+    first: f64,
     end: f64,
     // Начало окна «за 25 с до дракона»: не раньше конца предыдущего дракона.
     pre_start: f64,
@@ -4549,7 +4577,7 @@ fn dragon_extras(
     deadly_ids: &HashSet<u32>,
     self_by_stream: &HashMap<i64, u32>,
     recorder: Option<u32>,
-) -> (Vec<GvgDragonCasualty>, Vec<GvgDragonMass>) {
+) -> (Vec<GvgDragonCasualty>, Vec<GvgDragonControl>, Vec<GvgDragonMass>) {
     let side = |id: u32| -> bool {
         matches!(
             clan_map.get(&id).map(String::as_str),
@@ -4583,62 +4611,52 @@ fn dragon_extras(
             .fold((0u64, 0usize), |(d, n), h| (d + h.damage, n + 1))
     };
 
-    // Контроль: применения известных контроль-навыков на игрока.
-    let mut control: BTreeMap<u32, Vec<(f64, String)>> = BTreeMap::new();
+    // Смерти с жертвой: BE_KILLED без ID привязывается к своему персонажу потока.
+    let resolved: Vec<RawDeath> = deaths
+        .iter()
+        .filter_map(|d| {
+            let victim = if d.victim == 0 {
+                self_by_stream.get(&d.stream).copied().or(recorder)?
+            } else {
+                d.victim
+            };
+            (victim != 0).then_some(RawDeath { victim, ..*d })
+        })
+        .collect();
+
+    // Контроль: только чужой, известными контроль-навыками.
+    let mut control: Vec<(f64, u32, u32, u32)> = Vec::new();
     for e in effects {
-        // Контроль — только чужой: «Проклятие небес»/«Затмение» на себе
-        // это пассивный щит или бафф, а не контроль.
-        if e.time < t0
+        // «Проклятие небес»/«Затмение» на себе — пассивный щит или бафф.
+        if e.time < pre_start
             || e.time > end
             || !HARD_CC_SKILLS.contains(&e.skill)
             || e.source == e.target
         {
             continue;
         }
-        if e.target == 0 || is_nonplayer(e.target) || !side(e.target) {
+        if e.target == 0 || is_nonplayer(e.target) || !side(e.target) || !side(e.source) {
             continue;
         }
-        control
-            .entry(e.target)
-            .or_default()
-            .push((e.time, control_name(e.skill, skill_names)));
+        control.push((e.time, e.source, e.target, e.skill));
     }
-    let names_of = |events: &[(f64, String)]| -> String {
+    let control_names = |victim: u32, until: f64| -> String {
         let mut names = BTreeSet::new();
-        for (_, n) in events {
-            names.insert(n.clone());
+        for (t, _, target, skill) in &control {
+            if *target == victim && *t <= until {
+                names.insert(control_name(*skill, skill_names));
+            }
         }
         names.into_iter().collect::<Vec<_>>().join(", ")
-    };
-    // Конец контроля: смерть, следующее действие игрока или конец боя.
-    // Точного снятия статуса в трафике нет, это верхняя оценка.
-    let control_end = |id: u32, from: f64, death: Option<f64>| -> f64 {
-        let action = session_hits
-            .iter()
-            .filter(|h| h.attacker == id)
-            .filter_map(|h| h.time.filter(|t| *t > from))
-            .fold(f64::INFINITY, f64::min);
-        death.unwrap_or(f64::INFINITY).min(action).min(end)
     };
 
     // Позиции жертв, дракона и записывающего.
     let mut ids: BTreeSet<u32> = BTreeSet::new();
     ids.insert(mob);
     ids.insert(mob & 0x7FFF_FFFF);
-    for d in deaths {
+    for d in &resolved {
         if d.time >= pre_start && d.time <= end {
-            let victim = if d.victim == 0 {
-                self_by_stream
-                    .get(&d.stream)
-                    .copied()
-                    .or(recorder)
-                    .unwrap_or(0)
-            } else {
-                d.victim
-            };
-            if victim != 0 {
-                ids.insert(victim);
-            }
+            ids.insert(d.victim);
         }
     }
     if let Some(r) = recorder {
@@ -4656,38 +4674,29 @@ fn dragon_extras(
 
     let mut rows: BTreeMap<u32, GvgDragonCasualty> = BTreeMap::new();
     let mut last_death: HashMap<u32, (f64, i64)> = HashMap::new();
-    let mut sorted: Vec<(u32, &RawDeath)> = deaths
+    let mut sorted: Vec<&RawDeath> = resolved
         .iter()
-        .filter(|d| d.time >= pre_start && d.time <= end)
-        .filter_map(|d| {
-            // BE_KILLED не несёт жертву: это смерть своего персонажа потока.
-            let victim = if d.victim == 0 {
-                self_by_stream.get(&d.stream).copied().or(recorder)?
-            } else {
-                d.victim
-            };
-            if victim == 0
-                || is_nonplayer(victim)
-                || !(side(victim) || Some(victim) == recorder)
-            {
-                return None;
-            }
-            Some((victim, d))
+        .filter(|d| {
+            d.time >= pre_start
+                && d.time <= end
+                && !is_nonplayer(d.victim)
+                && (side(d.victim) || Some(d.victim) == recorder)
         })
         .collect();
-    sorted.sort_by(|a, b| a.1.time.partial_cmp(&b.1.time).unwrap_or(std::cmp::Ordering::Equal));
-    for (victim, d) in sorted {
+    sorted.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+    for d in sorted {
         // Одна смерть видна нескольким потокам объединённой записи.
-        if let Some((t, stream)) = last_death.get(&victim) {
+        if let Some((t, stream)) = last_death.get(&d.victim) {
             if *stream != d.stream && (d.time - *t).abs() <= 5.0 {
                 continue;
             }
         }
-        last_death.insert(victim, (d.time, d.stream));
-        let (damage, hits) = damage_until(victim, d.time);
-        let (before, at) = if d.time < t0 {
+        last_death.insert(d.victim, (d.time, d.stream));
+        let (damage, hits) = damage_until(d.victim, d.time);
+        let t = d.time - first;
+        if d.time < first {
             // Умер до дракона: считаем, только если был рядом с ним.
-            let vpos = positions.get(&victim).and_then(|p| nearest_xz(p, d.time));
+            let vpos = positions.get(&d.victim).and_then(|p| nearest_xz(p, d.time));
             if let Some(vp) = vpos {
                 // «Рядом» — вокруг записывающего рядом с драконом; его трек
                 // плотный, позиция дракона бывает всего из пары точек.
@@ -4699,26 +4708,17 @@ fn dragon_extras(
                     }
                 }
             }
-            (Some(t0 - d.time), None)
-        } else if damage > 0 {
-            // Бил дракона и умер до его смерти.
-            (None, Some(d.time - t0))
-        } else {
+        } else if damage == 0 {
+            // В бою показываем только тех, кто успел нанести урон.
             continue;
-        };
-        // Контроль учитывается только до смерти.
-        let ctrls: Vec<(f64, String)> = control
-            .get(&victim)
-            .map(|v| v.iter().filter(|(t, _)| *t <= d.time).cloned().collect())
-            .unwrap_or_default();
-        let ctrl_at = ctrls.iter().map(|(t, _)| *t).fold(f64::INFINITY, f64::min);
+        }
+        let ctrl = control_names(d.victim, d.time);
         let row = GvgDragonCasualty {
-            id: victim,
-            nick: nick_of(victim),
-            class: class_of(victim),
-            clan: clan_of(victim),
-            before,
-            at,
+            id: d.victim,
+            nick: nick_of(d.victim),
+            class: class_of(d.victim),
+            clan: clan_of(d.victim),
+            t: Some(t),
             time_text: msk_time(d.time),
             killer: d.killer,
             killer_nick: if is_nonplayer(d.killer) {
@@ -4732,69 +4732,49 @@ fn dragon_extras(
             killer_clan: clan_of(d.killer),
             damage,
             hits,
-            controlled: !ctrls.is_empty(),
-            control_at: ctrl_at.is_finite().then(|| (ctrl_at - t0).max(0.0)),
-            control_span: ctrl_at
-                .is_finite()
-                .then(|| (d.time - ctrl_at).max(0.0)),
-            control: names_of(&ctrls),
+            controlled: !ctrl.is_empty(),
+            control: ctrl,
         };
-        match rows.get_mut(&victim) {
+        match rows.get_mut(&d.victim) {
             Some(old) => {
                 old.damage = old.damage.max(row.damage);
                 old.hits = old.hits.max(row.hits);
                 old.controlled |= row.controlled;
                 if old.control.is_empty() {
                     old.control = row.control.clone();
-                    old.control_at = row.control_at;
-                    old.control_span = row.control_span;
                 }
-                let better = match (old.at, row.at, old.before, row.before) {
-                    (None, Some(_), _, _) => true,
-                    (Some(a), Some(b), _, _) => b < a,
-                    (None, None, Some(a), Some(b)) => b < a,
-                    _ => false,
-                };
-                if better {
-                    let (damage, ctrl, ctrl_at, ctrl_span) = (
-                        old.damage,
-                        old.control.clone(),
-                        old.control_at,
-                        old.control_span,
-                    );
+                if casualty_rank(row.t) < casualty_rank(old.t) {
+                    let (damage, hits, control, controlled) =
+                        (old.damage, old.hits, old.control.clone(), old.controlled);
                     *old = row;
                     old.damage = old.damage.max(damage);
+                    old.hits = old.hits.max(hits);
+                    old.controlled |= controlled;
                     if old.control.is_empty() {
-                        old.control = ctrl;
-                        old.control_at = ctrl_at;
-                        old.control_span = ctrl_span;
+                        old.control = control;
                     }
                 }
             }
             None => {
-                rows.insert(victim, row);
+                rows.insert(d.victim, row);
             }
         }
     }
 
     // Контроль без смерти: персонаж не нанёс дракону ни одного удара.
-    for (id, events) in &control {
-        if rows.contains_key(id) || damage_until(*id, end).0 > 0 {
-            continue;
-        }
-        let first = events.iter().map(|(t, _)| *t).fold(f64::INFINITY, f64::min);
-        if !first.is_finite() {
+    let controlled_ids: BTreeSet<u32> = control.iter().map(|(_, _, target, _)| *target).collect();
+    for id in controlled_ids {
+        if rows.contains_key(&id) || damage_until(id, end).0 > 0 {
             continue;
         }
         rows.insert(
-            *id,
+            id,
             GvgDragonCasualty {
-                id: *id,
-                nick: nick_of(*id),
-                class: class_of(*id),
-                clan: clan_of(*id),
-                before: None,
-                at: None,
+                id,
+                nick: nick_of(id),
+                class: class_of(id),
+                clan: clan_of(id),
+                t: None,
                 time_text: String::new(),
                 killer: 0,
                 killer_nick: String::new(),
@@ -4803,27 +4783,86 @@ fn dragon_extras(
                 damage: 0,
                 hits: 0,
                 controlled: true,
-                control_at: Some((first - t0).max(0.0)),
-                control_span: Some((control_end(*id, first, None) - first).max(0.0)),
-                control: names_of(events),
+                control: control_names(id, end),
             },
         );
     }
 
-    let sort_key = |c: &GvgDragonCasualty| {
-        c.before
-            .map(|v| -v)
-            .or(c.at)
-            .or(c.control_at)
-            .unwrap_or(f64::INFINITY)
-    };
     let mut list: Vec<GvgDragonCasualty> = rows.into_values().collect();
     list.sort_by(|a, b| {
-        sort_key(a)
-            .partial_cmp(&sort_key(b))
+        a.t.unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.nick.cmp(&b.nick))
     });
+
+    // Контроль по парам: от кого, по кому, каким навыком и до какого момента.
+    // Конец контроля отдельным пакетом не приходит: это смерть, следующее
+    // действие цели или конец боя.
+    let action_after = |id: u32, from: f64| -> f64 {
+        let hit = session_hits
+            .iter()
+            .filter(|h| h.attacker == id)
+            .filter_map(|h| h.time.filter(|t| *t > from))
+            .fold(f64::INFINITY, f64::min);
+        let cast = casts
+            .iter()
+            .chain(effects.iter())
+            .filter(|e| e.source == id)
+            .filter_map(|e| (e.time > from).then_some(e.time))
+            .fold(f64::INFINITY, f64::min);
+        hit.min(cast)
+    };
+    let death_after = |id: u32, from: f64| -> f64 {
+        resolved
+            .iter()
+            .filter(|d| d.victim == id && d.time >= from && d.time <= end)
+            .map(|d| d.time)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut controls: Vec<GvgDragonControl> = control
+        .iter()
+        .map(|(time, source, target, skill)| {
+            let to = death_after(*target, *time)
+                .min(action_after(*target, *time))
+                .min(end);
+            let name = control_name(*skill, skill_names);
+            GvgDragonControl {
+                source: *source,
+                source_nick: nick_of(*source),
+                source_class: class_of(*source),
+                source_clan: clan_of(*source),
+                target: *target,
+                target_nick: nick_of(*target),
+                target_class: class_of(*target),
+                target_clan: clan_of(*target),
+                skill: *skill,
+                skill_name: name.clone(),
+                control: name,
+                from: *time - first,
+                to: to - first,
+                duration: (to - *time).max(0.0),
+            }
+        })
+        .collect();
+    controls.sort_by(|a, b| a.from.partial_cmp(&b.from).unwrap_or(std::cmp::Ordering::Equal));
+    let mut dedup: Vec<GvgDragonControl> = Vec::new();
+    for c in controls {
+        if let Some(e) = dedup.iter_mut().find(|e| {
+            e.source == c.source
+                && e.target == c.target
+                && e.skill == c.skill
+                && (e.from - c.from).abs() <= 2.0
+        }) {
+            if c.to > e.to {
+                e.to = c.to;
+                e.duration = (e.to - e.from).max(0.0);
+            }
+        } else {
+            dedup.push(c);
+        }
+    }
+    let controls = dedup;
 
     // Массовые навыки: события урона, эффектов и применений за время дракона.
     let mut by: BTreeMap<(u32, u32), Vec<(f64, u32)>> = BTreeMap::new();
@@ -4834,12 +4873,12 @@ fn dragon_extras(
         if crate::parse::effects::is_noise(h.skill) {
             continue;
         }
-        if let Some(t) = h.time.filter(|t| *t >= t0 && *t <= end) {
+        if let Some(t) = h.time.filter(|t| *t >= first && *t <= end) {
             by.entry((h.attacker, h.skill)).or_default().push((t, h.target));
         }
     }
     for e in effects.iter().chain(casts.iter()) {
-        if e.time < t0 || e.time > end || e.source == 0 || e.target == 0 {
+        if e.time < first || e.time > end || e.source == 0 || e.target == 0 {
             continue;
         }
         if is_nonplayer(e.source) || !side(e.source) || crate::parse::effects::is_noise(e.skill) {
@@ -4901,7 +4940,7 @@ fn dragon_extras(
             on_dragon,
             burst,
             source: source.to_string(),
-            at: (evs.first().map(|(t, _)| *t).unwrap_or(t0) - t0).max(0.0),
+            at: (evs.first().map(|(t, _)| *t).unwrap_or(first) - first).max(0.0),
             deadly,
         });
     }
@@ -4913,7 +4952,7 @@ fn dragon_extras(
             .then_with(|| a.nick.cmp(&b.nick))
             .then_with(|| a.skill.cmp(&b.skill))
     });
-    (list, mass)
+    (list, controls, mass)
 }
 
 /// Собрать отчёт ГВГ по записи.
@@ -5357,14 +5396,13 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             .filter(|t| *t >= last_hit - 5.0 && *t <= last_hit + 3600.0);
         let spawn_time = spawn_ts.map(msk_time);
         let win_time = win_ts.map(msk_time);
-        // Время считаем от появления дракона; если сообщения нет — от первого удара.
-        let t0 = spawn_ts.unwrap_or(first);
-        let pre_start = (t0 - 25.0).max(prev_end);
-        let (casualties, mass) = dragon_extras(
+        // Ноль времени подробностей — первый удар по дракону.
+        let pre_start = (first - 25.0).max(prev_end);
+        let (casualties, controls, mass) = dragon_extras(
             conn,
             sid,
             *mob,
-            t0,
+            first,
             last_hit,
             pre_start,
             &windowed,
@@ -5409,6 +5447,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             location,
             all_players: rows,
             casualties,
+            controls,
             mass,
             chart,
             chart_span,
@@ -7154,32 +7193,20 @@ fn export_machines(
     Ok(Some(path))
 }
 
-/// Короткая длительность: секунды до минуты, дальше мм:сс.
-fn span_short(sec: f64) -> String {
-    let s = sec.max(0.0).round() as i64;
-    if s >= 60 {
-        format!("{}:{:02}", s / 60, s % 60)
-    } else {
-        format!("{s} с")
-    }
+/// Точное время дракона: `+08.200`, `-10.500` (три знака после точки).
+fn dragon_time_text(t: f64) -> String {
+    let sign = if t < 0.0 { "-" } else { "+" };
+    format!("{sign}{:06.3}", t.abs())
 }
 
-/// Подпись времени для павшего: до дракона, во время боя или контроль.
+/// Подпись времени павшего от первого удара по дракону.
 fn casualty_time(c: &GvgDragonCasualty) -> String {
-    if let Some(b) = c.before {
-        format!("−{} до дракона", span_short(b))
-    } else if let Some(a) = c.at {
-        format!("+{} дракона", span_short(a))
-    } else if let Some(a) = c.control_at {
-        format!("контроль +{}", span_short(a))
-    } else {
-        String::new()
-    }
+    c.t.map(dragon_time_text).unwrap_or_default()
 }
 
-/// Секунда павшего от появления дракона: минус — до него.
+/// Секунда павшего от первого удара: минус — до боя.
 fn casualty_second(c: &GvgDragonCasualty) -> Option<f64> {
-    c.before.map(|b| -b).or(c.at).or(c.control_at)
+    c.t
 }
 
 fn export_report(
@@ -7307,17 +7334,18 @@ fn export_report(
         }
     }
 
-    // 3b. Подробности по всем драконам одним CSV: павшие/в контроле и
-    //     массовые навыки в одной таблице с колонкой «Таблица».
+    // 3b. Подробности по всем драконам одним CSV: павшие, контроль
+    //     и массовые навыки в одной таблице с колонкой «Таблица».
     {
         let head = vec![
-            "Событие", "Дракон", "Таблица", "Игрок", "ID", "Класс", "Клан", "Время",
-            "Секунда", "Убийца", "Урон по дракону", "Контроль", "Контроль, с", "Навык",
+            "Событие", "Дракон", "Таблица", "Игрок", "ID", "Класс", "Клан", "Цель",
+            "Секунда", "До", "Длит.", "Убийца", "Урон по дракону", "Контроль", "Навык",
             "ID навыка", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Связь",
         ]
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
+        let empty = || String::new();
         let mut rows: Vec<Vec<String>> = Vec::new();
         for ev in &r.events {
             for d in &ev.dragons {
@@ -7331,19 +7359,45 @@ fn export_report(
                         x.id.to_string(),
                         x.class.clone(),
                         x.clan.clone(),
-                        casualty_time(x),
-                        casualty_second(x).map(|v| format!("{v:.0}")).unwrap_or_default(),
+                        empty(),
+                        casualty_second(x).map(|v| format!("{v:.3}")).unwrap_or_default(),
+                        empty(),
+                        empty(),
                         x.killer_nick.clone(),
                         x.damage.to_string(),
                         x.control.clone(),
-                        x.control_span.map(|v| format!("{v:.0}")).unwrap_or_default(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
+                    ]);
+                }
+                for c in &d.controls {
+                    rows.push(vec![
+                        base[0].clone(),
+                        base[1].clone(),
+                        "контроль".to_string(),
+                        who(&c.source_nick, c.source),
+                        c.source.to_string(),
+                        c.source_class.clone(),
+                        c.source_clan.clone(),
+                        who(&c.target_nick, c.target),
+                        format!("{:.3}", c.from),
+                        format!("{:.3}", c.to),
+                        format!("{:.2}", c.duration),
+                        empty(),
+                        empty(),
+                        c.control.clone(),
+                        c.skill_name.clone(),
+                        c.skill.to_string(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
                     ]);
                 }
                 for x in &d.mass {
@@ -7355,12 +7409,13 @@ fn export_report(
                         x.id.to_string(),
                         x.class.clone(),
                         x.clan.clone(),
-                        format!("+{}", span_short(x.at)),
-                        format!("{:.0}", x.at),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
+                        empty(),
+                        format!("{:.3}", x.at),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
+                        empty(),
                         x.skill_name.clone(),
                         x.skill.to_string(),
                         x.targets.to_string(),
@@ -7660,7 +7715,6 @@ fn export_report(
                             x.killer_nick.clone(),
                             x.damage.to_string(),
                             x.control.clone(),
-                            x.control_span.map(span_short).unwrap_or_default(),
                         ]
                     })
                     .collect::<Vec<_>>();
@@ -7668,9 +7722,31 @@ fn export_report(
                     md,
                     "\n#### Не смогли бить дракона\n\n{}",
                     md_table(
-                        &["Время", "Игрок", "Класс · клан", "Убийца", "Урон по дракону", "Контроль", "Длит. контроля"],
+                        &["Время", "Игрок", "Класс · клан", "Убийца", "Урон по дракону", "Контроль"],
                         &rows
                     )
+                );
+            }
+            if !d.controls.is_empty() {
+                let rows = d
+                    .controls
+                    .iter()
+                    .map(|c| {
+                        vec![
+                            format!("{} ({})", who(&c.source_nick, c.source), c.source),
+                            format!("{} ({})", who(&c.target_nick, c.target), c.target),
+                            format!("{} ({})", c.skill_name, c.skill),
+                            c.control.clone(),
+                            dragon_time_text(c.from),
+                            dragon_time_text(c.to),
+                            format!("{:.3}", c.duration),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                let _ = writeln!(
+                    md,
+                    "\n#### Контроль\n\n{}",
+                    md_table(&["От", "По", "Навык", "Контроль", "С", "До", "Длит."], &rows)
                 );
             }
             if !d.mass.is_empty() {
@@ -7687,9 +7763,10 @@ fn export_report(
                                 .join(" · "),
                             format!("{} ({})", x.skill_name, x.skill),
                             x.targets.to_string(),
+                            x.burst.to_string(),
                             if x.on_dragon { "да" } else { "нет" }.to_string(),
                             x.source.clone(),
-                            format!("+{}", span_short(x.at)),
+                            dragon_time_text(x.at),
                             if x.deadly { "да" } else { "нет" }.to_string(),
                         ]
                     })
@@ -7698,7 +7775,7 @@ fn export_report(
                     md,
                     "\n#### Массовые навыки\n\n{}",
                     md_table(
-                        &["Игрок", "Класс · клан", "Навык", "Целей", "По дракону", "Источник", "Смертельная связь"],
+                        &["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Смертельная связь"],
                         &rows
                     )
                 );
@@ -11674,6 +11751,7 @@ mod tests {
             killer: String::new(),
             location: None,
             casualties: Vec::new(),
+            controls: Vec::new(),
             mass: Vec::new(),
             all_players: ids
                 .iter()
@@ -11910,26 +11988,35 @@ mod tests {
         let r = build(&db, "/rec").unwrap();
         let d = &r.events[0].dragons[0];
         assert_eq!(d.name, "Древний дракон");
-        // Умер за 10 с до дракона рядом с ним.
+        // Умер за 20 с до первого удара рядом с драконом.
         let near = d.casualties.iter().find(|x| x.id == 40).unwrap();
-        assert_eq!(near.before, Some(10.0));
+        assert_eq!(near.t, Some(-20.0));
         assert_eq!(near.killer, 50);
         assert_eq!(near.damage, 0);
         // Та же смерть в 5 км от дракона не попадает.
         assert!(!d.casualties.iter().any(|x| x.id == 30), "{:?}", d.casualties);
         // BE_KILLED без жертвы привязан к своему персонажу потока 3.
         let own = d.casualties.iter().find(|x| x.id == 60).unwrap();
-        assert_eq!(own.before, Some(8.0));
+        assert_eq!(own.t, Some(-18.0));
         assert_eq!(own.killer, 50);
-        // Бил дракона и умер на 20-й секунде.
+        // Бил дракона и умер на 10-й секунде боя.
         let mid = d.casualties.iter().find(|x| x.id == 20).unwrap();
-        assert_eq!(mid.at, Some(20.0));
+        assert_eq!(mid.t, Some(10.0));
         assert!(mid.damage > 0);
         // В контроле и без урона по дракону.
         let ctrl = d.casualties.iter().find(|x| x.id == 10).unwrap();
         assert!(ctrl.controlled);
         assert_eq!(ctrl.control, "Колдовство");
-        assert!(ctrl.at.is_none() && ctrl.before.is_none());
+        assert!(ctrl.t.is_none());
+        // Контроль по паре: от 50 по 10, до следующего действия цели.
+        let cc = d
+            .controls
+            .iter()
+            .find(|c| c.source == 50 && c.target == 10 && c.skill == 1826)
+            .unwrap();
+        assert_eq!(cc.from, 5.0);
+        assert_eq!(cc.control, "Колдовство");
+        assert!(cc.to > cc.from && cc.duration > 0.0);
         // Массовый навык: 4 цели, попал по дракону, найден и по данным, и в списке.
         let m = d
             .mass

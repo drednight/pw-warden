@@ -630,10 +630,8 @@ export interface GvgDragonCasualty {
   nick: string;
   class: string;
   clan: string;
-  /** Секунды до появления дракона (положительное число), если умер раньше. */
-  before?: number | null;
-  /** Секунда дракона, на которой умер. */
-  at?: number | null;
+  /** Точные секунды от первого удара по дракону: минус — до боя. */
+  t?: number | null;
   time_text: string;
   killer: number;
   killer_nick: string;
@@ -642,10 +640,25 @@ export interface GvgDragonCasualty {
   damage: number;
   hits: number;
   controlled: boolean;
-  control_at?: number | null;
-  /** Длительность контроля: до смерти, действия или конца боя. */
-  control_span?: number | null;
   control: string;
+}
+
+/** Один контроль: кто, по кому, каким навыком и когда (время дракона). */
+export interface GvgDragonControl {
+  source: number;
+  source_nick: string;
+  source_class: string;
+  source_clan: string;
+  target: number;
+  target_nick: string;
+  target_class: string;
+  target_clan: string;
+  skill: number;
+  skill_name: string;
+  control: string;
+  from: number;
+  to: number;
+  duration: number;
 }
 
 /** Массовый навык (или «Смертельная связь») во время дракона. */
@@ -696,7 +709,9 @@ export interface GvgDragon {
   location?: GvgLocation | null;
   /** Подробно: кто не смог бить дракона (умер рядом или был в контроле). */
   casualties?: GvgDragonCasualty[];
-  /** Подробно: массовые навыки во время дракона. */
+  /** Подробно: контроль по парам «кто → кого». */
+  controls?: GvgDragonControl[];
+  /** Подробно: массовые навыки во время боя с драконом. */
   mass?: GvgDragonMass[];
 }
 

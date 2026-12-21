@@ -2666,16 +2666,10 @@ function gvgEventHtml(ev: GvgEvent): string {
     </div>`;
 }
 
-function spanLabel(sec: number): string {
-  const s = Math.max(0, Math.round(sec));
-  return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s} с`;
-}
-
-function dragonTimeLabel(x: { before?: number | null; at?: number | null; control_at?: number | null }): string {
-  if (x.before != null) return `−${spanLabel(x.before)}`;
-  if (x.at != null) return `+${spanLabel(x.at)}`;
-  if (x.control_at != null) return `контроль +${spanLabel(x.control_at)}`;
-  return "—";
+function dragonTimeLabel(t?: number | null): string {
+  if (t == null) return "—";
+  const sign = t < 0 ? "-" : "+";
+  return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
 }
 
 function gvgDragonHtml(d: GvgDragon): string {
@@ -2762,8 +2756,19 @@ function gvgDragonHtml(d: GvgDragon): string {
         <span class="gvg-rank">☠</span>
         <span class="gvg-dot" style="background:${gvgColor(x.clan)}"></span>
         <span class="nm">${esc(x.nick) || `id ${x.id}`} <span class="muted">${esc([x.class, x.clan].filter(Boolean).join(" · "))}</span></span>
-        <span class="val">${esc(dragonTimeLabel(x))}</span>
-        <span class="gvg-share">${x.damage ? numRu(x.damage) : x.controlled ? `контроль${x.control_span != null ? ` ${spanLabel(x.control_span)}` : ""}` : "—"}</span>
+        <span class="val">${esc(dragonTimeLabel(x.t))}</span>
+        <span class="gvg-share">${x.damage ? numRu(x.damage) : x.controlled ? "контроль" : "—"}</span>
+      </div>`,
+    )
+    .join("");
+  const controls = (d.controls ?? [])
+    .map(
+      (c) => `<div class="gvg-row">
+        <span class="gvg-rank">✖</span>
+        <span class="gvg-dot" style="background:${gvgColor(c.source_clan)}"></span>
+        <span class="nm">${esc(c.source_nick)} → ${esc(c.target_nick)} · ${esc(c.control)}</span>
+        <span class="val">${esc(dragonTimeLabel(c.from))} … ${esc(dragonTimeLabel(c.to))}</span>
+        <span class="gvg-share">${c.duration.toFixed(1)} с</span>
       </div>`,
     )
     .join("");
@@ -2801,6 +2806,7 @@ function gvgDragonHtml(d: GvgDragon): string {
         </div>
       </div>
       ${fallen ? `<div class="gvg-colhead">Не смогли бить дракона · ${d.casualties!.length}</div><div class="gvg-list">${fallen}</div>` : ""}
+      ${controls ? `<div class="gvg-colhead">Контроль · ${d.controls!.length}</div><div class="gvg-list">${controls}</div>` : ""}
       ${mass ? `<div class="gvg-colhead">Массовые навыки · ${d.mass!.length}</div><div class="gvg-list">${mass}</div>` : ""}
     </div>`;
 }

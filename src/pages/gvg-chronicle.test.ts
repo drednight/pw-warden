@@ -135,10 +135,13 @@ const data: ChronicleData = {
             skills: [],
             killer: "Герой",
             casualties: [
-              { id: 3, nick: "Упавший", class: "Маг", clan: "Eternals", before: 12, at: null, time_text: "20:00:00", killer: 2, killer_nick: "Враг", killer_class: "Маг", killer_clan: "Aura", damage: 0, hits: 0, controlled: false, control_at: null, control: "" },
+              { id: 3, nick: "Упавший", class: "Маг", clan: "Eternals", t: -12, time_text: "20:00:00", killer: 2, killer_nick: "Враг", killer_class: "Маг", killer_clan: "Aura", damage: 0, hits: 0, controlled: false, control: "" },
+            ],
+            controls: [
+              { source: 2, source_nick: "Враг", source_class: "Маг", source_clan: "Aura", target: 3, target_nick: "Упавший", target_class: "Маг", target_clan: "Eternals", skill: 1826, skill_name: "Колдовство", control: "Колдовство", from: -2.201, to: 3.35, duration: 5.551 },
             ],
             mass: [
-              { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 3568, skill_name: "Великое рассеивание", targets: 3, on_dragon: true, burst: 3, source: "данные+список", at: 5, deadly: false },
+              { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 3568, skill_name: "Великое рассеивание", targets: 3, on_dragon: true, burst: 3, source: "данные+список", at: 5.2, deadly: false },
             ],
           },
         ],
@@ -430,7 +433,9 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(md).toContain("## Карта и видео");
     expect(md).toContain("## Дракон подробно");
     expect(md).toContain("#### Не смогли бить дракона");
-    expect(md).toContain("| −12 с до дракона |");
+    expect(md).toContain("| -12.000 |");
+    expect(md).toContain("#### Контроль");
+    expect(md).toContain("| -02.201 |");
     expect(md).toContain("Великое рассеивание");
     expect(md).toContain("| Герой |");
     expect(md).toContain("| 00:12 | Герой | Враг | Aura |");
