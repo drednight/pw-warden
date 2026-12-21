@@ -624,6 +624,47 @@ export interface GvgGodUse {
   players: number;
 }
 
+/** Кто не смог бить дракона: умер рядом до/во время боя или был в контроле. */
+export interface GvgDragonCasualty {
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  /** Секунды до появления дракона (положительное число), если умер раньше. */
+  before?: number | null;
+  /** Секунда дракона, на которой умер. */
+  at?: number | null;
+  time_text: string;
+  killer: number;
+  killer_nick: string;
+  killer_class: string;
+  killer_clan: string;
+  damage: number;
+  hits: number;
+  controlled: boolean;
+  control_at?: number | null;
+  /** Длительность контроля: до смерти, действия или конца боя. */
+  control_span?: number | null;
+  control: string;
+}
+
+/** Массовый навык (или «Смертельная связь») во время дракона. */
+export interface GvgDragonMass {
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  skill: number;
+  skill_name: string;
+  targets: number;
+  on_dragon: boolean;
+  burst: number;
+  /** «данные», «список», «данные+список» или «связь». */
+  source: string;
+  at: number;
+  deadly: boolean;
+}
+
 export interface GvgDragon {
   n: number;
   title: string;
@@ -653,6 +694,10 @@ export interface GvgDragon {
   skills: GvgSkill[];
   killer: string;
   location?: GvgLocation | null;
+  /** Подробно: кто не смог бить дракона (умер рядом или был в контроле). */
+  casualties?: GvgDragonCasualty[];
+  /** Подробно: массовые навыки во время дракона. */
+  mass?: GvgDragonMass[];
 }
 
 export interface GvgCoverage {

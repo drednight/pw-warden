@@ -59,6 +59,8 @@ export interface ChronicleDrillContext {
   focus?: GvgFocus;
   focusLoading?: boolean;
   journalPairs?: ChronicleJournalPairsState;
+  /** Фильтр таблиц массовых навыков в «Дракон подробно». */
+  massFilter?: { dragonOnly: boolean; clan: string; class: string };
 }
 
 interface HeadCell {
@@ -630,6 +632,116 @@ function renderDragons(ctx: ChronicleDrillContext): string {
   const godRows = raw.flatMap((d) =>
     (d.gods ?? []).map((g) => [esc(d.title || d.name), esc(g.clan), esc(String(g.players))]),
   );
+  // Подробности дракона: павшие/в контроле и массовые навыки.
+  const spanText = (sec: number): string => {
+    const s = Math.max(0, Math.round(sec));
+    return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s} с`;
+  };
+  const dragonTime = (x: { before?: number | null; at?: number | null; control_at?: number | null }): string => {
+    if (x.before != null) return `−${spanText(x.before)} до дракона`;
+    if (x.at != null) return `+${spanText(x.at)} дракона`;
+    if (x.control_at != null) return `контроль +${spanText(x.control_at)}`;
+    return "—";
+  };
+  const playerCell = (id: number, nick: string): string =>
+    `<button class="chr-link" data-chr-pick-player="${id}" title="Открыть досье игрока">${esc(nick || `#${id}`)}</button>`;
+  const sideCell = (clan: string, cls: string): string =>
+    `${clan ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>` : ""}${esc([cls, clan].filter(Boolean).join(" · ") || "—")}`;
+  const fold = (title: string, hint: string, count: number, body: string, open = false): string =>
+    `<details class="chr-drill-section chr-fold"${open ? " open" : ""}><summary><b>${esc(title)}</b><span>${esc(hint)} · ${count}</span></summary>${body}</details>`;
+  const filter = ctx.massFilter ?? { dragonOnly: false, clan: "", class: "" };
+  const massAll = raw.flatMap((d) => d.mass ?? []);
+  const massClans = [...new Set(massAll.map((m) => m.clan).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
+  const massClasses = [...new Set(massAll.map((m) => m.class).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
+  const massFilterBar = massAll.length
+    ? `<div class="chr-drill-filters" data-chr-mass-filter>
+        <label class="chr-check"><input type="checkbox" data-chr-mass-dragon${filter.dragonOnly ? " checked" : ""}/> только по дракону</label>
+        <select data-chr-mass-clan><option value="">все кланы</option>${massClans.map((c) => `<option value="${esc(c)}"${filter.clan === c ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
+        <select data-chr-mass-class><option value="">все классы</option>${massClasses.map((c) => `<option value="${esc(c)}"${filter.class === c ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
+      </div>`
+    : "";
+  const detailSections = raw.flatMap((d) => {
+    const out: string[] = [];
+    const casualties = d.casualties ?? [];
+    if (casualties.length) {
+      const rows = casualties.map((x) => [
+        esc(dragonTime(x)),
+        playerCell(x.id, x.nick),
+        sideCell(x.clan, x.class),
+        esc([x.killer_nick, x.killer_class, x.killer_clan].filter(Boolean).join(" · ") || "—"),
+        esc(exactNum(x.damage)),
+        esc(exactNum(x.hits)),
+        esc(
+          [x.control, x.control_span != null ? spanText(x.control_span) : ""]
+            .filter(Boolean)
+            .join(" · ") || "—",
+        ),
+      ]);
+      out.push(
+        fold(
+          `Не смогли бить · ${d.title || d.name}`,
+          "радиус 300; контроль по 139 приблизительный",
+          casualties.length,
+          tbl(
+            [
+              { label: "Время" },
+              { label: "Игрок" },
+              { label: "Класс · клан" },
+              { label: "Убийца" },
+              { label: "Урон по дракону", num: true },
+              { label: "Ударов", num: true },
+              { label: "Контроль" },
+            ],
+            rows,
+            "Нет павших и контрольных.",
+          ),
+          true,
+        ),
+      );
+    }
+    const mass = (d.mass ?? []).filter(
+      (x) =>
+        (!filter.dragonOnly || x.on_dragon) &&
+        (!filter.clan || x.clan === filter.clan) &&
+        (!filter.class || x.class === filter.class),
+    );
+    if (mass.length || (d.mass?.length && massFilterBar)) {
+      const rows = mass.map((x) => [
+        playerCell(x.id, x.nick),
+        sideCell(x.clan, x.class),
+        `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
+        esc(exactNum(x.targets)),
+        esc(exactNum(x.burst)),
+        esc(x.on_dragon ? "да" : "нет"),
+        esc(x.source || "—"),
+        esc(`+${spanText(x.at)}`),
+        esc(x.deadly ? "Смертельная связь" : "—"),
+      ]);
+      out.push(
+        fold(
+          `Массовые навыки · ${d.title || d.name}`,
+          "«связь» видна только по имени навыка из справочника",
+          d.mass?.length ?? 0,
+          tbl(
+            [
+              { label: "Игрок" },
+              { label: "Класс · клан" },
+              { label: "Навык" },
+              { label: "Целей", num: true },
+              { label: "Всплеск 2 с", num: true },
+              { label: "По дракону" },
+              { label: "Источник" },
+              { label: "Секунда", num: true },
+              { label: "Связь" },
+            ],
+            rows,
+            "Нет строк под фильтром.",
+          ),
+        ),
+      );
+    }
+    return out;
+  });
   return [
     section(
       "Драконы",
@@ -695,6 +807,8 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       "Покров света по кланам",
       tbl([{ label: "Дракон" }, { label: "Клан" }, { label: "Игроков", num: true }], godRows, "Нет данных о «Покрове света»."),
     ),
+    massFilterBar,
+    ...detailSections,
   ].join("");
 }
 

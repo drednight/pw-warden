@@ -112,6 +112,68 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
     }
   }
 
+  // Подробности драконов: павшие/в контроле и массовые навыки.
+  const rawDragons = (data.report?.events ?? []).flatMap((e) => e.dragons ?? []);
+  const detailDragons = rawDragons.filter((d) => d.casualties?.length || d.mass?.length);
+  if (detailDragons.length) {
+    out.push("## Дракон подробно");
+    out.push("");
+    const spanText = (sec: number): string => {
+      const s = Math.max(0, Math.round(sec));
+      return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s} с`;
+    };
+    const timeLabel = (x: { before?: number | null; at?: number | null; control_at?: number | null }): string => {
+      if (x.before != null) return `−${spanText(x.before)} до дракона`;
+      if (x.at != null) return `+${spanText(x.at)} дракона`;
+      if (x.control_at != null) return `контроль +${spanText(x.control_at)}`;
+      return "—";
+    };
+    for (const d of detailDragons) {
+      out.push(`### ${d.title || d.name}`);
+      out.push("");
+      if (d.casualties?.length) {
+        out.push("#### Не смогли бить дракона");
+        out.push("");
+        out.push(
+          mdTable(
+            ["Время", "Игрок", "Класс · клан", "Убийца", "Урон по дракону", "Контроль", "Длит. контроля"],
+            d.casualties.map((x) => [
+              timeLabel(x),
+              x.nick || `#${x.id}`,
+              [x.class, x.clan].filter(Boolean).join(" · "),
+              x.killer_nick,
+              exactNum(x.damage),
+              x.control,
+              x.control_span != null ? spanText(x.control_span) : "",
+            ]),
+          ),
+        );
+        out.push("");
+      }
+      if (d.mass?.length) {
+        out.push("#### Массовые навыки");
+        out.push("");
+        out.push(
+          mdTable(
+            ["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Связь"],
+            d.mass.map((x) => [
+              x.nick || `#${x.id}`,
+              [x.class, x.clan].filter(Boolean).join(" · "),
+              x.skill_name || `#${x.skill}`,
+              x.targets,
+              x.burst,
+              x.on_dragon ? "да" : "нет",
+              x.source,
+              `+${spanText(x.at)}`,
+              x.deadly ? "Смертельная связь" : "—",
+            ]),
+          ),
+        );
+        out.push("");
+      }
+    }
+  }
+
   const players = (data.players?.players ?? [])
     .slice()
     .sort((a, b) => b.damage_out - a.damage_out || a.nick.localeCompare(b.nick, "ru"));

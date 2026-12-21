@@ -1015,6 +1015,20 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 body.chr-modal-open { overflow: hidden; }
 
 .chr-drill-section { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.chr-fold > summary { display: flex; align-items: baseline; gap: 7px; cursor: pointer; list-style: none; }
+.chr-fold > summary::-webkit-details-marker { display: none; }
+.chr-fold > summary::before { content: "▸"; color: var(--chr-teal); font-size: 10px; }
+.chr-fold[open] > summary::before { content: "▾"; }
+.chr-fold > summary b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
+.chr-fold > summary span { font-size: 10px; color: var(--chr-faint); margin-left: auto; }
+.chr-drill-filters {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px;
+  border-radius: 10px; border: 1px solid rgba(126, 160, 224, .16); background: rgba(255, 255, 255, .025);
+}
+.chr-drill-filters select {
+  background: #0b1930; color: #dbe8fb; border: 1px solid rgba(126, 160, 224, .25);
+  border-radius: 7px; padding: 3px 6px; font-size: 10px;
+}
 .chr-table-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
 .chr-table-title span { font-size: 10px; color: var(--chr-faint); }

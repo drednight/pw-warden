@@ -2570,6 +2570,10 @@ async function drawGvg(
   const singleRec = picked.length === 1 ? s.recs.find((x) => x.path === picked[0]) : undefined;
   const dragons = shownEvents.reduce((n, e) => n + e.dragons.length, 0);
   const players = r.summary.clans.reduce((n, c) => n + c.rows.length, 0);
+  // Папка отчётов: дата события в виде ГГГГ-ММ-ДД, как её создаёт сервер.
+  const dayFolder = shownEvents[0]?.date
+    ? shownEvents[0].date.split(".").reverse().join("-")
+    : "ГГГГ-ММ-ДД";
   pane.innerHTML = dragons
     ? `<div class="gvg">${shownEvents.map(gvgEventHtml).join("")}${cov ? gvgCoverageHtml(cov) : ""}${s.eventMode && s.gvgEventDate ? "" : gvgSummaryHtml(r.summary)}</div>`
     : `<div class="empty"><b>ГВГ в выбранных записях нет</b>Дракон определяется по потолочному урону 100 000 по одной цели. Если урон не разобран, проверьте экран «Бой».</div>`;
@@ -2599,7 +2603,7 @@ async function drawGvg(
       .join("")}
     <div id="gvg-pdf-check" class="muted" style="font-size:11px;margin-top:4px"></div>
     <div id="gvg-export-status" class="muted" style="font-size:11px;margin-top:8px;word-break:break-all"></div>
-    <div class="muted" style="font-size:11px;margin-top:8px">Папка: <code>Данные\\отчёты\\ГВГ\\${picked.length === 1 ? esc(singleRec?.name ?? "") : "объединённый"}</code></div>`;
+    <div class="muted" style="font-size:11px;margin-top:8px">Папка: <code>Данные\\отчёты\\ГВГ\\${esc(dayFolder)}\\${picked.length === 1 ? esc(singleRec?.name ?? "") : "объединённый"}</code></div>`;
   if (picked.length === 1 && !shareMode()) {
     void gvgPdfCheck().then((st) => {
       const el = document.getElementById("gvg-pdf-check");
@@ -2660,6 +2664,18 @@ function gvgEventHtml(ev: GvgEvent): string {
       ${cov}
       ${ev.dragons.map(gvgDragonHtml).join("")}
     </div>`;
+}
+
+function spanLabel(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s} с`;
+}
+
+function dragonTimeLabel(x: { before?: number | null; at?: number | null; control_at?: number | null }): string {
+  if (x.before != null) return `−${spanLabel(x.before)}`;
+  if (x.at != null) return `+${spanLabel(x.at)}`;
+  if (x.control_at != null) return `контроль +${spanLabel(x.control_at)}`;
+  return "—";
 }
 
 function gvgDragonHtml(d: GvgDragon): string {
@@ -2740,6 +2756,27 @@ function gvgDragonHtml(d: GvgDragon): string {
     .map(([name, e]) => `<span style="color:${gvgColor(name)}">${esc(name)}</span> ${e.players} · ${kk(e.damage)}`)
     .join(" · ");
   const guildLine = guilds ? `<div class="gvg-guilds">Гильдии: ${guilds}</div>` : "";
+  const fallen = (d.casualties ?? [])
+    .map(
+      (x) => `<div class="gvg-row">
+        <span class="gvg-rank">☠</span>
+        <span class="gvg-dot" style="background:${gvgColor(x.clan)}"></span>
+        <span class="nm">${esc(x.nick) || `id ${x.id}`} <span class="muted">${esc([x.class, x.clan].filter(Boolean).join(" · "))}</span></span>
+        <span class="val">${esc(dragonTimeLabel(x))}</span>
+        <span class="gvg-share">${x.damage ? numRu(x.damage) : x.controlled ? `контроль${x.control_span != null ? ` ${spanLabel(x.control_span)}` : ""}` : "—"}</span>
+      </div>`,
+    )
+    .join("");
+  const mass = (d.mass ?? [])
+    .map(
+      (x) => `<div class="gvg-row">
+        <span class="gvg-rank">${skillIconHtml(x.skill)}</span>
+        <span class="nm">${esc(x.nick) || `id ${x.id}`} · ${esc(x.skill_name || `#${x.skill}`)}${x.deadly ? ` <span class="muted">связь</span>` : ""}</span>
+        <span class="val">${x.targets} цел.</span>
+        <span class="gvg-share">${x.on_dragon ? "по дракону" : esc(x.source)}</span>
+      </div>`,
+    )
+    .join("");
   return `
     <div class="gvg-dragon">
       <div class="gvg-dhead">
@@ -2763,6 +2800,8 @@ function gvgDragonHtml(d: GvgDragon): string {
           <div class="gvg-killer">последний удар: <b>${esc(d.killer)}</b></div>
         </div>
       </div>
+      ${fallen ? `<div class="gvg-colhead">Не смогли бить дракона · ${d.casualties!.length}</div><div class="gvg-list">${fallen}</div>` : ""}
+      ${mass ? `<div class="gvg-colhead">Массовые навыки · ${d.mass!.length}</div><div class="gvg-list">${mass}</div>` : ""}
     </div>`;
 }
 

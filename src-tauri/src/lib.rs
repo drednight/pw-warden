@@ -1069,10 +1069,8 @@ fn new_info_export(
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
     let info = build_new_info(&mut db, &session)?;
-    let dir = data_root()
-        .join("отчёты")
-        .join("Новая информация")
-        .join(&info.source);
+    let dir = report_day_dir("Новая информация", &info.source, Some(info.started))
+        .join(safe_folder_name(&info.source));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let mut files = Vec::new();
@@ -1172,7 +1170,7 @@ fn roster_export(
     rows: Vec<Vec<String>>,
 ) -> Result<String, String> {
     safe_name(&name)?;
-    let dir = data_root().join("отчёты").join("Доблесть");
+    let dir = report_day_dir("Доблесть", &name, None);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let path = dir.join(&name);
@@ -1534,10 +1532,7 @@ async fn live_start(
 ) -> Result<String, String> {
     let old = state.0.lock().map_err(|e| e.to_string())?.take();
     drop(old);
-    let dir = data_root()
-        .join("отчёты")
-        .join("ГВГ")
-        .join(safe_folder_name(&name));
+    let dir = report_day_dir("ГВГ", &name, None).join(safe_folder_name(&name));
     let db_arc = db.0.clone();
     let rpc: live::RpcFn = Arc::new(move |cmd, args| {
         let mut db = db_arc.lock().map_err(|e| e.to_string())?;
@@ -4214,6 +4209,75 @@ fn day_dir(root: &Path, hint: &str, ts: Option<i64>) -> PathBuf {
     dir
 }
 
+/// Подсказка даты для отчётов: `13.12` без года дополняется текущим годом,
+/// иначе такой отчёт уходил бы в папку сегодняшнего дня.
+fn report_day_hint(hint: &str) -> String {
+    let toks: Vec<&str> = hint
+        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks.iter().any(|t| t.split(['.', '-']).any(|p| p.len() == 4)) {
+        return hint.to_string();
+    }
+    for t in toks {
+        let parts: Vec<&str> = t.split(['.', '-']).collect();
+        if parts.len() != 2 {
+            continue;
+        }
+        let (Ok(d), Ok(m)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else {
+            continue;
+        };
+        if !(1..=31).contains(&d) || !(1..=12).contains(&m) {
+            continue;
+        }
+        let (y, ..) = msk_ymd(now_ts() as i64);
+        return hint.replacen(t, &format!("{t}.{y}"), 1);
+    }
+    hint.to_string()
+}
+
+/// Папка отчётов раздела за день: `Данные\отчёты\<раздел>\ГГГГ-ММ-ДД`.
+/// Все PDF, CSV и Markdown одного дня лежат вместе, внутри своего раздела.
+fn report_day_dir(section: &str, hint: &str, ts: Option<i64>) -> PathBuf {
+    day_dir(
+        &data_root().join("отчёты").join(section),
+        &report_day_hint(hint),
+        ts,
+    )
+}
+
+/// Раздел отчётов по имени файла: ГВГ, Арена, Чат или Прочее.
+fn report_section(name: &str) -> &'static str {
+    if name.contains("ГВГ")
+        || name.contains("Дракон")
+        || name.contains("Хроника")
+        || name.contains("карта")
+        || name.contains("смерт")
+    {
+        "ГВГ"
+    } else if name.starts_with("Арена") {
+        "Арена"
+    } else if name.contains("Чат") {
+        "Чат"
+    } else {
+        "Прочее"
+    }
+}
+
+/// Начало записи из базы (Unix-секунды), если известно: по нему дата
+/// отчёта, когда в имени записи нет даты.
+fn session_started_at(db: &store::Db, session: &str) -> Option<i64> {
+    let ts: i64 = db
+        .connection()
+        .query_row(
+            "SELECT started_at FROM sessions WHERE path=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .ok()?;
+    (ts > 0).then_some(ts)
+}
+
 /// Время изменения файла или папки в секундах эпохи.
 fn path_epoch(path: &Path) -> Option<i64> {
     std::fs::metadata(path)
@@ -5251,7 +5315,9 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 /// Сохранить карту (canvas → PNG) через диалог проводника.
 #[tauri::command]
 fn save_map_png(base64: String, name: String) -> Result<String, String> {
+    let dir = report_day_dir(report_section(&name), &name, None);
     let Some(path) = rfd::FileDialog::new()
+        .set_directory(dir)
         .set_file_name(&name)
         .add_filter("PNG", &["png"])
         .save_file()
@@ -5266,7 +5332,9 @@ fn save_map_png(base64: String, name: String) -> Result<String, String> {
 /// Сохранить произвольный текст (CSV/JSON) через диалог проводника.
 #[tauri::command]
 fn save_text_file(text: String, name: String, ext: String) -> Result<String, String> {
+    let dir = report_day_dir(report_section(&name), &name, None);
     let Some(path) = rfd::FileDialog::new()
+        .set_directory(dir)
         .set_file_name(&name)
         .add_filter(ext.to_uppercase(), &[ext.as_str()])
         .save_file()
@@ -5280,7 +5348,9 @@ fn save_text_file(text: String, name: String, ext: String) -> Result<String, Str
 /// Сохранить бинарные данные (PNG/WebM) через диалог проводника.
 #[tauri::command]
 fn save_media(base64: String, name: String, ext: String) -> Result<String, String> {
+    let dir = report_day_dir(report_section(&name), &name, None);
     let Some(path) = rfd::FileDialog::new()
+        .set_directory(dir)
         .set_file_name(&name)
         .add_filter(ext.to_uppercase(), &[ext.as_str()])
         .save_file()
@@ -5292,11 +5362,12 @@ fn save_media(base64: String, name: String, ext: String) -> Result<String, Strin
     Ok(path.display().to_string())
 }
 
-/// Сохранить готовый HTML-отчёт как PDF в `Данные\отчёты\ГВГ\<имя>`.
+/// Сохранить готовый HTML-отчёт как PDF в `Данные\отчёты\<раздел>\<дата>`.
+/// Раздел определяется по имени отчёта, дата берётся из него же.
 #[tauri::command]
 fn save_html_pdf(html: String, name: String) -> Result<String, String> {
     let stem = safe_folder_name(&name);
-    let dir = data_root().join("отчёты").join("ГВГ").join(&stem);
+    let dir = report_day_dir(report_section(&stem), &stem, None);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let html_path = dir.join(format!("{stem}.html"));
@@ -5466,7 +5537,9 @@ fn gvg_focus_export(
     } else {
         "объединённый".to_string()
     };
-    let dir = data_root().join("отчёты").join("ГВГ").join("фокус").join(name);
+    let ts = sessions.first().and_then(|s| session_started_at(&db, s));
+    let hint = date.clone().or(period.clone()).unwrap_or_else(|| name.clone());
+    let dir = report_day_dir("ГВГ", &hint, ts).join("фокус").join(name);
     let files = gvg::export_focus_many(
         &db,
         &sessions,
@@ -5546,11 +5619,11 @@ fn gvg_report_many_period(
     gvg::build_period(&db, &sessions, &event_period(Some(period), date))
 }
 
-/// Сохранить HTML-отчёт Арены как PDF в `Данные\отчёты\Арена\<имя>`.
+/// Сохранить HTML-отчёт Арены как PDF в `Данные\отчёты\Арена\<дата>`.
 #[tauri::command]
 fn arena_pdf(html: String, name: String) -> Result<String, String> {
     let stem = safe_folder_name(&name);
-    let dir = data_root().join("отчёты").join("Арена").join(&stem);
+    let dir = report_day_dir("Арена", &stem, None);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let html_path = dir.join(format!("{stem}.html"));
@@ -5613,7 +5686,7 @@ async fn gvg_chronicle(
     .map_err(|e| e.to_string())?
 }
 
-/// Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<запись>`.
+/// Выгрузить разбор ГВГ в `Данные\отчёты\ГВГ\<дата>\<запись>`.
 #[tauri::command]
 fn gvg_export(state: tauri::State<DbState>, session: String) -> Result<Vec<String>, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
@@ -5622,7 +5695,8 @@ fn gvg_export(state: tauri::State<DbState>, session: String) -> Result<Vec<Strin
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "ГВГ".to_string());
-    let dir = data_root().join("отчёты").join("ГВГ").join(name);
+    let ts = session_started_at(&db, &session);
+    let dir = report_day_dir("ГВГ", &name, ts).join(safe_folder_name(&name));
     let files = gvg::export(&db, &session, &dir)?;
     Ok(files
         .iter()
@@ -5638,7 +5712,9 @@ fn gvg_export_many(
 ) -> Result<Vec<String>, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    let dir = data_root().join("отчёты").join("ГВГ").join("объединённый");
+    let ts = sessions.first().and_then(|s| session_started_at(&db, s));
+    let hint = sessions.first().cloned().unwrap_or_default();
+    let dir = report_day_dir("ГВГ", &hint, ts).join("объединённый");
     let files = gvg::export_many(&db, &sessions, &dir)?;
     Ok(files
         .iter()
@@ -5680,7 +5756,8 @@ fn gvg_history(state: tauri::State<DbState>) -> Result<gvg::GvgHistory, String> 
 fn gvg_history_export(state: tauri::State<DbState>) -> Result<String, String> {
     let mut db = state.0.lock().map_err(|e| e.to_string())?;
     db.ensure_synced()?;
-    let dir = data_root().join("отчёты").join("ГВГ");
+    // История охватывает все даты: отдельная папка, а не день.
+    let dir = data_root().join("отчёты").join("ГВГ").join("все_ГВГ");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let path = dir.join("история_ГВГ.csv");
@@ -5705,7 +5782,7 @@ fn gvg_history_pdf(
     if report.events.is_empty() {
         return Err("в базе нет ГВГ".to_string());
     }
-    let dir = data_root().join("отчёты").join("ГВГ");
+    let dir = data_root().join("отчёты").join("ГВГ").join("все_ГВГ");
     let pdf = write_gvg_pdf(&report, &dir)?;
     Ok(pdf.display().to_string())
 }
@@ -5842,7 +5919,8 @@ fn zone_export(state: tauri::State<DbState>, session: String) -> Result<Vec<Stri
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Зона".to_string());
-    let dir = data_root().join("отчёты").join("Зоны").join(name);
+    let ts = session_started_at(&db, &session);
+    let dir = report_day_dir("Зоны", &name, ts).join(safe_folder_name(&name));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let csv = dir.join("Зоны_игроки.csv");
@@ -5993,16 +6071,9 @@ fn gvg_period_pdf(
     let death_info = gvg::deaths(&db, &sessions, &filter)?;
     let death_all = gvg::deaths(&db, &sessions, "")?;
     let structs = gvg::structures_many(&db, &sessions, &filter)?;
+    let ts = sessions.first().and_then(|s| session_started_at(&db, s));
     drop(db);
-    let dir = if sessions.len() == 1 {
-        let name = Path::new(&sessions[0])
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "ГВГ".to_string());
-        data_root().join("отчёты").join("ГВГ").join(safe_folder_name(&name))
-    } else {
-        data_root().join("отчёты").join("ГВГ").join("объединённый")
-    };
+    let dir = report_day_dir("ГВГ", &filter, ts);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
     let tag = match date {
@@ -6067,13 +6138,14 @@ fn gvg_pdf(
     if report.events.is_empty() {
         return Err("в записи нет драконов ГВГ".to_string());
     }
+    let ts = session_started_at(&db, &session);
     let db_path = db.path().to_path_buf();
     drop(db);
     let name = Path::new(&session)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "ГВГ".to_string());
-    let dir = data_root().join("отчёты").join("ГВГ").join(name);
+    let dir = report_day_dir("ГВГ", &name, ts).join(safe_folder_name(&name));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
 
@@ -7846,6 +7918,31 @@ mod tests {
         assert_eq!(msk_date(0), "");
         // 06.12.2026 20:17:10 МСК = 1_796_577_430.
         assert_eq!(msk_date(1_796_577_430), "06.12.2026");
+    }
+
+    #[test]
+    fn report_names_map_to_day_folders() {
+        // Имена отчётов и записей → папка даты отчётов.
+        assert_eq!(day_folder_name("ГВГ_Хроника_17.12.2026_20_00", None), "2026-12-17");
+        assert_eq!(day_folder_name("13-12-2026 21-52 мeшок", None), "2026-12-13");
+        assert_eq!(day_folder_name("Арена_16-12-2026_22-30", None), "2026-12-16");
+        // Период без даты: дата берётся из начала записи.
+        assert_eq!(day_folder_name("20:00", Some(1_796_577_430)), "2026-12-06");
+        // Дата без года дополняется текущим годом.
+        let (y, ..) = msk_ymd(now_ts() as i64);
+        assert_eq!(
+            day_folder_name(&report_day_hint("13.12 ГВГ объединенный"), None),
+            format!("{y}-12-13")
+        );
+        // Полная дата не меняется.
+        assert_eq!(
+            report_day_hint("ГВГ_Хроника_17.12.2026_20_00"),
+            "ГВГ_Хроника_17.12.2026_20_00"
+        );
+        assert_eq!(report_section("ГВГ_Хроника_17.12.2026_20_00"), "ГВГ");
+        assert_eq!(report_section("Арена_16-12-2026_22-30"), "Арена");
+        assert_eq!(report_section("Чат"), "Чат");
+        assert_eq!(report_section("нечто"), "Прочее");
     }
 
     #[test]

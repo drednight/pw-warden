@@ -16,6 +16,7 @@ import {
 } from "./gvg-chronicle-core";
 import type { ChronicleData } from "./gvg-chronicle-core";
 import { buildChronicleMarkdown, buildChroniclePrintHtml } from "./gvg-chronicle-export";
+import { renderDrill } from "./gvg-chronicle-details";
 
 const event: GvgEventRef = {
   date: "17.12.2026",
@@ -133,6 +134,12 @@ const data: ChronicleData = {
             ],
             skills: [],
             killer: "Герой",
+            casualties: [
+              { id: 3, nick: "Упавший", class: "Маг", clan: "Eternals", before: 12, at: null, time_text: "20:00:00", killer: 2, killer_nick: "Враг", killer_class: "Маг", killer_clan: "Aura", damage: 0, hits: 0, controlled: false, control_at: null, control: "" },
+            ],
+            mass: [
+              { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 3568, skill_name: "Великое рассеивание", targets: 3, on_dragon: true, burst: 3, source: "данные+список", at: 5, deadly: false },
+            ],
           },
         ],
         coverage: { damage: 2, seen: 2, chat: 0, players: 2 },
@@ -421,6 +428,10 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(md).toContain("## Журнал событий");
     expect(md).toContain("## Смерти");
     expect(md).toContain("## Карта и видео");
+    expect(md).toContain("## Дракон подробно");
+    expect(md).toContain("#### Не смогли бить дракона");
+    expect(md).toContain("| −12 с до дракона |");
+    expect(md).toContain("Великое рассеивание");
     expect(md).toContain("| Герой |");
     expect(md).toContain("| 00:12 | Герой | Враг | Aura |");
   });
@@ -433,5 +444,27 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(html).toContain('src="data:image/png;base64,AAAA"');
     expect(html).toContain("Великий дракон");
     expect(html).toContain("Герой");
+  });
+});
+
+describe("Дракон подробно: фильтры", () => {
+  const range = mapRange(map);
+  it("фильтрует массовые навыки по клану, классу и попаданию по дракону", () => {
+    const all = renderDrill("dragons", { data, range });
+    expect(all).toContain("Массовые навыки");
+    expect(all).toContain("Великое рассеивание");
+    const aura = renderDrill("dragons", {
+      data,
+      range,
+      massFilter: { dragonOnly: true, clan: "Aura", class: "Маг" },
+    });
+    expect(aura).toContain("Великое рассеивание");
+    const other = renderDrill("dragons", {
+      data,
+      range,
+      massFilter: { dragonOnly: true, clan: "Eternals", class: "" },
+    });
+    expect(other).not.toContain("Великое рассеивание");
+    expect(other).toContain("Нет строк под фильтром");
   });
 });
