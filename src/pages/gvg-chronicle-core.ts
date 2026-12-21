@@ -225,6 +225,10 @@ export function mapRange(m: GvgMap): ChronicleRange {
   for (const d of m.dragons ?? []) {
     for (const p of d.points ?? []) touch(p[0]);
   }
+  // Начало ГВГ — вход в локацию, а не время до него.
+  if (m.entry != null && Number.isFinite(m.entry) && Number.isFinite(t1) && m.entry < t1) {
+    t0 = Math.max(t0, m.entry);
+  }
   if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) {
     return { t0: 0, t1: 1, duration: 1 };
   }

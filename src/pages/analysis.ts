@@ -4965,6 +4965,10 @@ async function drawMap(
     if (a < tMin) tMin = a;
     if (b > tMax) tMax = b;
   }
+  // Начало ГВГ — вход в локацию, а не время до него.
+  if (m.entry != null && Number.isFinite(m.entry) && m.entry < tMax) {
+    tMin = Math.max(tMin, m.entry);
+  }
   if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
     tMin = 0;
     tMax = 1;

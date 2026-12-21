@@ -955,6 +955,8 @@ export interface GvgDeaths {
 }
 
 export interface GvgMap {
+  /** Вход в локацию: начало отсчёта времени ГВГ `00:00`. */
+  entry?: number | null;
   min_x: number;
   max_x: number;
   min_z: number;

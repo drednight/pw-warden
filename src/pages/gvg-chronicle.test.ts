@@ -353,6 +353,10 @@ describe("ГВГ · Хроника: ядро", () => {
     expect(kpi.dragons).toBe(1);
     expect(kpi.scripts).toBe(15000);
     expect(kpi.machineSeconds).toBe(30);
+    // Начало ГВГ — вход в локацию, а не время до него.
+    const fromEntry = mapRange({ ...map, entry: 1010 });
+    expect(fromEntry.t0).toBe(1010);
+    expect(fromEntry.duration).toBe(20);
   });
 
   it("строит ленту событий с фазами, драконом и смертью", () => {

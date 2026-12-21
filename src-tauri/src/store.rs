@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 5;
@@ -283,6 +283,26 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
             }
         }
         version = 19;
+    }
+    if version < 20 {
+        // Колонки, добавленные в старые таблицы без отдельного шага миграции:
+        // без них импорт новой записи падает (например, effect_events.flags).
+        for (table, column, ddl) in [
+            ("effect_events", "flags", "ALTER TABLE effect_events ADD COLUMN flags TEXT NOT NULL DEFAULT '';"),
+            ("effect_events", "source_owner", "ALTER TABLE effect_events ADD COLUMN source_owner INTEGER;"),
+            ("effect_events", "target_owner", "ALTER TABLE effect_events ADD COLUMN target_owner INTEGER;"),
+            ("effect_events", "stream", "ALTER TABLE effect_events ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;"),
+            ("skill_casts", "source_owner", "ALTER TABLE skill_casts ADD COLUMN source_owner INTEGER;"),
+            ("skill_casts", "target_owner", "ALTER TABLE skill_casts ADD COLUMN target_owner INTEGER;"),
+            ("skill_casts", "stream", "ALTER TABLE skill_casts ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;"),
+            ("heal_events", "source_owner", "ALTER TABLE heal_events ADD COLUMN source_owner INTEGER;"),
+            ("heal_events", "target_owner", "ALTER TABLE heal_events ADD COLUMN target_owner INTEGER;"),
+            ("heal_events", "stream", "ALTER TABLE heal_events ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;"),
+            ("deaths", "stream", "ALTER TABLE deaths ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;"),
+        ] {
+            ensure_column(conn, table, column, ddl)?;
+        }
+        version = 20;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))

@@ -1,6 +1,7 @@
 /** «Расшифровка»: записи, pcap, ключи, объединение и восстановление. */
-import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, onDecodeProgress, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording, ingestStart, ingestStatus, ingestStop, settingsGet, settingsSave } from "../api";
+import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, inTauri, mergePcaps, onDecodeProgress, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording, ingestStart, ingestStatus, ingestStop, settingsGet, settingsSave } from "../api";
 import type { DecodeProgress } from "../api";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc, mskTime, weekLabel, weekStartOf } from "../util";
 import { groupRecordingsByDay } from "./rec-groups";
@@ -18,6 +19,8 @@ const STAGE_LABEL: Record<DecodeProgress["status"], string> = {
 
 /** Отписка от прогресса расшифровки между переходами по страницам. */
 let decodeProgressUn: (() => void) | undefined;
+/** Отписка от перетаскивания файлов между переходами по страницам. */
+let dragDropUn: (() => void) | undefined;
 
 export async function renderDecode(): Promise<PageResult> {
   const recs = await recordings();
@@ -96,6 +99,10 @@ export async function renderDecode(): Promise<PageResult> {
           <button class="btn" id="merge-pcap" title="Склеить несколько pcap/pcapng в одну запись для более точной статистики">Объединить pcap…</button>
           <button class="btn" id="add-keys" title="Только дописать ключи в общий файл">Добавить только ключи…</button>
         </div>
+        <div id="drop-zone" class="drop-zone" title="pcap/pcapng и ключи .txt">
+          <b>Перетащите файлы сюда</b>
+          <span>pcap/pcapng (можно несколько) и ключи .txt — объединю в одну запись</span>
+        </div>
       </div></details>
 
       <details class="card"><summary style="cursor:pointer;padding:10px 12px;font-weight:600">Восстановить ключ</summary><div class="bd">
@@ -120,6 +127,8 @@ export async function renderDecode(): Promise<PageResult> {
 
       decodeProgressUn?.();
       decodeProgressUn = undefined;
+      dragDropUn?.();
+      dragDropUn = undefined;
       void onDecodeProgress((p) => {
         if (!progressBox || !progressFill || !progressText) return;
         progressBox.hidden = false;
@@ -568,14 +577,8 @@ export async function renderDecode(): Promise<PageResult> {
           }
         }
       });
-      root.querySelector("#merge-pcap")?.addEventListener("click", async () => {
-        const files = await pickFiles(["pcap", "pcapng"]);
-        if (files.length < 2) {
-          log("для объединения выберите хотя бы два pcap/pcapng");
-          return;
-        }
-        // Ключи — необязательный второй шаг; отмена оставляет рукопожатия.
-        const keys = (await pickFiles(["txt"]))[0];
+      /** Объединить pcap в одну запись, расшифровать и обновить список. */
+      const mergeAndDecode = async (files: string[], keys?: string) => {
         try {
           const stem = (files[0].split(/[\\/]/).pop() || "ГВГ").replace(/\.(pcapng|pcap)$/i, "");
           const name = prompt("Название объединённой записи", `${stem} — объединённая`);
@@ -589,7 +592,48 @@ export async function renderDecode(): Promise<PageResult> {
         } catch (e) {
           log(String(e));
         }
+      };
+      root.querySelector("#merge-pcap")?.addEventListener("click", async () => {
+        const files = await pickFiles(["pcap", "pcapng"]);
+        if (files.length < 2) {
+          log("для объединения выберите хотя бы два pcap/pcapng");
+          return;
+        }
+        // Ключи — необязательный второй шаг; отмена оставляет рукопожатия.
+        const keys = (await pickFiles(["txt"]))[0];
+        await mergeAndDecode(files, keys);
       });
+      // Перетаскивание файлов в окно: сразу объединяем и расшифровываем.
+      if (inTauri()) {
+        const dropZone = root.querySelector<HTMLElement>("#drop-zone");
+        void getCurrentWebview()
+          .onDragDropEvent((ev) => {
+            if (!root.isConnected) {
+              dragDropUn?.();
+              dragDropUn = undefined;
+              return;
+            }
+            const payload = ev.payload;
+            if (payload.type === "over" || payload.type === "enter") {
+              dropZone?.classList.add("over");
+            } else if (payload.type === "leave") {
+              dropZone?.classList.remove("over");
+            } else if (payload.type === "drop") {
+              dropZone?.classList.remove("over");
+              const paths = payload.paths ?? [];
+              const pcaps = paths.filter((p) => /\.(pcapng|pcap)$/i.test(p));
+              const keys = paths.find((p) => /\.txt$/i.test(p));
+              if (pcaps.length < 2) {
+                log("перетащите хотя бы два pcap/pcapng (и при желании .txt с ключами)");
+                return;
+              }
+              void mergeAndDecode(pcaps, keys);
+            }
+          })
+          .then((un) => {
+            dragDropUn = un;
+          });
+      }
       root.querySelector("#add-keys")?.addEventListener("click", async () => {
         for (const k of await pickFiles(["txt"])) {
           log("импорт ключей " + k);

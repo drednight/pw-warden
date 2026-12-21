@@ -857,6 +857,9 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GvgMap {
+    /// Вход в локацию: первая точка своего трека (или самая ранняя на карте).
+    /// От неё считается время ГВГ `00:00`.
+    pub entry: Option<f64>,
     pub min_x: f32,
     pub max_x: f32,
     pub min_z: f32,
@@ -1257,6 +1260,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
     }
     if by_id.is_empty() && machine_pts.is_empty() {
         return Ok(GvgMap {
+            entry: None,
             min_x: 0.0,
             max_x: 1.0,
             min_z: 0.0,
@@ -1453,7 +1457,9 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         })
         .collect::<Vec<_>>();
     let machine_count = machines.len();
+    let entry = map_entry(&self_tracks, &tracks, &machines, &dragons);
     Ok(GvgMap {
+        entry,
         min_x,
         max_x,
         min_z,
@@ -1477,6 +1483,27 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             "В локации: {kept} точек; вне поля скрыто: {hidden}. Игроков: {players}; драконов: {dragon_count}; машин: {machine_count}.",
         ),
     })
+}
+
+/// Вход в локацию: первая точка своего трека наблюдателя, иначе самая
+/// ранняя точка карты. От неё отсчитывается время ГВГ `00:00`.
+fn map_entry(
+    self_tracks: &[MapTrack],
+    tracks: &[MapTrack],
+    machines: &[MapTrack],
+    dragons: &[MapTrack],
+) -> Option<f64> {
+    let first = |list: &[MapTrack]| {
+        list.iter()
+            .filter_map(|t| t.points.first().map(|p| p[0]))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let own = first(self_tracks);
+    if own.is_finite() {
+        return Some(own);
+    }
+    let any = first(tracks).min(first(machines)).min(first(dragons));
+    any.is_finite().then_some(any)
 }
 
 /// Границы карты по драконам и машинам: позиции до входа в локацию и после
@@ -2100,6 +2127,7 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
     }
     if maps.is_empty() {
         return Ok(GvgMap {
+            entry: None,
             min_x: 0.0,
             max_x: 1.0,
             min_z: 0.0,
@@ -2272,7 +2300,12 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
     tracks.sort_by(|a, b| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()));
     let points = tracks.iter().map(|t| t.points.len()).sum::<usize>()
         + machines.values().map(|t| t.points.len()).sum::<usize>();
+    let self_track_list: Vec<MapTrack> = self_tracks.into_values().collect();
+    let dragon_list: Vec<MapTrack> = dragons.into_values().collect();
+    let machine_list: Vec<MapTrack> = machines.into_values().collect();
+    let entry = map_entry(&self_track_list, &tracks, &machine_list, &dragon_list);
     Ok(GvgMap {
+        entry,
         min_x,
         max_x,
         min_z,
@@ -2283,8 +2316,8 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
             .collect(),
         players: tracks.len(),
         tracks,
-        dragons: dragons.into_values().collect(),
-        machines: machines.into_values().collect(),
+        dragons: dragon_list,
+        machines: machine_list,
         deaths: deaths(db, sessions, period)
             .map(|r| r.deaths)
             .unwrap_or_default(),
@@ -2295,7 +2328,7 @@ pub fn map_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgMap, St
         points,
         recorder_id,
         recorder_nick,
-        self_tracks: self_tracks.into_values().collect(),
+        self_tracks: self_track_list,
         observers: observers.into_values().collect(),
         periods: periods.into_iter().collect(),
         note: format!("объединено записей: {}", sessions.len()),

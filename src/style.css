@@ -1097,3 +1097,11 @@ body.chr-modal-open { overflow: hidden; }
   .chr-modal-tools { width: 100%; justify-content: flex-start; }
   .chr-notes > div { grid-template-columns: 1fr; }
 }
+
+.drop-zone {
+  margin-top: 10px; padding: 14px; border: 1.5px dashed var(--border); border-radius: 9px;
+  display: flex; flex-direction: column; gap: 3px; align-items: center; text-align: center;
+  color: var(--muted); font-size: 12px; transition: border-color .15s, background .15s;
+}
+.drop-zone b { color: var(--text); font-size: 13px; }
+.drop-zone.over { border-color: var(--accent); background: rgba(122, 162, 247, .12); }
