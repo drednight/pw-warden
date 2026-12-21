@@ -3,7 +3,7 @@
 //! Все смещения — абсолютные, от начала расшифрованного потока. Это нужно,
 //! чтобы из базы можно было открыть конкретное место в `s2c.bin`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::frame::Pkt;
 
@@ -71,8 +71,7 @@ impl Table {
         std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    pub fn write_provenance(&self, path: &std::path::Path) -> Result<(), String> {
-        let mut text = String::new();
+    pub fn write_provenance(&self, path: &std::path::Path) -> Result<(), String> {        let mut text = String::new();
         for (i, row) in self.rows.iter().enumerate() {
             let cells: Vec<serde_json::Value> = row
                 .cells
@@ -100,6 +99,114 @@ impl Table {
         }
         std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
+}
+
+/// Карта «навык → класс» из `resources/class_skills.json`.
+///
+/// Собрана по реальным применениям в базе: для каждого ID доля одного класса
+/// ≥ 95%, плюс явно проверенные 3786 и 7879 Убийцы. Правило исправляет ранее
+/// записанный класс; файл можно пополнять вручную.
+fn class_skills() -> &'static HashMap<u32, String> {
+    use std::sync::OnceLock;
+    static MAP: OnceLock<HashMap<u32, String>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        serde_json::from_str(include_str!("../../resources/class_skills.json"))
+            .unwrap_or_default()
+    })
+}
+
+/// Класс по применённым навыкам: ID -> (класс, последнее смещение).
+///
+/// Если классовых навыков разных классов несколько, побеждает частый.
+pub fn class_fixes(casts: &[(u32, u32, usize)]) -> BTreeMap<u32, (String, usize)> {
+    // Персонаж -> класс -> (сколько применений, последнее смещение).
+    let mut votes: BTreeMap<u32, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
+    for (caster, skill, offset) in casts {
+        // WID без флагов; призывы и мобы персонажами не считаем.
+        let caster = *caster & 0x7FFF_FFFF;
+        if caster == 0
+            || ((caster & 0x1FFF_FFFF) >> 20) == 0x7F
+            || (caster & 0xFFFF_0000) == 0x2000_0000
+        {
+            continue;
+        }
+        if let Some(class) = class_skills().get(skill) {
+            let e = votes
+                .entry(caster)
+                .or_default()
+                .entry(class.clone())
+                .or_insert((0, *offset));
+            e.0 += 1;
+            e.1 = *offset;
+        }
+    }
+    votes
+        .into_iter()
+        .filter_map(|(id, classes)| {
+            classes
+                .into_iter()
+                .max_by_key(|(_, (n, _))| *n)
+                .map(|(class, (_, offset))| (id, (class, offset)))
+        })
+        .collect()
+}
+
+/// Привести классы персонажей к применённым классовым навыкам.
+///
+/// Если персонаж применил навык, характерный только для одного класса,
+/// класс записывается заново — даже если раньше был записан другой.
+/// ID цели не используется: класс определяется по применившему.
+/// `casts` — (ID персонажа, ID навыка, смещение применения в потоке).
+/// Возвращает число изменённых или добавленных строк.
+pub fn infer_classes_from_casts(table: &mut Table, casts: &[(u32, u32, usize)]) -> usize {
+    let fixes = class_fixes(casts);
+    let mut changed = 0;
+    for (id, (class, offset)) in fixes {
+        let key = id.to_string();
+        match table
+            .rows
+            .iter_mut()
+            .find(|r| r.cells.first().map(|c| c.text == key).unwrap_or(false))
+        {
+            Some(row) => {
+                if let Some(cell) = row.cells.get_mut(2) {
+                    if cell.text != class {
+                        cell.text = class.to_string();
+                        cell.offset = offset;
+                        cell.length = 0;
+                        changed += 1;
+                    }
+                }
+            }
+            None => {
+                table.rows.push(Row {
+                    cells: vec![
+                        Cell {
+                            text: key,
+                            num: Some(id as f64),
+                            offset: 0,
+                            length: 0,
+                        },
+                        Cell {
+                            text: String::new(),
+                            num: None,
+                            offset: 0,
+                            length: 0,
+                        },
+                        Cell {
+                            text: class.to_string(),
+                            num: None,
+                            offset,
+                            length: 0,
+                        },
+                    ],
+                    packet_offset: offset,
+                });
+                changed += 1;
+            }
+        }
+    }
+    changed
 }
 
 fn csv_escape(s: &str) -> String {
@@ -224,7 +331,7 @@ fn find_magic(b: &[u8]) -> Vec<usize> {
 pub fn class_name(v: u8) -> String {
     const NAMES: [&str; 17] = [
         "Воин", "Маг", "Шаман", "Друид", "Оборотень", "Убийца", "Лучник", "Жрец",
-        "Страж", "Мистик", "Гост", "Жнец", "Стрелок", "Паладин", "Странник", "Бард",
+        "Страж", "Мистик", "Призрак", "Жнец", "Стрелок", "Паладин", "Странник", "Бард",
         "Дух Крови",
     ];
     NAMES.get(v as usize).copied().unwrap_or("").to_string()
@@ -1130,6 +1237,30 @@ fn dedup_by_col(table: &mut Table, col: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_is_inferred_from_class_skills() {
+        let mut t = Table::new("classes", &["id", "Никнейм", "Класс"]);
+        t.rows.push(Row {
+            cells: vec![
+                Cell { text: "1".into(), num: Some(1.0), offset: 0, length: 0 },
+                Cell { text: "А".into(), num: None, offset: 0, length: 0 },
+                Cell { text: "Воин".into(), num: None, offset: 0, length: 0 },
+            ],
+            packet_offset: 0,
+        });
+        // 1: класс исправляется по навыку, 2 добавляется один раз, 3 не классово.
+        let changed = infer_classes_from_casts(
+            &mut t,
+            &[(1, 7879, 10), (2, 3786, 20), (2, 3786, 30), (3, 100, 40)],
+        );
+        assert_eq!(changed, 2);
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0].cells[2].text, "Убийца", "старый класс должен замениться");
+        assert_eq!(t.rows[0].cells[2].offset, 10);
+        assert_eq!(t.rows[1].cells[0].text, "2");
+        assert_eq!(t.rows[1].cells[2].text, "Убийца");
+    }
 
     #[test]
     fn card_items_reads_slot_durability() {

@@ -4,10 +4,12 @@ import {
   buildChronicleBeats,
   buildChronicleRhythm,
   chronicleClans,
+  chronicleDragonDamage,
   chronicleDragons,
   chronicleHealers,
   chronicleKpis,
   chronicleStem,
+  chronicleTopPlayers,
   constellationPlayers,
   mapRange,
   topJournalRows,
@@ -297,6 +299,37 @@ const data: ChronicleData = {
   map,
 };
 
+const dataWithRows: ChronicleData = {
+  ...data,
+  report: {
+    ...data.report,
+    summary: {
+      dragons: [
+        { n: 1, name: "Дракон", title: "Великий дракон", event: "20:00", date: "17.12.2026", total: 300000 },
+        { n: 2, name: "Дракон", title: "Второй дракон", event: "20:00", date: "17.12.2026", total: 100000 },
+      ],
+      clans: [
+        {
+          name: "Eternals",
+          damage: 250000,
+          players: 1,
+          rows: [
+            { rank: 1, id: 1, nick: "Герой", class: "Воин", clan: "Eternals", by_dragon: [200000, 50000], dragons: 2, damage: 250000, share: 62.5 },
+          ],
+        },
+        {
+          name: "Aura",
+          damage: 150000,
+          players: 1,
+          rows: [
+            { rank: 1, id: 2, nick: "Враг", class: "Маг", clan: "Aura", by_dragon: [100000, 50000], dragons: 2, damage: 150000, share: 37.5 },
+          ],
+        },
+      ],
+    },
+  },
+};
+
 describe("ГВГ · Хроника: ядро", () => {
   it("считает диапазон карты и KPI", () => {
     const r = mapRange(map);
@@ -332,6 +365,26 @@ describe("ГВГ · Хроника: ядро", () => {
     expect(rhythm.points.reduce((n, p) => n + p.deaths, 0)).toBe(1);
   });
 
+  it("агрегирует урон по драконам и топ-5 игроков", () => {
+    const dd = chronicleDragonDamage(dataWithRows);
+    expect(dd).toHaveLength(2);
+    expect(dd[0].total).toBe(300000);
+    expect(dd[0].players).toBe(2);
+    expect(dd[0].clans).toBe(2);
+    expect(dd[0].share).toBeCloseTo(75, 1);
+    expect(dd[0].top[0].nick).toBe("Герой");
+    expect(dd[0].top[0].share).toBeCloseTo(66.67, 1);
+    expect(dd[1].top.map((p) => p.nick)).toEqual(["Враг", "Герой"]);
+    const top = chronicleTopPlayers(dataWithRows, 5);
+    expect(top[0].nick).toBe("Герой");
+    expect(top[0].dragons).toBe(2);
+    expect(top[1].nick).toBe("Враг");
+    // Без разбивки в сводке топ строится по отчёту игроков.
+    const fallback = chronicleTopPlayers(data, 1);
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0].nick).toBe("Герой");
+  });
+
   it("группирует кланы, драконов, лекарей и игроков", () => {
     const clans = chronicleClans(data);
     expect(clans[0].name).toBe("Eternals");
@@ -345,6 +398,10 @@ describe("ГВГ · Хроника: ядро", () => {
     expect(healers[0].topTarget).toBe("Герой");
     const stars = constellationPlayers(data);
     expect(stars[0].nick).toBe("Герой");
+    // Фильтр класса применяется до отбора топ-22.
+    const warriors = constellationPlayers(data, "Воин");
+    expect(warriors.length).toBe(1);
+    expect(warriors[0].class).toBe("Воин");
     const rows = topJournalRows(data.journal, "лечение");
     expect(rows).toHaveLength(1);
     expect(rows[0].skill_name).toBe("Свет");

@@ -4,6 +4,7 @@ src-tauri/target/
 src-tauri/gen/
 recorder/src-tauri/target/
 recorder/src-tauri/gen/
+recorder-build/
 *.log
 # Записи и тестовые данные живут только локально в Данные\Записи.
 # В git не попадают ни pcap, ни расшифровка, ни таблицы.

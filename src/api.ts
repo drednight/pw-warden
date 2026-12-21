@@ -885,6 +885,8 @@ export interface Settings {
   auto_decode: boolean;
   map_stand_sec: number;
   map_towers?: boolean;
+  ingest_port?: number;
+  ingest_token?: string;
 }
 
 /** Настройки приложения. */
@@ -900,9 +902,18 @@ export async function settingsSave(
   autoDecode: boolean,
   mapStandSec: number,
   mapTowers?: boolean,
+  ingestPort?: number,
+  ingestToken?: string,
 ): Promise<void> {
   if (!inTauri()) return;
-  await invoke("settings_save", { myNick, autoDecode, mapStandSec, mapTowers: mapTowers ?? null });
+  await invoke("settings_save", {
+    myNick,
+    autoDecode,
+    mapStandSec,
+    mapTowers: mapTowers ?? null,
+    ingestPort: ingestPort ?? null,
+    ingestToken: ingestToken ?? null,
+  });
 }
 
 /** Происхождение значений: откуда взято поле персонажа или гильдии. */
@@ -990,6 +1001,8 @@ export interface DecodeProgress {
   percent?: number | null;
   /** Идёт ли задача прямо сейчас. */
   running?: boolean;
+  /** Текущая задача и очередь: каждую запись можно отменить отдельно. */
+  items?: { path: string; name: string; running: boolean }[];
 }
 
 /** Прогресс фоновой расшифровки. Возвращает функцию отписки. */
@@ -1014,6 +1027,12 @@ export async function onIncomingChanged(cb: () => void): Promise<() => void> {
 export async function cancelDecode(): Promise<boolean> {
   if (!inTauri()) return false;
   return invoke<boolean>("cancel_decode");
+}
+
+/** Отменить одну запись в очереди расшифровки (текущую или ожидающую). */
+export async function cancelDecodeJob(path: string): Promise<string> {
+  if (!inTauri()) return "очередь доступна только в приложении PW Warden";
+  return invoke<string>("cancel_decode_job", { path });
 }
 
 /** Идёт ли фоновая расшифровка прямо сейчас. */
@@ -1076,6 +1095,24 @@ export async function liveStop(): Promise<string> {
 export async function liveStatus(): Promise<string | null> {
   if (!inTauri()) return null;
   return invoke<string | null>("live_status");
+}
+
+/** Запустить приём записей от Recorder (ZIP по HTTP). Возвращает адрес. */
+export async function ingestStart(port: number, token: string): Promise<string> {
+  if (!inTauri()) throw new Error("приём записей доступен только в приложении PW Warden");
+  return invoke<string>("ingest_start", { port, token });
+}
+
+/** Остановить приём записей. */
+export async function ingestStop(): Promise<boolean> {
+  if (!inTauri()) return false;
+  return invoke<boolean>("ingest_stop");
+}
+
+/** Адрес запущенного приёма, если он идёт. */
+export async function ingestStatus(): Promise<string | null> {
+  if (!inTauri()) return null;
+  return invoke<string | null>("ingest_status");
 }
 
 /** Остановить запись и вернуть путь к pcap (для авторазбора). */

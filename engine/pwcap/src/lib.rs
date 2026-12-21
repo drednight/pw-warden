@@ -8,6 +8,7 @@ pub mod keys;
 pub mod net;
 pub mod pcapio;
 pub mod protocol;
+mod snapshot;
 pub mod sinks;
 pub mod stream;
 

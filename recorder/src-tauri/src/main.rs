@@ -56,11 +56,19 @@ struct Status {
 struct StopInfo {
     folder: String,
     keys: usize,
+    /// ZIP, собранный сразу после записи (пусто, если не удалось).
+    zip: String,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct Settings {
     nick: String,
+    /// Адрес приёма в PW Warden: http://<ip>:<порт>/upload
+    #[serde(default)]
+    server_url: String,
+    /// Токен приёма (x-token).
+    #[serde(default)]
+    server_token: String,
 }
 
 fn app_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -197,15 +205,62 @@ fn recording_root(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn settings_get(app: tauri::AppHandle) -> String {
-    load_settings(&app).nick
+fn settings_get(app: tauri::AppHandle) -> Settings {
+    load_settings(&app)
 }
 
 #[tauri::command]
-fn settings_save(app: tauri::AppHandle, nick: String) -> Result<(), String> {
+fn settings_save(
+    app: tauri::AppHandle,
+    nick: String,
+    server_url: Option<String>,
+    server_token: Option<String>,
+) -> Result<(), String> {
     let mut s = load_settings(&app);
     s.nick = nick.trim().to_string();
+    if let Some(v) = server_url {
+        s.server_url = v.trim().to_string();
+    }
+    if let Some(v) = server_token {
+        s.server_token = v.trim().to_string();
+    }
     save_settings(&app, &s)
+}
+
+/// Отправить готовый ZIP на сервер приёма PW Warden.
+#[tauri::command]
+fn upload_recording(app: tauri::AppHandle, zip: String) -> Result<String, String> {
+    let s = load_settings(&app);
+    upload_zip(&zip, &s.server_url, &s.server_token)
+}
+
+fn upload_zip(zip: &str, url: &str, token: &str) -> Result<String, String> {
+    if url.trim().is_empty() {
+        return Err("не задан адрес сервера: впишите его в поле «Сервер приёма»".into());
+    }
+    if !Path::new(zip).is_file() {
+        return Err(format!("ZIP не найден: {zip}"));
+    }
+    let ps = |s: &str| s.replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $r = Invoke-WebRequest -Uri '{}' -Method Post -InFile '{}' -Headers @{{'x-token'='{}'}} -ContentType 'application/zip' -UseBasicParsing; $r.Content",
+        ps(url),
+        ps(zip),
+        ps(token)
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .output()
+        .map_err(|e| format!("не удалось запустить PowerShell: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "не удалось отправить ZIP".into()
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[tauri::command]
@@ -356,9 +411,14 @@ fn finish(app: &tauri::AppHandle, h: CaptureHandle) -> Result<StopInfo, String> 
         note,
     );
     std::fs::write(h.folder.join("описание.txt"), info).map_err(|e| e.to_string())?;
+    // Сразу собираем ZIP: помощнику останется только отправить файл.
+    let zip = pack_zip(app, &h.folder.display().to_string())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     Ok(StopInfo {
         folder: h.folder.display().to_string(),
         keys: keys.len(),
+        zip,
     })
 }
 
@@ -420,10 +480,10 @@ fn capture_status(state: State<CaptureState>) -> Result<Status, String> {
     })
 }
 
-#[tauri::command]
-fn zip_recording(app: tauri::AppHandle, path: String) -> Result<String, String> {
-    let root = app_root(&app)?;
-    let dir = PathBuf::from(&path);
+/// Упаковать папку записи в ZIP рядом с ней. Возвращает путь архива.
+fn pack_zip(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
+    let root = app_root(app)?;
+    let dir = PathBuf::from(path);
     let root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
     let dir = std::fs::canonicalize(&dir).map_err(|e| format!("папка не найдена: {e}"))?;
     if !dir.starts_with(&root) || !dir.is_dir() {
@@ -448,7 +508,12 @@ fn zip_recording(app: tauri::AppHandle, path: String) -> Result<String, String> 
     if !status.success() {
         return Err("не удалось собрать ZIP".into());
     }
-    Ok(zip.display().to_string())
+    Ok(zip)
+}
+
+#[tauri::command]
+fn zip_recording(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    pack_zip(&app, &path).map(|p| p.display().to_string())
 }
 
 #[tauri::command]
@@ -549,6 +614,7 @@ fn main() {
             stop_capture,
             capture_status,
             zip_recording,
+            upload_recording,
             open_folder
         ])
         .run(tauri::generate_context!())

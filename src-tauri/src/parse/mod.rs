@@ -10,6 +10,7 @@ pub mod deaths;
 pub mod effects;
 pub mod heals;
 pub mod frame;
+pub mod incremental;
 pub mod meta;
 pub mod positions;
 pub mod spawns;
@@ -664,6 +665,27 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let mut c2s_times = times.cursor("c2s");
     let (c2s_scan, c2s_packets) = frame::expand(&c2s, &mut c2s_times);
 
+    // Продолжение: в прошлый раз уже разобрали часть потока.
+    if let Some(cp) = incremental::load(session_dir, &s2c, &c2s) {
+        match incremental::run(
+            session_dir,
+            &s2c,
+            &c2s,
+            &s2c_scan,
+            &s2c_packets,
+            &c2s_scan,
+            &c2s_packets,
+            &cp,
+        ) {
+            Ok(report) => return Ok(report),
+            Err(_) => {
+                // Не смогли продолжить: откатываем дописанное и разбираем заново.
+                let _ = incremental::prepare_outputs(session_dir, &cp);
+                incremental::clear(session_dir);
+            }
+        }
+    }
+
     let mut tables = tables::extract(&s2c_packets, &s2c);
     let chat_lines = chat::extract(&s2c, &s2c_packets);
     let (is_arena, observer_id) = observer_context(&s2c, &s2c_packets);
@@ -691,6 +713,14 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let death_events = deaths::extract(&s2c, &s2c_packets);
     let heal_events = heals::extract(&s2c, &s2c_packets);
     let cast_events = casts::extract(&s2c, &s2c_packets);
+    // Класс по классовым навыкам: запасной источник, если пакета класса не было.
+    if let Some(classes) = tables.iter_mut().find(|t| t.name == "classes") {
+        let pairs: Vec<(u32, u32, usize)> = cast_events
+            .iter()
+            .map(|c| (c.caster, c.skill, c.offset))
+            .collect();
+        tables::infer_classes_from_casts(classes, &pairs);
+    }
     let effect_events = effects::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
     let structure_points = structures::extract(&s2c, &s2c_packets);
@@ -757,6 +787,16 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     write_coverage(&session_dir.join("покрытие.csv"), &report.s2c, &report.c2s)?;
     write_report(&session_dir.join("разбор.json"), &report)?;
 
+    let owners: BTreeMap<u32, u32> = spawn_owners.iter().map(|(k, v)| (*k, *v)).collect();
+    incremental::save(
+        session_dir,
+        &s2c,
+        &c2s,
+        &s2c_packets,
+        &c2s_packets,
+        &owners,
+        base_ts,
+    );
     Ok(report)
 }
 

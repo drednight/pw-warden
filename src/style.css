@@ -163,6 +163,14 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .list .row.on { background: var(--tile); border-color: var(--border-strong); }
 .list .row .l1 { font-size: 12.5px; color: var(--heading); display: flex; align-items: center; gap: 6px; }
 .list .row .l2 { font-size: 11px; color: var(--faint); display: flex; gap: 8px; }
+/* Очередь расшифровки: каждая запись отменяется отдельно. */
+.decode-queue { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0 4px; }
+.decode-q { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 6px 2px 3px; border-radius: 8px; border: 1px solid var(--border); background: var(--tile); font-size: 10.5px; color: var(--muted); }
+.decode-q.run { border-color: var(--accent); color: var(--text); }
+.decode-q b { font-weight: 600; color: var(--heading); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.decode-q span { color: var(--faint); }
+.decode-q-x { width: 15px; height: 15px; border-radius: 5px; border: 0; background: transparent; color: var(--faint); cursor: pointer; font-size: 11px; line-height: 1; padding: 0; }
+.decode-q-x:hover { color: #fff; background: rgba(255, 100, 100, .25); }
 .pane { flex: 1; min-width: 0; }
 .inspector { width: 300px; flex: none; border-left: 1px solid var(--border); padding-left: 12px; overflow-wrap: anywhere; }
 .inspector h3 { font-size: 13px; color: var(--heading); margin-bottom: 8px; }
@@ -398,7 +406,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .hit-out td { color: #8fb8ff; }
 .hit-in td { color: #ff9b9b; }
 
-/* ������� � ��������� ���� */
+/* Таблица в модальном окне */
 .grid-modal { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.68); display: flex; align-items: center; justify-content: center; padding: 24px; }
 .grid-modal-panel { width: min(96vw, 1500px); height: min(92vh, 950px); display: flex; flex-direction: column; overflow: hidden; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
 .grid-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
@@ -763,6 +771,12 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
 .chr-map-footer { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 10px; }
 .chr-map-status { font-size: 10.5px; color: var(--chr-faint); overflow-wrap: anywhere; flex: 1 1 180px; }
 .chr-map-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+/* Монитор класса: фильтр по классу и короткая сводка. */
+.chr-class-monitor { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 8px; font-size: 10px; color: var(--chr-muted); }
+.chr-cm-chip { display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 7px; border-radius: 8px; border: 1px solid rgba(126, 160, 224, .18); background: rgba(255, 255, 255, .03); white-space: nowrap; }
+.chr-cm-chip span { color: var(--chr-faint); }
+.chr-cm-chip b { color: #eaf2ff; font-weight: 700; }
+.chr-cm-top { display: inline-flex; flex-wrap: wrap; gap: 5px; }
 .chr-video-progress { height: 3px; border-radius: 99px; background: rgba(255, 255, 255, .05); overflow: hidden; margin-top: 8px; }
 .chr-video-progress i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--chr-gold), #ff8a65); transition: width .12s linear; }
 
@@ -926,7 +940,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
   .chr-death-clan { display: none; }
 }
 
-/* -- �������: �����������, ������� � ��������� ���� -- */
+/* -- Хроника: детализация, таблицы и модальное окно -- */
 .chr-kpis-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin: 2px 0 -4px; }
 .chr-kpis-head h2 { margin-top: 2px; font-size: 15px; color: #f2f7ff; font-weight: 700; }
 .chr-drillbar {

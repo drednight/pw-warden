@@ -86,17 +86,17 @@ pub struct Direction {
     pub reasm: Reassembler,
     pub raw: Vec<u8>,
     pub state: State,
-    rc4: Option<Rc4>,
-    mppc: Option<MppcDecoder>,
-    pbuf: Vec<u8>,
-    plain_override: Option<usize>,
-    index: u64,
+    pub(crate) rc4: Option<Rc4>,
+    pub(crate) mppc: Option<MppcDecoder>,
+    pub(crate) pbuf: Vec<u8>,
+    pub(crate) plain_override: Option<usize>,
+    pub(crate) index: u64,
     pub bytes_raw: u64,
     pub bytes_dec: u64,
 }
 
 impl Direction {
-    fn new(name: Dir, plain_override: Option<usize>) -> Self {
+    pub(crate) fn new(name: Dir, plain_override: Option<usize>) -> Self {
         Direction {
             name,
             reasm: Reassembler::new(),
@@ -354,13 +354,13 @@ pub struct Session {
     pub keys: Option<KeyEntry>,
     pub c2s: Direction,
     pub s2c: Direction,
-    fin: [Option<u32>; 2],
-    opcodes: HashMap<(Dir, u32), u64>,
-    t_first: f64,
+    pub(crate) fin: [Option<u32>; 2],
+    pub(crate) opcodes: HashMap<(Dir, u32), u64>,
+    pub(crate) t_first: f64,
 }
 
 impl Session {
-    fn new(conn: ConnKey, t_first: f64, ov: [Option<usize>; 2]) -> Self {
+    pub(crate) fn new(conn: ConnKey, t_first: f64, ov: [Option<usize>; 2]) -> Self {
         Session {
             conn,
             keys: None,
@@ -423,11 +423,11 @@ impl Session {
 pub struct Engine {
     keystore: Option<KeyStore>,
     sinks: Vec<Box<dyn Sink>>,
-    server_port: u16,
-    plain_override: [Option<usize>; 2],
+    pub(crate) server_port: u16,
+    pub(crate) plain_override: [Option<usize>; 2],
     log: Option<Box<dyn Fn(&str)>>,
-    sessions: HashMap<ConnKey, Session>,
-    closed: HashSet<ConnKey>,
+    pub(crate) sessions: HashMap<ConnKey, Session>,
+    pub(crate) closed: HashSet<ConnKey>,
     pub finished: Vec<Stats>,
     pub segments: u64,
 }
@@ -467,6 +467,16 @@ impl Engine {
 
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Снимок состояния для продолжения расшифровки после перезапуска.
+    pub fn snapshot(&self) -> Vec<u8> {
+        crate::snapshot::encode(self)
+    }
+
+    /// Восстановить движок из снимка; ключи снова читаются из keys.txt.
+    pub fn restore(data: &[u8], keystore: Option<KeyStore>) -> Result<Engine, String> {
+        crate::snapshot::decode(data, keystore)
     }
 
     pub fn feed_segment(&mut self, seg: &Segment) {

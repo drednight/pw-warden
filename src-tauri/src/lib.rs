@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
 mod gvg;
 mod arena;
+mod ingest;
 mod live;
 mod localtunnel;
 mod zone;
@@ -1983,7 +1984,7 @@ fn live_decoder_loop(
     engine.add_sink(Box::new(StreamSink {
         dir: streams_dir.clone(),
         files: BTreeMap::new(),
-        conns: BTreeMap::new(),
+        conns: Arc::new(Mutex::new(BTreeMap::new())),
         packets: decoded_packets,
         times: live_times.clone(),
     }));
@@ -2095,10 +2096,13 @@ struct DecodeJob {
 /// пакетной расшифровки отклонялся. Теперь задачи встают в очередь.
 struct DecodeState {
     queue: Arc<Mutex<std::collections::VecDeque<DecodeJob>>>,
-    /// Папка записи, которую обрабатывают прямо сейчас.
-    current: Arc<Mutex<Option<String>>>,
+    /// Задача, которую обрабатывают прямо сейчас.
+    current: Arc<Mutex<Option<DecodeJob>>>,
     running: Arc<AtomicBool>,
+    /// Отмена текущей задачи: после неё очередь продолжается.
     cancel: Arc<AtomicBool>,
+    /// Полная остановка: очередь очищается, текущая задача обрывается.
+    halt: Arc<AtomicBool>,
     progress: Arc<Mutex<DecodeProgress>>,
 }
 
@@ -2109,9 +2113,17 @@ impl Default for DecodeState {
             current: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            halt: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(DecodeProgress::default())),
         }
     }
+}
+
+#[derive(Clone, Default, Serialize)]
+struct DecodeQueueItem {
+    path: String,
+    name: String,
+    running: bool,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -2129,24 +2141,61 @@ struct DecodeProgress {
     percent: Option<u8>,
     /// Идёт ли задача прямо сейчас (для восстановления текста на странице).
     running: bool,
+    /// Текущая задача и очередь: каждую запись можно отменить отдельно.
+    items: Vec<DecodeQueueItem>,
+}
+
+/// Текущая задача и очередь для интерфейса.
+fn decode_queue_items(job: &DecodeState) -> Vec<DecodeQueueItem> {
+    let mut items = Vec::new();
+    if let Ok(cur) = job.current.lock() {
+        if let Some(j) = cur.as_ref() {
+            items.push(DecodeQueueItem {
+                path: j.dir.display().to_string(),
+                name: j.name.clone(),
+                running: true,
+            });
+        }
+    }
+    if let Ok(q) = job.queue.lock() {
+        for j in q.iter() {
+            items.push(DecodeQueueItem {
+                path: j.dir.display().to_string(),
+                name: j.name.clone(),
+                running: false,
+            });
+        }
+    }
+    items
 }
 
 /// Поставить задачи в очередь без повторов.
 ///
 /// Задача, которая уже выполняется или ждёт, второй раз не добавляется.
 fn enqueue_decode_jobs(job: &DecodeState, jobs: Vec<DecodeJob>) -> usize {
-    let current = job.current.lock().ok().and_then(|c| c.clone());
+    let current = job
+        .current
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|j| j.dir.clone()));
     let Ok(mut q) = job.queue.lock() else {
         return 0;
     };
+    let mut added = 0usize;
     for j in jobs {
-        let path = j.dir.display().to_string();
-        if current.as_deref() == Some(path.as_str()) || q.iter().any(|x| x.dir == j.dir) {
+        if current.as_deref() == Some(j.dir.as_path()) || q.iter().any(|x| x.dir == j.dir) {
             continue;
         }
         q.push_back(j);
+        added += 1;
     }
-    q.len()
+    let len = q.len();
+    drop(q);
+    // Новая задача после «Стоп» снова запускает очередь.
+    if added > 0 {
+        job.halt.store(false, Ordering::SeqCst);
+    }
+    len
 }
 
 /// Запустить обработчик очереди, если он ещё не идёт.
@@ -2162,17 +2211,33 @@ fn start_decode_worker(
         return;
     }
     job.cancel.store(false, Ordering::SeqCst);
+    job.halt.store(false, Ordering::SeqCst);
     let app = app.clone();
     let db = db.clone();
     let queue = job.queue.clone();
     let current = job.current.clone();
     let running = job.running.clone();
     let cancel = job.cancel.clone();
+    let halt = job.halt.clone();
     let progress = job.progress.clone();
+    let items_state = DecodeState {
+        queue: queue.clone(),
+        current: current.clone(),
+        running: running.clone(),
+        cancel: cancel.clone(),
+        halt: halt.clone(),
+        progress: progress.clone(),
+    };
     std::thread::spawn(move || {
         let mut done = 0usize;
         let mut summaries: Vec<String> = Vec::new();
         loop {
+            if halt.load(Ordering::SeqCst) {
+                if let Ok(mut q) = queue.lock() {
+                    q.clear();
+                }
+                break;
+            }
             let next = {
                 let Ok(mut q) = queue.lock() else { break };
                 match q.pop_front() {
@@ -2183,15 +2248,15 @@ fn start_decode_worker(
                     }
                 }
             };
-            if cancel.load(Ordering::SeqCst) {
-                continue;
-            }
+            // Отмена относится к одной задаче: следующая стартует с чистым флагом.
+            cancel.store(false, Ordering::SeqCst);
             if let Ok(mut c) = current.lock() {
-                *c = Some(next.dir.display().to_string());
+                *c = Some(next.clone());
             }
             let remaining = queue.lock().map(|q| q.len()).unwrap_or(0);
             let done_now = done;
             let total = done_now + 1 + remaining;
+            let items = decode_queue_items(&items_state);
             let emit = |status: &str, percent: Option<u8>, err: &str| {
                 emit_decode_progress(
                     &app,
@@ -2205,6 +2270,7 @@ fn start_decode_worker(
                         error: err.into(),
                         percent,
                         running: true,
+                        items: items.clone(),
                     },
                 );
             };
@@ -2230,13 +2296,8 @@ fn start_decode_worker(
             if let Ok(mut c) = current.lock() {
                 *c = None;
             }
-            if cancel.load(Ordering::SeqCst) {
-                if let Ok(mut q) = queue.lock() {
-                    q.clear();
-                }
-            }
         }
-        let cancelled = cancel.load(Ordering::SeqCst);
+        let cancelled = halt.load(Ordering::SeqCst);
         emit_decode_progress(
             &app,
             &progress,
@@ -2652,6 +2713,22 @@ impl PcapInput {
         }
     }
 
+    /// Открыть классический pcap и перейти к байту `offset`.
+    /// pcapng не поддерживает продолжение: для него возвращается None.
+    fn open_at(path: &str, offset: u64) -> Result<Option<Self>, String> {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| format!("{path}: {e}"))?;
+        if magic == [0x0a, 0x0d, 0x0d, 0x0a] {
+            return Ok(None);
+        }
+        let mut r = pwcap::pcapio::PcapReader::open(path).map_err(|e| e.to_string())?;
+        r.seek_to(offset).map_err(|e| e.to_string())?;
+        Ok(Some(PcapInput::Pcap(r)))
+    }
+
     fn next(&mut self) -> std::io::Result<Option<(f64, Vec<u8>)>> {
         match self {
             PcapInput::Pcap(r) => r.next_packet(),
@@ -2669,8 +2746,9 @@ impl PcapInput {
 struct StreamSink {
     dir: PathBuf,
     files: BTreeMap<String, std::fs::File>,
-    /// Соединение → номер потока (1, 2, …).
-    conns: BTreeMap<String, usize>,
+    /// Соединение → номер потока (1, 2, …). Общий с вызывающим кодом:
+    /// при продолжении расшифровки нумерация должна совпадать с прошлым запуском.
+    conns: Arc<Mutex<BTreeMap<String, usize>>>,
     packets: Arc<Mutex<u64>>,
     /// Времена пакетов по номеру потока.
     times: Arc<Mutex<BTreeMap<usize, PacketTimes>>>,
@@ -2679,11 +2757,15 @@ struct StreamSink {
 impl StreamSink {
     fn index(&mut self, conn: &pwcap::ConnKey) -> usize {
         let key = pwcap::net::conn_str(conn);
-        if let Some(i) = self.conns.get(&key) {
+        let mut conns = match self.conns.lock() {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        if let Some(i) = conns.get(&key) {
             return *i;
         }
-        let i = self.conns.len() + 1;
-        self.conns.insert(key, i);
+        let i = conns.len() + 1;
+        conns.insert(key, i);
         i
     }
 }
@@ -2695,7 +2777,12 @@ impl pwcap::Sink for StreamSink {
         let key = format!("{name}_{idx}");
         if !self.files.contains_key(&key) {
             let _ = std::fs::create_dir_all(&self.dir);
-            if let Ok(f) = std::fs::File::create(self.dir.join(format!("{key}.bin"))) {
+            // append: при продолжении расшифровки дописываем в существующий поток.
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join(format!("{key}.bin")))
+            {
                 self.files.insert(key.clone(), f);
             }
         }
@@ -2781,9 +2868,9 @@ fn parse_streams(
         return Err("нет расшифрованных потоков".into());
     }
     // Одно и то же соединение может быть снято дважды с разных интерфейсов:
-    // потоки совпадают по началу, а один короче. Оставляем самую полную копию.
+    // потоки совпадают по началу, а один короче. Оставляем самую полную копию,
+    // но файлы не переименовываем: иначе продолжение расшифровки теряет точку.
     let mut keep: Vec<usize> = Vec::new();
-    let mut dups: Vec<usize> = Vec::new();
     for idx in indexes {
         let same = keep
             .iter()
@@ -2794,25 +2881,14 @@ fn parse_streams(
                 let pos = keep.iter().position(|x| *x == k).unwrap();
                 if stream_size(streams, "s2c", idx) > stream_size(streams, "s2c", k) {
                     keep[pos] = idx;
-                    dups.push(k);
-                } else {
-                    dups.push(idx);
                 }
             }
             None => keep.push(idx),
         }
     }
-    // Дубли переименовываем, чтобы они больше не считались потоками.
-    for i in &dups {
-        for base in &names {
-            let src = streams.join(format!("{base}_{i}.bin"));
-            if src.is_file() {
-                let _ = std::fs::rename(&src, streams.join(format!("{base}_dup{i}.bin")));
-            }
-        }
-    }
     if keep.len() == 1 {
-        // Одно соединение: оставляем привычные имена s2c.bin / c2s.bin.
+        // Одно соединение: рядом с привычными именами s2c.bin / c2s.bin.
+        // Не переносим, а связываем: оригиналы нужны продолжению расшифровки.
         let idx = keep[0];
         for base in &names {
             let src = streams.join(format!("{base}_{idx}.bin"));
@@ -2821,7 +2897,9 @@ fn parse_streams(
                 if dst.exists() {
                     let _ = std::fs::remove_file(&dst);
                 }
-                std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+                if std::fs::hard_link(&src, &dst).is_err() {
+                    std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                }
             }
         }
         let t = times.get(&idx).cloned().unwrap_or_default();
@@ -2911,6 +2989,7 @@ fn merge_event_csv(
     reports: &[(PathBuf, parse::ParseReport)],
     file: &str,
     key_names: &[&str],
+    shifts: &HashMap<String, f64>,
     tol: f64,
 ) -> Result<usize, String> {
     let mut header: Vec<String> = Vec::new();
@@ -2970,19 +3049,22 @@ fn merge_event_csv(
     let pi = col("поток");
     let keys: Vec<usize> = key_names.iter().filter_map(|n| col(n)).collect();
     if let (Some(ti), Some(pi), Some(_)) = (col("время"), pi, keys.first()) {
+        // Выравниваем часы потоков: наблюдатели видят одно событие с разбросом.
+        let norm_local = |stream: &str, t: f64| t - shifts.get(stream).copied().unwrap_or(0.0);
         let mut recent: HashMap<Vec<String>, Vec<(f64, String)>> = HashMap::new();
         rows.retain(|r| {
             let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
             let stream = r.get(pi).cloned().unwrap_or_default();
+            let nt = norm_local(&stream, t);
             let k: Vec<String> = keys
                 .iter()
                 .map(|&i| r.get(i).cloned().unwrap_or_default())
                 .collect();
             let entries = recent.entry(k).or_default();
-            entries.retain(|(et, _)| t - *et <= tol + 0.5);
+            entries.retain(|(et, _)| t - *et <= tol + 12.0);
             let duplicate = entries
                 .iter()
-                .any(|(et, es)| es != &stream && (t - *et).abs() <= tol);
+                .any(|(et, es)| es != &stream && (nt - norm_local(es, *et)).abs() <= tol);
             if duplicate {
                 return false;
             }
@@ -2992,6 +3074,92 @@ fn merge_event_csv(
     }
     write_csv(&dst.join(file), &header, &rows)?;
     Ok(rows.len())
+}
+
+/// Добавить строки CSV как свидетельства для выравнивания часов потоков.
+fn add_rows_evidence(
+    ev: &mut crate::gvg::ClockEvidence,
+    rows: &[Vec<String>],
+    time: usize,
+    stream: usize,
+    key: &[usize],
+) {
+    ev.add(rows.iter().filter_map(|r| {
+        let t: f64 = r.get(time)?.parse().ok()?;
+        let s: i64 = r.get(stream)?.parse().ok()?;
+        let mut h = [0u64; 4];
+        for (i, c) in key.iter().enumerate().take(4) {
+            h[i] = crate::fnv64(r.get(*c).map(String::as_str).unwrap_or("").as_bytes());
+        }
+        Some((
+            (0usize, s),
+            t,
+            (h[0] as u32, h[1] as u32, h[2] as u32, h[3]),
+        ))
+    }));
+}
+
+/// Исправить классы в объединённой папке по применённым классовым навыкам.
+///
+/// Отдельные потоки могли записать класс раньше, чем стал виден классовый
+/// навык; после слияния правило применяется ко всей таблице целиком.
+fn fix_merged_classes(dst: &Path) -> Result<(), String> {
+    let classes = dst.join("таблицы").join("classes.csv");
+    let casts = dst.join("skill_casts.csv");
+    if !classes.is_file() || !casts.is_file() {
+        return Ok(());
+    }
+    let (ch, mut crows) = read_csv(&classes)?;
+    let (kh, krows) = read_csv(&casts)?;
+    let id_col = ch.iter().position(|x| x == "id");
+    let class_col = ch.iter().position(|x| x == "Класс");
+    let src_col = kh.iter().position(|x| x == "источник");
+    let skill_col = kh.iter().position(|x| x == "навык");
+    let off_col = kh.iter().position(|x| x == "смещение");
+    let (Some(id_col), Some(class_col), Some(src_col), Some(skill_col)) =
+        (id_col, class_col, src_col, skill_col)
+    else {
+        return Ok(());
+    };
+    let pairs: Vec<(u32, u32, usize)> = krows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.get(src_col)?.parse().ok()?,
+                r.get(skill_col)?.parse().ok()?,
+                off_col
+                    .and_then(|i| r.get(i))
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or(0),
+            ))
+        })
+        .collect();
+    let fixes = parse::tables::class_fixes(&pairs);
+    if fixes.is_empty() {
+        return Ok(());
+    }
+    for row in &mut crows {
+        if let Some(id) = row.get(id_col).and_then(|x| x.parse::<u32>().ok()) {
+            if let Some((class, _)) = fixes.get(&id) {
+                if let Some(cell) = row.get_mut(class_col) {
+                    *cell = class.to_string();
+                }
+            }
+        }
+    }
+    for (id, (class, _)) in &fixes {
+        let key = id.to_string();
+        if !crows
+            .iter()
+            .any(|r| r.get(id_col).map(|x| x == &key).unwrap_or(false))
+        {
+            let mut row = vec![String::new(); ch.len()];
+            row[id_col] = key;
+            row[class_col] = class.to_string();
+            crows.push(row);
+        }
+    }
+    write_csv(&classes, &ch, &crows)
 }
 
 /// Свести разборы отдельных соединений в общую папку.
@@ -3074,6 +3242,30 @@ fn merge_parses(
             .position(|x| x == "Время МСК")
             .unwrap_or(0);
         chat_rows.sort_by(|a, b| a.get(key).cmp(&b.get(key)));
+        // Одна реплика видна нескольким наблюдателям. Серверное время у них
+        // одинаково, а часы записи расходятся: сравниваем по «Время МСК».
+        let stream_col = chat_header.iter().position(|x| x == "поток");
+        let key_cols: Vec<usize> = ["Время МСК", "тип", "канал", "id", "автор", "текст"]
+            .iter()
+            .filter_map(|n| chat_header.iter().position(|x| x == n))
+            .collect();
+        if let (Some(sc), true) = (stream_col, key_cols.len() >= 3) {
+            let mut seen: HashMap<Vec<String>, String> = HashMap::new();
+            chat_rows.retain(|r| {
+                let k: Vec<String> = key_cols
+                    .iter()
+                    .map(|i| r.get(*i).cloned().unwrap_or_default())
+                    .collect();
+                let stream = r.get(sc).cloned().unwrap_or_default();
+                match seen.get(&k) {
+                    Some(s) if s != &stream => false,
+                    _ => {
+                        seen.insert(k, stream);
+                        true
+                    }
+                }
+            });
+        }
         write_csv(&dst.join("чат_весь.csv"), &chat_header, &chat_rows)?;
     }
     report.chat = chat_rows.len();
@@ -3094,6 +3286,54 @@ fn merge_parses(
             }));
         }
     }
+    // Общее выравнивание часов по всем свидетельствам: удары (плотно) и
+    // HP строений (точные общие маркеры: ID строения и значение HP).
+    let mut clock = crate::gvg::ClockEvidence::default();
+    {
+        let col = |name: &str| dmg_header.iter().position(|x| x == name);
+        if let (Some(ti), Some(ai), Some(gi), Some(si), Some(di), Some(pi)) = (
+            col("время"),
+            col("атакующий"),
+            col("цель"),
+            col("навык"),
+            col("урон"),
+            col("поток"),
+        ) {
+            add_rows_evidence(&mut clock, &dmg_rows, ti, pi, &[ai, gi, si, di]);
+        }
+        for (dir, _) in reports {
+            let Ok((h, rows)) = read_csv(&dir.join("structure_hp.csv")) else {
+                continue;
+            };
+            let col = |name: &str| h.iter().position(|x| x == name);
+            let (Some(ti), Some(si), Some(hi)) = (col("время"), col("строение"), col("HP")) else {
+                continue;
+            };
+            let stream = conn_of(dir).parse::<i64>().unwrap_or(0);
+            clock.add(rows.iter().filter_map(|r| {
+                let t: f64 = r.get(ti)?.parse().ok()?;
+                Some((
+                    (0usize, stream),
+                    t,
+                    (
+                        crate::fnv64(r.get(si)?.as_bytes()) as u32,
+                        crate::fnv64(r.get(hi)?.as_bytes()) as u32,
+                        0,
+                        0,
+                    ),
+                ))
+            }));
+        }
+    }
+    let clock_shifts = clock.solve();
+    let shifts_by_stream: HashMap<String, f64> = clock_shifts
+        .iter()
+        .map(|((_, s), v)| (s.to_string(), *v))
+        .collect();
+    let norm_clock = |stream: &str, t: f64| {
+        t - shifts_by_stream.get(stream).copied().unwrap_or(0.0)
+    };
+
     if !dmg_rows.is_empty() {
         // Владелец призыва мог быть записан только в одном из потоков одного
         // боя — перенесём его на все удары того же атакующего WID.
@@ -3144,6 +3384,7 @@ fn merge_parses(
             dmg_rows.retain(|r| {
                 let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
                 let stream = r.get(pi).cloned().unwrap_or_default();
+                let nt = norm_clock(&stream, t);
                 let k = (
                     r.get(ai).cloned().unwrap_or_default(),
                     r.get(gi).cloned().unwrap_or_default(),
@@ -3151,10 +3392,10 @@ fn merge_parses(
                     r.get(di).cloned().unwrap_or_default(),
                 );
                 let entries = recent.entry(k).or_default();
-                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+                entries.retain(|(et, _)| t - *et <= TOL + 12.0);
                 let duplicate = entries
                     .iter()
-                    .any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
+                    .any(|(et, es)| es != &stream && (nt - norm_clock(es, *et)).abs() <= TOL);
                 if duplicate {
                     return false;
                 }
@@ -3229,6 +3470,7 @@ fn merge_parses(
             heal_rows.retain(|r| {
                 let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
                 let stream = r.get(pi).cloned().unwrap_or_default();
+                let nt = norm_clock(&stream, t);
                 let k = (
                     r.get(si).cloned().unwrap_or_default(),
                     r.get(gi).cloned().unwrap_or_default(),
@@ -3236,10 +3478,10 @@ fn merge_parses(
                     r.get(ai).cloned().unwrap_or_default(),
                 );
                 let entries = recent.entry(k).or_default();
-                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+                entries.retain(|(et, _)| t - *et <= TOL + 12.0);
                 let duplicate = entries
                     .iter()
-                    .any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
+                    .any(|(et, es)| es != &stream && (nt - norm_clock(es, *et)).abs() <= TOL);
                 if duplicate {
                     return false;
                 }
@@ -3256,6 +3498,7 @@ fn merge_parses(
         reports,
         "skill_casts.csv",
         &["источник", "цель", "навык"],
+        &shifts_by_stream,
         2.0,
     )?;
     report.effects = merge_event_csv(
@@ -3263,339 +3506,87 @@ fn merge_parses(
         reports,
         "effect_events.csv",
         &["источник", "цель", "навык", "флаги"],
+        &shifts_by_stream,
+        2.0,
+    )?;
+    // Класс мог быть записан до появления классового навыка: сверяем после слияния.
+    fix_merged_classes(dst)?;
+
+
+    // Смерти игроков: один и тот же бой из разных потоков не складываем.
+    report.deaths = merge_event_csv(
+        dst,
+        reports,
+        "deaths.csv",
+        &["убийца", "жертва"],
+        &shifts_by_stream,
+        5.0,
+    )?;
+
+    // Позиции: точки всех потоков, часы выровнены, повторы убраны.
+    report.positions = merge_event_csv(
+        dst,
+        reports,
+        "positions.csv",
+        &["id"],
+        &shifts_by_stream,
         2.0,
     )?;
 
-    // Эффекты навыков (команда 139): строки всех соединений, по времени.
-    let mut effect_header: Vec<String> = Vec::new();
-    let mut effect_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("effect_events.csv")) {
-            if effect_header.is_empty() {
-                effect_header = h;
-                effect_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            effect_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !effect_rows.is_empty() {
-        let col = |name: &str| effect_header.iter().position(|x| x == name);
-        let propagate = |rows: &mut Vec<Vec<String>>, id_name: &str, owner_name: &str| {
-            let (Some(ii), Some(oi)) = (col(id_name), col(owner_name)) else {
-                return;
-            };
-            let mut owners: HashMap<String, String> = HashMap::new();
-            for r in rows.iter() {
-                let id = r.get(ii).cloned().unwrap_or_default();
-                let own = r.get(oi).cloned().unwrap_or_default();
-                if !id.is_empty() && !own.is_empty() {
-                    owners.entry(id).or_insert(own);
-                }
-            }
-            for r in rows.iter_mut() {
-                let id = r.get(ii).cloned().unwrap_or_default();
-                if let Some(own) = owners.get(&id) {
-                    if r.get(oi).map(String::as_str).unwrap_or_default().is_empty() {
-                        if let Some(slot) = r.get_mut(oi) {
-                            *slot = own.clone();
-                        }
-                    }
-                }
-            }
-        };
-        propagate(&mut effect_rows, "источник", "источник_владелец");
-        propagate(&mut effect_rows, "цель", "цель_владелец");
-        let key = col("время").unwrap_or(0);
-        effect_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if let (Some(ti), Some(si), Some(gi), Some(ki), Some(pi)) =
-            (col("время"), col("источник"), col("цель"), col("навык"), col("поток"))
-        {
-            const TOL: f64 = 2.0;
-            let mut recent: HashMap<(String, String, String), Vec<(f64, String)>> = HashMap::new();
-            effect_rows.retain(|r| {
-                let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-                let stream = r.get(pi).cloned().unwrap_or_default();
-                let k = (
-                    r.get(si).cloned().unwrap_or_default(),
-                    r.get(gi).cloned().unwrap_or_default(),
-                    r.get(ki).cloned().unwrap_or_default(),
-                );
-                let entries = recent.entry(k).or_default();
-                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
-                let duplicate = entries.iter().any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
-                if duplicate {
-                    return false;
-                }
-                entries.push((t, stream));
-                true
-            });
-        }
-        report.effects = effect_rows.len();
-        write_csv(&dst.join("effect_events.csv"), &effect_header, &effect_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("effect_events.csv"));
-    }
+    // Строения: одинаковые обновления HP из разных потоков — одно событие.
+    report.structures = merge_event_csv(
+        dst,
+        reports,
+        "structures.csv",
+        &["ключ", "значение"],
+        &shifts_by_stream,
+        2.0,
+    )?;
 
-    // Смерти игроков: строки всех соединений, по времени. Повтор из другого
-    // потока в пределах 2 с — тот же самый наблюдаемый бой, не складываем.
-    let mut death_header: Vec<String> = Vec::new();
-    let mut death_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("deaths.csv")) {
-            if death_header.is_empty() {
-                death_header = h;
-                death_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            death_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !death_rows.is_empty() {
-        let key = death_header.iter().position(|x| x == "время").unwrap_or(0);
-        death_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let col = |name: &str| death_header.iter().position(|x| x == name);
-        if let (Some(ti), Some(ki), Some(vi), Some(pi)) =
-            (col("время"), col("убийца"), col("жертва"), col("поток"))
-        {
-            const TOL: f64 = 5.0;
-            let mut recent: HashMap<(String, String), Vec<(f64, String)>> = HashMap::new();
-            death_rows.retain(|r| {
-                let t: f64 = r.get(ti).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-                let stream = r.get(pi).cloned().unwrap_or_default();
-                let k = (
-                    r.get(ki).cloned().unwrap_or_default(),
-                    r.get(vi).cloned().unwrap_or_default(),
-                );
-                let entries = recent.entry(k).or_default();
-                entries.retain(|(et, _)| t - *et <= TOL + 0.5);
-                let duplicate = entries
-                    .iter()
-                    .any(|(et, es)| es != &stream && (t - *et).abs() <= TOL);
-                if duplicate {
-                    return false;
-                }
-                entries.push((t, stream));
-                true
-            });
-        }
-        write_csv(&dst.join("deaths.csv"), &death_header, &death_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("deaths.csv"));
-    }
-    report.deaths = death_rows.len();
+    report.structure_attacks = merge_event_csv(
+        dst,
+        reports,
+        "structure_attacks.csv",
+        &["строение", "атакующий"],
+        &shifts_by_stream,
+        2.0,
+    )?;
 
-    // Позиции: строки всех соединений, по времени.
-    let mut pos_header: Vec<String> = Vec::new();
-    let mut pos_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("positions.csv")) {
-            if pos_header.is_empty() {
-                pos_header = h;
-                pos_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            pos_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !pos_rows.is_empty() {
-        let key = pos_header.iter().position(|x| x == "время").unwrap_or(0);
-        pos_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("positions.csv"), &pos_header, &pos_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("positions.csv"));
-    }
-    report.positions = pos_rows.len();
+    report.structure_hp = merge_event_csv(
+        dst,
+        reports,
+        "structure_hp.csv",
+        &["строение", "HP"],
+        &shifts_by_stream,
+        2.0,
+    )?;
 
-    // Строения: обновления HP башен/кристаллов из всех соединений.
-    let mut st_header: Vec<String> = Vec::new();
-    let mut st_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("structures.csv")) {
-            if st_header.is_empty() {
-                st_header = h;
-                st_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            st_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !st_rows.is_empty() {
-        let key = st_header.iter().position(|x| x == "время").unwrap_or(0);
-        st_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("structures.csv"), &st_header, &st_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("structures.csv"));
-    }
-    report.structures = st_rows.len();
+    report.structure_targets = merge_event_csv(
+        dst,
+        reports,
+        "structure_targets.csv",
+        &["игрок", "цель"],
+        &shifts_by_stream,
+        2.0,
+    )?;
 
-    let mut sa_header: Vec<String> = Vec::new();
-    let mut sa_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("structure_attacks.csv")) {
-            if sa_header.is_empty() {
-                sa_header = h;
-                sa_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            sa_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !sa_rows.is_empty() {
-        let key = sa_header.iter().position(|x| x == "время").unwrap_or(0);
-        sa_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("structure_attacks.csv"), &sa_header, &sa_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("structure_attacks.csv"));
-    }
-    report.structure_attacks = sa_rows.len();
+    report.machine_binds = merge_event_csv(
+        dst,
+        reports,
+        "machine_binds.csv",
+        &["машина", "игрок"],
+        &shifts_by_stream,
+        2.0,
+    )?;
 
-    let mut sh_header: Vec<String> = Vec::new();
-    let mut sh_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("structure_hp.csv")) {
-            if sh_header.is_empty() {
-                sh_header = h;
-                sh_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            sh_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !sh_rows.is_empty() {
-        let key = sh_header.iter().position(|x| x == "время").unwrap_or(0);
-        sh_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("structure_hp.csv"), &sh_header, &sh_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("structure_hp.csv"));
-    }
-    report.structure_hp = sh_rows.len();
-
-    let mut stg_header: Vec<String> = Vec::new();
-    let mut stg_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("structure_targets.csv")) {
-            if stg_header.is_empty() {
-                stg_header = h;
-                stg_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            stg_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !stg_rows.is_empty() {
-        let key = stg_header.iter().position(|x| x == "время").unwrap_or(0);
-        stg_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("structure_targets.csv"), &stg_header, &stg_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("structure_targets.csv"));
-    }
-    report.structure_targets = stg_rows.len();
-
-    let mut mb_header: Vec<String> = Vec::new();
-    let mut mb_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("machine_binds.csv")) {
-            if mb_header.is_empty() {
-                mb_header = h;
-                mb_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            mb_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !mb_rows.is_empty() {
-        let key = mb_header.iter().position(|x| x == "время").unwrap_or(0);
-        mb_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("machine_binds.csv"), &mb_header, &mb_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("machine_binds.csv"));
-    }
-    report.machine_binds = mb_rows.len();
-
-    let mut mc_header: Vec<String> = Vec::new();
-    let mut mc_rows: Vec<Vec<String>> = Vec::new();
-    for (dir, _) in reports {
-        if let Ok((h, rows)) = read_csv(&dir.join("machine_controls.csv")) {
-            if mc_header.is_empty() {
-                mc_header = h;
-                mc_header.push("поток".into());
-            }
-            let idx = conn_of(dir);
-            mc_rows.extend(rows.into_iter().map(|mut r| {
-                r.push(idx.clone());
-                r
-            }));
-        }
-    }
-    if !mc_rows.is_empty() {
-        let key = mc_header.iter().position(|x| x == "время").unwrap_or(0);
-        mc_rows.sort_by(|a, b| {
-            let av: f64 = a.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            let bv: f64 = b.get(key).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        write_csv(&dst.join("machine_controls.csv"), &mc_header, &mc_rows)?;
-    } else {
-        let _ = std::fs::remove_file(dst.join("machine_controls.csv"));
-    }
-    report.machine_controls = mc_rows.len();
+    report.machine_controls = merge_event_csv(
+        dst,
+        reports,
+        "machine_controls.csv",
+        &["игрок", "машина", "предмет"],
+        &shifts_by_stream,
+        2.0,
+    )?;
 
     // Покрытие и отчёт.
     for (_, r) in reports {
@@ -3826,14 +3817,39 @@ fn decode_pending(
     Ok(msg)
 }
 
-/// Попросить фоновую расшифровку остановиться и очистить очередь.
+/// Полностью остановить очередь: текущая запись обрывается, ожидающие снимаются.
 #[tauri::command]
 fn cancel_decode(job: tauri::State<DecodeState>) -> bool {
+    job.halt.store(true, Ordering::SeqCst);
     job.cancel.store(true, Ordering::SeqCst);
     if let Ok(mut q) = job.queue.lock() {
         q.clear();
     }
     job.running.load(Ordering::SeqCst)
+}
+
+/// Отменить одну задачу: текущую — остановить, ожидающую — убрать из очереди.
+fn cancel_decode_job_inner(job: &DecodeState, path: &str) -> Result<String, String> {
+    let target = PathBuf::from(path);
+    if let Ok(cur) = job.current.lock() {
+        if let Some(c) = cur.as_ref() {
+            if c.dir == target {
+                job.cancel.store(true, Ordering::SeqCst);
+                return Ok(format!("останавливаю: {}", c.name));
+            }
+        }
+    }
+    let mut q = job.queue.lock().map_err(|e| e.to_string())?;
+    if let Some(pos) = q.iter().position(|j| j.dir == target) {
+        let j = q.remove(pos).ok_or_else(|| "задача уже снята".to_string())?;
+        return Ok(format!("убрано из очереди: {}", j.name));
+    }
+    Err(format!("задача не найдена: {path}"))
+}
+
+#[tauri::command]
+fn cancel_decode_job(job: tauri::State<DecodeState>, path: String) -> Result<String, String> {
+    cancel_decode_job_inner(&job, &path)
 }
 
 /// Идёт ли фоновая расшифровка прямо сейчас.
@@ -3853,7 +3869,30 @@ fn decode_progress(job: tauri::State<DecodeState>) -> DecodeProgress {
         .unwrap_or_default();
     p.running = job.running.load(Ordering::SeqCst);
     p.queued = job.queue.lock().map(|q| q.len()).unwrap_or(0);
+    p.items = decode_queue_items(&job);
     p
+}
+
+/// Запустить приём записей от Recorder.
+#[tauri::command]
+async fn ingest_start(
+    state: tauri::State<'_, ingest::IngestState>,
+    port: u16,
+    token: String,
+) -> Result<String, String> {
+    ingest::start(&state, port, token).await
+}
+
+/// Остановить приём записей.
+#[tauri::command]
+fn ingest_stop(state: tauri::State<ingest::IngestState>) -> bool {
+    ingest::stop(&state)
+}
+
+/// Адрес запущенного приёма, если он идёт.
+#[tauri::command]
+fn ingest_status(state: tauri::State<ingest::IngestState>) -> Option<String> {
+    ingest::status(&state)
 }
 
 /// Распаковать присланный ZIP в `Данные\Записи\Присланные`.
@@ -3876,6 +3915,8 @@ fn import_incoming_zip(path: String) -> Result<String, String> {
     // Распаковываем в подпапку дня: Присланные\ГГГГ-ММ-ДД.
     let root = day_dir(&root, &stem, path_epoch(&zip));
     let root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    // canonicalize на Windows даёт `\\?\C:\…`, а Join-Path такой путь не принимает.
+    let root = plain_path(root);
     let quote = |s: &str| s.replace('\'', "''");
     let script = r#"$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -3928,8 +3969,19 @@ Write-Output $rec
     Ok(dir)
 }
 
-fn safe_dir_name(name: &str) -> String {
-    let mut out = String::new();
+/// Убрать Windows-префикс длинных путей `\\?\`: PowerShell-команды его не понимают.
+fn plain_path(p: PathBuf) -> PathBuf {
+    let text = p.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+fn safe_dir_name(name: &str) -> String {    let mut out = String::new();
     for ch in name.chars() {
         if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control() {
             out.push('_');
@@ -4602,6 +4654,178 @@ pub(crate) fn packet_times_for_dir(dir: &Path) -> BTreeMap<usize, PacketTimes> {
     map
 }
 
+/// Версия формата контрольной точки расшифровки.
+const DECODE_CHECKPOINT_VERSION: u32 = 1;
+
+/// Точка продолжения расшифровки: сколько pcap уже прочитано и в каком
+/// состоянии был движок. Лежит рядом с потоками в `расшифровка\`.
+#[derive(Clone, Serialize, Deserialize)]
+struct DecodeCheckpoint {
+    version: u32,
+    /// Размер pcap на момент сохранения.
+    pcap_len: u64,
+    /// Сколько байт pcap прочитано (включая 24-байтный заголовок файла).
+    offset: u64,
+    /// Отпечатки начала файла и 64 байт перед `offset`: ловят подмену записи.
+    head: u64,
+    tail: u64,
+    /// Всего расшифровано пакетов за все запуски.
+    packets: u64,
+    /// Всего прочитано кадров pcap за все запуски.
+    frames: u64,
+    /// Соединение → номер потока: нумерация файлов не меняется между запусками.
+    conns: BTreeMap<String, usize>,
+    /// Размеры файлов потоков на момент сохранения: после сбоя их можно откатить.
+    streams: BTreeMap<String, u64>,
+    /// Времена пакетов: в `времена.json` их дописывать из JSON неудобно.
+    times: BTreeMap<usize, PacketTimes>,
+}
+
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Отпечатки начала pcap и хвоста перед `offset`: читаются только эти байты.
+fn pcap_fingerprint(path: &Path, offset: u64) -> Option<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if offset < 24 {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let span = offset.min(64) as usize;
+    let mut head = vec![0u8; span];
+    f.read_exact(&mut head).ok()?;
+    let mut tail = vec![0u8; span];
+    f.seek(SeekFrom::Start(offset - span as u64)).ok()?;
+    f.read_exact(&mut tail).ok()?;
+    Some((fnv64(&head), fnv64(&tail)))
+}
+
+fn checkpoint_files(streams: &Path) -> (PathBuf, PathBuf) {
+    (
+        streams.join("чекпоинт.json"),
+        streams.join("чекпоинт.bin"),
+    )
+}
+
+/// Нумерованный файл расшифрованного потока (`s2c_1.bin`, `c2s_plain_2.bin`).
+/// Псевдонимы `s2c.bin`, копии `_dup` и восстановленный поток сюда не входят.
+fn is_stream_file(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".bin") else {
+        return false;
+    };
+    let Some((base, idx)) = stem.rsplit_once('_') else {
+        return false;
+    };
+    (base == "s2c" || base == "c2s" || base == "s2c_plain" || base == "c2s_plain")
+        && !idx.is_empty()
+        && idx.chars().all(|c| c.is_ascii_digit())
+}
+
+fn clear_decode_checkpoint(streams: &Path) {
+    let (json, bin) = checkpoint_files(streams);
+    let _ = std::fs::remove_file(json);
+    let _ = std::fs::remove_file(bin);
+}
+
+/// Загрузить точку продолжения, если она подходит к этому pcap и потокам.
+fn load_decode_checkpoint(streams: &Path, pcap: &Path) -> Option<(DecodeCheckpoint, Vec<u8>)> {
+    // pcapng нельзя дочитать с байтового смещения: работаем только с classic pcap.
+    {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        std::fs::File::open(pcap).ok()?.read_exact(&mut magic).ok()?;
+        if magic == [0x0a, 0x0d, 0x0d, 0x0a] {
+            return None;
+        }
+    }
+    let (json_path, bin_path) = checkpoint_files(streams);
+    let cp: DecodeCheckpoint = serde_json::from_slice(&std::fs::read(&json_path).ok()?).ok()?;
+    if cp.version != DECODE_CHECKPOINT_VERSION {
+        return None;
+    }
+    let snapshot = std::fs::read(&bin_path).ok()?;
+    let len = std::fs::metadata(pcap).ok()?.len();
+    if len < cp.offset || len < cp.pcap_len {
+        return None;
+    }
+    let (head, tail) = pcap_fingerprint(pcap, cp.offset)?;
+    if head != cp.head || tail != cp.tail {
+        return None;
+    }
+    // Потоки не должны быть короче сохранённых: иначе продолжение потеряет данные.
+    for (name, size) in &cp.streams {
+        let cur = std::fs::metadata(streams.join(name)).map(|m| m.len()).unwrap_or(0);
+        if cur < *size {
+            return None;
+        }
+    }
+    // Лишние потоки означают, что после контрольной точки что-то писалось.
+    if let Ok(rd) = std::fs::read_dir(streams) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_stream_file(&name) && !cp.streams.contains_key(&name) {
+                return None;
+            }
+        }
+    }
+    Some((cp, snapshot))
+}
+
+/// Сохранить точку продолжения: снимок движка и состояние потоков.
+fn save_decode_checkpoint(
+    streams: &Path,
+    pcap: &Path,
+    offset: u64,
+    frames: u64,
+    packets: u64,
+    conns: &BTreeMap<String, usize>,
+    times: &BTreeMap<usize, PacketTimes>,
+    engine: &pwcap::Engine,
+) -> Result<(), String> {
+    let (head, tail) =
+        pcap_fingerprint(pcap, offset).ok_or_else(|| "не удалось снять отпечаток pcap".to_string())?;
+    let pcap_len = std::fs::metadata(pcap).map(|m| m.len()).unwrap_or(offset);
+    let mut sizes = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(streams) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_stream_file(&name) {
+                // Имя из списка каталога на Windows может отдавать устаревший
+                // размер, пока файл открыт на запись: спрашиваем по пути.
+                if let Ok(m) = std::fs::metadata(e.path()) {
+                    sizes.insert(name, m.len());
+                }
+            }
+        }
+    }
+    let cp = DecodeCheckpoint {
+        version: DECODE_CHECKPOINT_VERSION,
+        pcap_len,
+        offset,
+        head,
+        tail,
+        packets,
+        frames,
+        conns: conns.clone(),
+        streams: sizes,
+        times: times.clone(),
+    };
+    let (json_path, bin_path) = checkpoint_files(streams);
+    // Сначала снимок, потом JSON: JSON — признак готовой точки.
+    std::fs::write(&bin_path, engine.snapshot()).map_err(|e| e.to_string())?;
+    std::fs::write(
+        &json_path,
+        serde_json::to_vec(&cp).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn decode_to(
     db: Option<&Mutex<store::Db>>,
     path: String,
@@ -4614,6 +4838,10 @@ fn decode_to(
 ///
 /// `cancel` проверяется в цикле чтения pcap, поэтому «Стоп» останавливает и
 /// одну длинную запись, а не только очередь между записями.
+///
+/// Повторный запуск по той же записи продолжает с контрольной точки: pcap
+/// дочитывается только с нового места, потоки дописываются. Если pcap или
+/// потоки изменились несовместимо, точка сбрасывается и разбор идёт заново.
 fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
     db: Option<&Mutex<store::Db>>,
     path: String,
@@ -4628,15 +4856,40 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let streams = out.join("расшифровка");
     std::fs::create_dir_all(&streams).map_err(|e| e.to_string())?;
-    // Старые потоки этой записи удаляем: иначе после повторного разбора
-    // останутся файлы прошлого запуска (с другим числом соединений).
-    if let Ok(rd) = std::fs::read_dir(&streams) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if (name.starts_with("s2c") || name.starts_with("c2s")) && name != "s2c_восстановленный.bin" {
-                let _ = std::fs::remove_file(e.path());
+    let pcap_path = PathBuf::from(&path);
+    let checkpoint = load_decode_checkpoint(&streams, &pcap_path);
+    let resuming = checkpoint.is_some();
+    if let Some((cp, _)) = &checkpoint {
+        // Прошлый запуск мог оборваться: откатываем потоки к сохранённым размерам,
+        // чтобы повторно обработанные пакеты не задвоили данные.
+        for (name, size) in &cp.streams {
+            let p = streams.join(name);
+            if let Ok(m) = std::fs::metadata(&p) {
+                if m.len() > *size {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+                        let _ = f.set_len(*size);
+                    }
+                }
             }
         }
+    } else {
+        // Старые потоки этой записи удаляем: иначе после повторного разбора
+        // останутся файлы прошлого запуска (с другим числом соединений).
+        if let Ok(rd) = std::fs::read_dir(&streams) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if (name.starts_with("s2c") || name.starts_with("c2s"))
+                    && name != "s2c_восстановленный.bin"
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        clear_decode_checkpoint(&streams);
+        // Старые времена не должны пережить провалившуюся расшифровку.
+        let _ = std::fs::remove_file(streams.join("времена.json"));
+        // Потоки будут перезаписаны: инкрементальный разбор к ним не применим.
+        parse::incremental::clear(&out);
     }
     on_stage("keys", None);
     let keys = paths::keys_path();
@@ -4651,61 +4904,129 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
         let _ = import_keys(local_keys.display().to_string());
     }
     // Ключи из рукопожатия этой записи: без них серверный поток не читается.
-    let derived = pwkeys::derive(Path::new(&path));
-    let derived_n = derived.len();
-    if derived_n > 0 {
-        let lines = derived
-            .iter()
-            .map(|k| {
-                format!(
-                    "conn={}|kc={}|ks={}",
-                    k.conn,
-                    pwkeys::hex(&k.kc),
-                    pwkeys::hex(&k.ks)
-                )
-            })
-            .collect::<Vec<_>>();
-        let _ = merge_key_lines(&keys, lines);
-    }
+    // При продолжении рукопожатие уже позади, а найденные ключи лежат в keys.txt,
+    // поэтому весь pcap заново ради этого не читаем.
+    let derived_n = if resuming {
+        0
+    } else {
+        let derived = pwkeys::derive(Path::new(&path));
+        let n = derived.len();
+        if n > 0 {
+            let lines = derived
+                .iter()
+                .map(|k| {
+                    format!(
+                        "conn={}|kc={}|ks={}",
+                        k.conn,
+                        pwkeys::hex(&k.kc),
+                        pwkeys::hex(&k.ks)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let _ = merge_key_lines(&keys, lines);
+        }
+        n
+    };
     on_stage("decode", Some(0));
     let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
-    let mut engine = pwcap::Engine::new(Some(store), 29000);
-    let packets = Arc::new(Mutex::new(0u64));
-    let times = Arc::new(Mutex::new(BTreeMap::<usize, PacketTimes>::new()));
+    let keys_known = !store.entries.is_empty();
+    let start_offset = checkpoint.as_ref().map(|(c, _)| c.offset).unwrap_or(24);
+    let frames_done = checkpoint.as_ref().map(|(c, _)| c.frames).unwrap_or(0);
+    let packets = Arc::new(Mutex::new(
+        checkpoint.as_ref().map(|(c, _)| c.packets).unwrap_or(0),
+    ));
+    let times = Arc::new(Mutex::new(
+        checkpoint
+            .as_ref()
+            .map(|(c, _)| c.times.clone())
+            .unwrap_or_default(),
+    ));
+    let conns = Arc::new(Mutex::new(
+        checkpoint
+            .as_ref()
+            .map(|(c, _)| c.conns.clone())
+            .unwrap_or_default(),
+    ));
+    let mut engine = match &checkpoint {
+        Some((_, snapshot)) => pwcap::Engine::restore(snapshot, Some(store))?,
+        None => pwcap::Engine::new(Some(store), 29000),
+    };
     engine.add_sink(Box::new(StreamSink {
         dir: streams.clone(),
         files: BTreeMap::new(),
-        conns: BTreeMap::new(),
+        conns: conns.clone(),
         packets: packets.clone(),
         times: times.clone(),
     }));
-    let mut rd = PcapInput::open(&path)?;
+    if resuming {
+        // Ключи могли появиться после прошлого запуска.
+        engine.poll();
+    }
+    let mut rd = match &checkpoint {
+        Some((cp, _)) => PcapInput::open_at(&path, cp.offset)?
+            .ok_or_else(|| "pcapng не поддерживает продолжение разбора".to_string())?,
+        None => PcapInput::open(&path)?,
+    };
     let linktype = rd.linktype();
     let pcap_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let mut read = 0u64;
+    // read — прочитанные байты после 24-байтного заголовка pcap.
+    let mut read = start_offset.saturating_sub(24);
     let mut frames = 0u64;
     while let Some((ts, data)) = rd.next().map_err(|e| e.to_string())? {
-        frames += 1;
-        // 16 байт заголовка записи pcap + сами данные: приблизительный процент.
-        read += 16 + data.len() as u64;
-        if frames % 4096 == 0 {
+        let total_frames = frames_done + frames + 1;
+        if total_frames % 4096 == 0 {
             if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-                engine.close();
+                let conns_now = conns.lock().map(|c| c.clone()).unwrap_or_default();
+                let times_now = times.lock().map(|t| t.clone()).unwrap_or_default();
+                let packets_now = packets.lock().map(|n| *n).unwrap_or(0);
+                // Точка до текущего кадра: он ещё не отдан движку.
+                let _ = save_decode_checkpoint(
+                    &streams,
+                    &pcap_path,
+                    24 + read,
+                    frames_done + frames,
+                    packets_now,
+                    &conns_now,
+                    &times_now,
+                    &engine,
+                );
                 return Err("расшифровка отменена".into());
             }
             if pcap_size > 0 {
-                let pct = ((read * 100) / pcap_size).min(100) as u8;
+                let pct = (((24 + read) * 100) / pcap_size).min(100) as u8;
                 on_stage("decode", Some(pct));
             }
         }
+        frames += 1;
+        // 16 байт заголовка записи pcap + сами данные: приблизительный процент.
+        read += 16 + data.len() as u64;
         if let Some(seg) = pwcap::net::parse_frame(&data, linktype, ts) {
             engine.feed_segment(&seg);
             engine.poll();
         }
     }
-    engine.close();
+    let offset = 24 + read;
     let n = packets.lock().map(|n| *n).unwrap_or(0);
-    let no_keys = derived_n == 0 && !has_local_keys;
+    let packets_before = checkpoint.as_ref().map(|(c, _)| c.packets).unwrap_or(0);
+    let conns_now = conns.lock().map(|c| c.clone()).unwrap_or_default();
+    let times_now = times.lock().map(|t| t.clone()).unwrap_or_default();
+    if frames > 0 || !resuming {
+        save_decode_checkpoint(
+            &streams,
+            &pcap_path,
+            offset,
+            frames_done + frames,
+            n,
+            &conns_now,
+            &times_now,
+            &engine,
+        )?;
+    }
+    let no_keys = if resuming {
+        !keys_known
+    } else {
+        derived_n == 0 && !has_local_keys
+    };
     if n == 0 {
         let reason = if no_keys {
             "рукопожатие не найдено: запись, вероятно, начата после входа, ключи не выведены"
@@ -4717,11 +5038,28 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
             out.display()
         ));
     }
-    let times_by_conn = times.lock().map(|t| t.clone()).unwrap_or_default();
+    let times_by_conn = times_now;
     // Времена пакетов рядом с потоками: по ним страница «Арена» строит
     // таймлайн ударов без повторной расшифровки pcap.
     if let Ok(json) = serde_json::to_string(&times_by_conn) {
         let _ = std::fs::write(streams.join("времена.json"), json);
+    }
+    // Новых пакетов не было и разбор уже текущей версией: таблицы не трогаем.
+    let parse_current = std::fs::read_to_string(out.join("разбор.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("parser_version")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        })
+        .map(|v| v == parse::PARSER_VERSION)
+        .unwrap_or(false);
+    if resuming && frames == 0 && n == packets_before && parse_current {
+        return Ok(format!(
+            "новых пакетов нет; разбор актуален: {}",
+            out.display()
+        ));
     }
     on_stage("tables", None);
     let parsed = match parse_streams(&out, &streams, &times_by_conn) {
@@ -4742,7 +5080,9 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
         ""
     };
     Ok(format!(
-        "расшифровано: {frames} кадров, {n} пакетов; ключей из pcap: {derived_n}; результат в {}{}{}",
+        "расшифровано: {} кадров (+{} новых), {n} пакетов; ключей из pcap: {derived_n}; результат в {}{}{}",
+        frames_done + frames,
+        frames,
         out.display(),
         parsed,
         key_note
@@ -4783,6 +5123,8 @@ fn settings_save(
     auto_decode: bool,
     map_stand_sec: u32,
     map_towers: Option<bool>,
+    ingest_port: Option<u16>,
+    ingest_token: Option<String>,
 ) -> Result<(), String> {
     let mut s = settings::Settings::load();
     s.my_nick = my_nick;
@@ -4790,6 +5132,12 @@ fn settings_save(
     s.map_stand_sec = map_stand_sec.clamp(5, 3600);
     if let Some(v) = map_towers {
         s.map_towers = v;
+    }
+    if let Some(v) = ingest_port {
+        s.ingest_port = v;
+    }
+    if let Some(v) = ingest_token {
+        s.ingest_token = v;
     }
     s.save()
 }
@@ -6310,6 +6658,7 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             app.manage(DbState(Arc::new(Mutex::new(db))));
             app.manage(LiveState::default());
+            app.manage(ingest::IngestState::default());
             app.manage(DecodeState::default());
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::TrayIconBuilder;
@@ -6372,7 +6721,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs, db_prune_backups, drop_recording_pcap, gvg_marks, gvg_mark,
+            recordings, recording_check, disk_stats, table, table_many, chat, chat_many, characters, guilds, merit_clan, merit_unity, merit_hide, roster_export, new_info, new_info_export, pick_folder, pick_files, open_folder, start_capture, stop_capture, capture_status, is_admin, restart_as_admin, player_lines, devices, decode_pcap, reparse_recording, reparse_stale, reparse_all, decode_pending, cancel_decode, cancel_decode_job, decode_status, decode_progress, import_incoming_zip, export_recording_bundle, import_incoming_recording, import_incoming_folder, merge_pcaps, archive_merged_sources, live_start, live_stop, live_status, ingest_start, ingest_stop, ingest_status, import_keys, import_legacy, db_stats, db_backup, db_search, db_character, db_events, db_guild_events, db_diplomacy, db_damage, db_catalog, gvg_report, gvg_assist, gvg_deaths, gvg_period_pdf, gvg_map, gvg_map_many, gvg_structures, gvg_structures_many, save_map_png, save_text_file, save_media, save_html_pdf, arena_pdf, gvg_focus, gvg_focus_export, gvg_players, gvg_players_many, gvg_heal, gvg_effects, gvg_duel, gvg_report_many, gvg_report_many_period, gvg_events, gvg_chronicle, gvg_coverage, gvg_export, gvg_export_many, gvg_pdf, gvg_pdf_check, gvg_history, gvg_history_many, gvg_history_export, gvg_history_pdf, arena_report, zone_report, zone_export, db_anomalies, db_compare, db_compare_new, db_observations, db_hidden, db_restore, db_delete_hidden, settings_get, settings_save, recover_key, derive_keys, set_recording_excluded, recent_chat, gvg_journal, gvg_journal_pairs, db_prune_backups, drop_recording_pcap, gvg_marks, gvg_mark,
             save_table, delete_recording, delete_recording_forever, deleted_recordings, restore_recording, default_capture_dir, my_clan,
             save_chat, my_clan_save,
             recording_dirs, recording_dir_add, recording_dir_remove,
@@ -7206,6 +7555,87 @@ mod tests {
     }
 
     #[test]
+    fn decode_checkpoint_roundtrip_and_invalidation() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "pw-cp-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        let streams = dir.join("расшифровка");
+        std::fs::create_dir_all(&streams).unwrap();
+        let pcap = dir.join("запись.pcap");
+        {
+            let mut w = pwcap::pcapio::PcapWriter::create(&pcap.display().to_string(), 1).unwrap();
+            w.write_packet(1.0, b"0123456789").unwrap();
+            w.write_packet(2.0, b"abcdefghij").unwrap();
+            w.flush().unwrap();
+        }
+        std::fs::write(streams.join("s2c_1.bin"), b"0123456789").unwrap();
+        let engine = pwcap::Engine::new(None, 29000);
+        let conns = BTreeMap::from([("c".to_string(), 1usize)]);
+        let mut times = BTreeMap::new();
+        times.insert(1usize, PacketTimes::default());
+        // 24 байта заголовка + 16 заголовок записи + 10 данных первого пакета.
+        save_decode_checkpoint(&streams, &pcap, 50, 1, 7, &conns, &times, &engine).unwrap();
+        let (cp, snap) = load_decode_checkpoint(&streams, &pcap).expect("точка должна читаться");
+        assert_eq!(cp.offset, 50);
+        assert_eq!(cp.packets, 7);
+        assert_eq!(cp.frames, 1);
+        assert_eq!(cp.conns.get("c"), Some(&1));
+        assert!(!snap.is_empty());
+
+        // Дописанный pcap не мешает продолжению.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&pcap)
+            .unwrap()
+            .write_all(b"tail")
+            .unwrap();
+        assert!(load_decode_checkpoint(&streams, &pcap).is_some());
+
+        // Поток короче сохранённого — точка не годится.
+        std::fs::write(streams.join("s2c_1.bin"), b"012").unwrap();
+        assert!(load_decode_checkpoint(&streams, &pcap).is_none());
+        std::fs::write(streams.join("s2c_1.bin"), b"0123456789").unwrap();
+
+        // Подменённое начало pcap ломает отпечаток.
+        {
+            use std::io::{Seek, SeekFrom};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&pcap).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&[0xff]).unwrap();
+        }
+        assert!(load_decode_checkpoint(&streams, &pcap).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcap_input_seeks_to_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-seek-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcap = dir.join("a.pcap");
+        {
+            let mut w = pwcap::pcapio::PcapWriter::create(&pcap.display().to_string(), 101).unwrap();
+            w.write_packet(1.0, b"aa").unwrap();
+            w.write_packet(2.0, b"bb").unwrap();
+            w.write_packet(3.0, b"cc").unwrap();
+            w.flush().unwrap();
+        }
+        let mut rd = PcapInput::open_at(&pcap.display().to_string(), 24 + 16 + 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rd.next().unwrap().unwrap().1, b"bb");
+        assert_eq!(rd.next().unwrap().unwrap().1, b"cc");
+        assert!(rd.next().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn empty_pcap_is_an_error_not_decoded() {
         let dir = std::env::temp_dir().join(format!(
             "pw-empty-{}-{}",
@@ -7395,10 +7825,18 @@ mod tests {
         assert_eq!(enqueue_decode_jobs(&job, vec![a.clone(), b.clone(), a.clone()]), 2);
         assert_eq!(enqueue_decode_jobs(&job, vec![a.clone()]), 2);
         // Текущая задача тоже не дублируется.
-        *job.current.lock().unwrap() = Some("a".to_string());
-        assert_eq!(enqueue_decode_jobs(&job, vec![a]), 2);
-        // Отмена очищает очередь.
-        job.cancel.store(true, Ordering::SeqCst);
+        *job.current.lock().unwrap() = Some(a.clone());
+        assert_eq!(enqueue_decode_jobs(&job, vec![a.clone()]), 2);
+        // Отмена ожидающей задачи убирает только её.
+        assert!(cancel_decode_job_inner(&job, "b").unwrap().contains("b"));
+        assert_eq!(job.queue.lock().unwrap().len(), 1);
+        // Отмена текущей выставляет флаг, но не трогает очередь.
+        job.queue.lock().unwrap().push_back(b);
+        assert!(cancel_decode_job_inner(&job, "a").unwrap().contains("a"));
+        assert!(job.cancel.load(Ordering::SeqCst));
+        assert_eq!(job.queue.lock().unwrap().len(), 2);
+        // Полная остановка очищает очередь.
+        job.halt.store(true, Ordering::SeqCst);
         job.queue.lock().unwrap().clear();
         assert_eq!(job.queue.lock().unwrap().len(), 0);
     }
@@ -7476,6 +7914,566 @@ mod tests {
         if let Ok(head) = std::fs::read_to_string(out.join("чат_весь.csv")) {
             let first = head.lines().next().unwrap_or("");
             assert!(first.contains("Время МСК"), "нет колонки времени МСК: {first}");
+        }
+    }
+
+    #[test]
+    fn incremental_decode_matches_full_if_requested() {
+        // Тяжёлая проверка только по явному запросу: PW_REAL=1 cargo test --lib.
+        if std::env::var_os("PW_REAL").is_none() {
+            return;
+        }
+        let pcap = std::env::var_os("PW_REAL_PCAP")
+            .map(PathBuf::from)
+            .or_else(|| recording_folders().into_iter().find_map(|d| pcap_in(&d)))
+            .expect("нет pcap для проверки");
+        let root = std::env::temp_dir().join(format!(
+            "pw-inc-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        let inc = root.join("inc");
+        let full = root.join("full");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        let bytes = std::fs::read(&pcap).unwrap();
+
+        // Режем pcap ровно по границе записи (заголовок 16 байт + данные).
+        let split = {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(&pcap).unwrap();
+            let mut header = [0u8; 24];
+            f.read_exact(&mut header).unwrap();
+            let mut off = 24u64;
+            let target = bytes.len() as u64 / 2;
+            loop {
+                let mut h = [0u8; 16];
+                if f.read_exact(&mut h).is_err() {
+                    break;
+                }
+                let incl = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
+                f.seek(SeekFrom::Current(incl as i64)).unwrap();
+                off += 16 + incl as u64;
+                if off >= target {
+                    break;
+                }
+            }
+            off
+        };
+        let inc_pcap = inc.join("запись.pcap");
+        std::fs::write(&inc_pcap, &bytes[..split as usize]).unwrap();
+        let msg1 = decode_to(
+            None,
+            inc_pcap.display().to_string(),
+            Some(inc.display().to_string()),
+        )
+        .unwrap();
+        println!("первый проход: {msg1}");
+        if !inc.join("расшифровка").join("чекпоинт.json").is_file() {
+            // Дубли потоков (VPN+LAN) переименовываются: продолжение по точке
+            // для такой записи недоступно, следующий разбор будет полным.
+            println!("пропуск: в записи дубли потоков");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        {
+            use std::io::Write;
+            let mut w = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&inc_pcap)
+                .unwrap();
+            w.write_all(&bytes[split as usize..]).unwrap();
+        }
+        let msg2 = decode_to(
+            None,
+            inc_pcap.display().to_string(),
+            Some(inc.display().to_string()),
+        )
+        .unwrap();
+        println!("продолжение: {msg2}");
+        assert!(msg2.contains("+"), "второй проход должен дочитать новые пакеты: {msg2}");
+
+        let msg3 = decode_to(
+            None,
+            pcap.display().to_string(),
+            Some(full.display().to_string()),
+        )
+        .unwrap();
+        println!("полный проход: {msg3}");
+
+        let streams = |dir: &Path| -> BTreeMap<String, Vec<u8>> {
+            let mut m = BTreeMap::new();
+            if let Ok(rd) = std::fs::read_dir(dir.join("расшифровка")) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if is_stream_file(&name) {
+                        m.insert(name, std::fs::read(e.path()).unwrap());
+                    }
+                }
+            }
+            m
+        };
+        let a = streams(&inc);
+        let b = streams(&full);
+        assert!(!b.is_empty(), "полный проход не дал потоков");
+        assert_eq!(a.len(), b.len(), "разное число потоков");
+        for (name, data) in &b {
+            assert_eq!(a.get(name), Some(data), "поток {name} отличается от полного разбора");
+        }
+        let tables = |dir: &Path| -> BTreeMap<String, Vec<u8>> {
+            let mut m = BTreeMap::new();
+            if let Ok(rd) = std::fs::read_dir(dir.join("таблицы")) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    m.insert(name, std::fs::read(e.path()).unwrap());
+                }
+            }
+            m
+        };
+        assert_eq!(tables(&inc), tables(&full), "таблицы после продолжения отличаются");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_parse_matches_full_if_requested() {
+        // Тяжёлая проверка только по явному запросу: PW_REAL=1 cargo test --lib.
+        if std::env::var_os("PW_REAL").is_none() {
+            return;
+        }
+        let session = std::env::var_os("PW_REAL_PARSED")
+            .map(PathBuf::from)
+            .or_else(|| {
+                recording_folders().into_iter().find(|d| {
+                    let s = d.join("расшифровка");
+                    s.join("s2c.bin").is_file() || s.join("s2c_1.bin").is_file()
+                })
+            })
+            .expect("нет записи с расшифрованными потоками");
+        let src = session.join("расшифровка");
+        let times = times_sidecar(&src)
+            .and_then(|m| m.into_iter().next().map(|(_, v)| v))
+            .unwrap_or_default();
+        let root = std::env::temp_dir().join(format!(
+            "pw-incparse-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        let a = root.join("a");
+        let b = root.join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("расшифровка")).unwrap();
+            for e in std::fs::read_dir(&src).unwrap().flatten() {
+                if e.path().is_file() {
+                    std::fs::copy(e.path(), d.join("расшифровка").join(e.file_name())).unwrap();
+                }
+            }
+        }
+        // Разбор читает s2c.bin / c2s.bin: при одном соединении это псевдонимы.
+        for d in [&a, &b] {
+            for base in ["s2c", "c2s"] {
+                let dst = d.join("расшифровка").join(format!("{base}.bin"));
+                if !dst.is_file() {
+                    let srcf = d.join("расшифровка").join(format!("{base}_1.bin"));
+                    if srcf.is_file() {
+                        std::fs::copy(&srcf, &dst).unwrap();
+                    }
+                }
+            }
+        }
+        let full = |base: &str, d: &Path| -> Vec<u8> {
+            std::fs::read(d.join("расшифровка").join(format!("{base}.bin"))).unwrap_or_default()
+        };
+        // Граница целого пакета около половины потока.
+        let cut = |bytes: &[u8]| -> usize {
+            let target = bytes.len() / 2;
+            let mut best = 0usize;
+            let mut i = 0usize;
+            while i < target {
+                match pwcap::protocol::next_frame(bytes, i) {
+                    pwcap::protocol::Frame::Ok(_, _, e) => {
+                        best = e;
+                        i = e;
+                    }
+                    _ => break,
+                }
+            }
+            best
+        };
+        let s2c_full = full("s2c", &b);
+        let c2s_full = full("c2s", &b);
+        let s2c_cut = cut(&s2c_full);
+        let c2s_cut = cut(&c2s_full);
+        if s2c_cut == 0 && c2s_cut == 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        std::fs::write(b.join("расшифровка").join("s2c.bin"), &s2c_full[..s2c_cut]).unwrap();
+        std::fs::write(b.join("расшифровка").join("c2s.bin"), &c2s_full[..c2s_cut]).unwrap();
+
+        parse::process(&a, &times).unwrap();
+        parse::process(&b, &times).unwrap();
+        // Дописываем остаток: второй разбор должен дочитать только новое.
+        std::fs::write(b.join("расшифровка").join("s2c.bin"), &s2c_full).unwrap();
+        std::fs::write(b.join("расшифровка").join("c2s.bin"), &c2s_full).unwrap();
+        assert!(
+            parse::incremental::load(&b, &s2c_full, &c2s_full).is_some(),
+            "точка разбора не сохранилась"
+        );
+        parse::process(&b, &times).unwrap();
+
+        let collect = |dir: &Path| -> BTreeMap<String, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            for sub in ["", "таблицы"] {
+                let d = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+                if let Ok(rd) = std::fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name == parse::incremental::FILE || !e.path().is_file() {
+                            continue;
+                        }
+                        if name.ends_with(".csv")
+                            || name.ends_with(".provenance.jsonl")
+                            || name == "разбор.json"
+                        {
+                            let key = if sub.is_empty() { name } else { format!("{sub}/{name}") };
+                            out.insert(key, std::fs::read(e.path()).unwrap());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let fa = collect(&a);
+        let fb = collect(&b);
+        assert!(!fa.is_empty());
+        assert_eq!(
+            fa.keys().collect::<Vec<_>>(),
+            fb.keys().collect::<Vec<_>>(),
+            "набор файлов после продолжения другой"
+        );
+        for (name, data) in &fa {
+            assert_eq!(fb.get(name), Some(data), "файл {name} отличается от полного разбора");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_path_strips_verbatim_prefix() {
+        assert_eq!(
+            plain_path(PathBuf::from(r"\\?\C:\a\b")),
+            PathBuf::from(r"C:\a\b")
+        );
+        assert_eq!(
+            plain_path(PathBuf::from(r"\\?\UNC\srv\share")),
+            PathBuf::from(r"\\srv\share")
+        );
+        assert_eq!(plain_path(PathBuf::from(r"C:\a")), PathBuf::from(r"C:\a"));
+    }
+
+    /// ГВГ за 20.12.2026 по окнам 20:00/22:00 из объединённой записи.
+    /// `PW_DEBUG_2026_12_20=1` печатает итоги, `PW_EXPORT_2026_12_20=1`
+    /// выгружает CSV/Markdown/PDF в `Данные\отчёты\ГВГ`.
+    #[test]
+    fn gvg_2026_12_20_windows_if_requested() {
+        if std::env::var_os("PW_DEBUG_2026_12_20").is_none() {
+            return;
+        }
+        let db = crate::store::Db::open().unwrap();
+        let conn = db.connection();
+        let (sid, path): (i64, String) = conn
+            .query_row(
+                "SELECT id,path FROM sessions WHERE path LIKE '%2026-12-20%' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        println!("session {sid}: {path}");
+        let mut stmt = conn
+            .prepare("SELECT COALESCE(stream,0),COUNT(*),COALESCE(SUM(damage),0) FROM damage_hits WHERE session_id=?1 GROUP BY stream ORDER BY stream")
+            .unwrap();
+        let rows: Vec<(i64, i64, i64)> = stmt
+            .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        for (stream, n, dmg) in &rows {
+            println!("  поток {stream}: ударов {n}, урон {dmg}");
+        }
+        let total: (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*),COALESCE(SUM(damage),0) FROM damage_hits WHERE session_id=?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let uniq: (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*),COALESCE(SUM(damage),0) FROM (SELECT DISTINCT attacker,target,skill,damage,ROUND(time,1) AS t,packet FROM damage_hits WHERE session_id=?1)",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        println!("всего: {} ударов, урон {}", total.0, total.1);
+        println!("уникальных: {} ударов, урон {}", uniq.0, uniq.1);
+        // Перекрытие потоков: один и тот же удар у разных наблюдателей.
+        let mut stmt = conn
+            .prepare("SELECT COALESCE(stream,0),attacker,target,skill,damage,time FROM damage_hits WHERE session_id=?1 AND time IS NOT NULL")
+            .unwrap();
+        let hits: Vec<(i64, u32, u32, u32, u64, f64)> = stmt
+            .query_map([sid], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)? as u32,
+                    r.get::<_, i64>(3)? as u32,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .flatten()
+            .collect();
+        let streams: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        for (i, a) in streams.iter().enumerate() {
+            for b in streams.iter().skip(i + 1) {
+                let mut index: HashMap<(u32, u32, u32, u64), Vec<f64>> = HashMap::new();
+                for h in hits.iter().filter(|h| h.0 == *b) {
+                    index.entry((h.1, h.2, h.3, h.4)).or_default().push(h.5);
+                }
+                for v in index.values_mut() {
+                    v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                }
+                let mine: Vec<&(i64, u32, u32, u32, u64, f64)> =
+                    hits.iter().filter(|h| h.0 == *a).collect();
+                if mine.is_empty() || index.is_empty() {
+                    continue;
+                }
+                let near = |tol: f64| -> usize {
+                    mine.iter()
+                        .filter(|h| {
+                            index
+                                .get(&(h.1, h.2, h.3, h.4))
+                                .map(|ts| ts.iter().any(|t| (t - h.5).abs() <= tol))
+                                .unwrap_or(false)
+                        })
+                        .count()
+                };
+                let n = mine.len();
+                let (n2, n5, n10) = (near(2.0), near(5.0), near(10.0));
+                if n2 * 100 / n >= 20 || n10 * 100 / n >= 20 {
+                    println!(
+                        "  потоки {a}~{b}: {n} ударов, совпало 2с {}%, 5с {}%, 10с {}%",
+                        n2 * 100 / n,
+                        n5 * 100 / n,
+                        n10 * 100 / n
+                    );
+                }
+            }
+        }
+        for period in ["20:00", "22:00"] {
+            let r = crate::gvg::build_period(&db, &[path.clone()], period).unwrap();
+            let dmg: u64 = r.summary.clans.iter().map(|c| c.damage).sum();
+            println!("--- период {period}: клановый урон {dmg}");
+            for d in r.events.iter().flat_map(|e| &e.dragons) {
+                println!("  {}: total={} игроков={}", d.title, d.total, d.players);
+            }
+        }
+        if std::env::var_os("PW_EXPORT_2026_12_20").is_some() {
+            for period in ["20:00", "22:00"] {
+                let dir = data_root()
+                    .join("отчёты")
+                    .join("ГВГ")
+                    .join(format!("20.12.2026 {}", period.replace(':', "-")));
+                std::fs::create_dir_all(&dir).unwrap();
+                let files =
+                    crate::gvg::export_period_many(&db, &[path.clone()], period, &dir).unwrap();
+                println!("--- выгрузка {period}: {} файлов в {}", files.len(), dir.display());
+                for f in &files {
+                    println!("  {}", f.display());
+                }
+                let r = crate::gvg::build_period(&db, &[path.clone()], period).unwrap();
+                match crate::write_gvg_pdf(&r, &dir) {
+                    Ok(p) => println!("  PDF: {}", p.display()),
+                    Err(e) => println!("  PDF не создан: {e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ingest_server_rejects_bad_token() {
+        use std::io::{Read, Write};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = ingest::IngestState::default();
+        rt.block_on(async {
+            // Свободный порт: слушаем 0, затем отпускаем.
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            ingest::start(&state, port, "секрет".into()).await.unwrap();
+            // Клиент в отдельном потоке: блокирующее чтение не должно
+            // останавливать сервер на том же потоке.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let body = "PK";
+                let req = format!(
+                    "POST /upload HTTP/1.1\r\nHost: localhost\r\nx-token: чужой\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = sock.read_to_string(&mut resp);
+                let _ = tx.send(resp);
+            });
+            let resp = tokio::task::spawn_blocking(move || rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(resp.contains("401"), "{resp}");
+        });
+        assert!(ingest::stop(&state));
+    }
+
+    #[test]
+    fn merged_classes_follow_class_skills() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-class-fix-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(dir.join("таблицы")).unwrap();
+        let classes = dir.join("таблицы").join("classes.csv");
+        write_csv(
+            &classes,
+            &["id".into(), "Никнейм".into(), "Класс".into()],
+            &[
+                vec!["1".into(), "А".into(), "Воин".into()],
+                vec!["2".into(), "Б".into(), "Маг".into()],
+            ],
+        )
+        .unwrap();
+        write_csv(
+            &dir.join("skill_casts.csv"),
+            &["смещение".into(), "источник".into(), "навык".into()],
+            &[
+                vec!["10".into(), "1".into(), "7879".into()],
+                vec!["20".into(), "3".into(), "3786".into()],
+            ],
+        )
+        .unwrap();
+        fix_merged_classes(&dir).unwrap();
+        let (_, rows) = read_csv(&classes).unwrap();
+        assert_eq!(rows[0][2], "Убийца", "прежний класс должен исправиться");
+        assert_eq!(rows[1][2], "Маг", "чужие классы не трогаем");
+        assert!(rows.iter().any(|r| r[0] == "3" && r[2] == "Убийца"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_classes_if_requested() {
+        if std::env::var_os("PW_DEBUG_CLASSES").is_none() {
+            return;
+        }
+        let db = crate::store::Db::open().unwrap();
+        let conn = db.connection();
+        println!("== ГИЛЬДИИ ПО КЛАССАМ ==");
+        let show_guilds = std::env::var_os("PW_DEBUG_GUILDS").is_some();
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(g.name,'?'), COALESCE(NULLIF(c.class,''),'?'), COUNT(*)
+                 FROM characters c LEFT JOIN guilds g ON g.id=c.guild_id
+                 GROUP BY 1,2 ORDER BY 1,3 DESC",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        let mut by_guild: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+        for (g, cl, n) in rows {
+            if cl == "?" {
+                continue;
+            }
+            by_guild.entry(g).or_default().push((cl, n));
+        }
+        let mut guilds: Vec<(String, Vec<(String, i64)>, i64)> = by_guild
+            .into_iter()
+            .map(|(g, v)| {
+                let total = v.iter().map(|(_, n)| *n).sum();
+                (g, v, total)
+            })
+            .filter(|(_, _, total)| *total >= 10)
+            .collect();
+        guilds.sort_by(|a, b| b.2.cmp(&a.2));
+        if show_guilds {
+            for (g, v, total) in guilds.into_iter().take(25) {
+                println!("{g}\tвсего {total}");
+                for (cl, n) in v {
+                    println!("  {cl}\t{n}");
+                }
+            }
+        }
+        println!("== НАВЫКИ ПО КЛАССАМ ==");
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.class, sc.skill, COUNT(*)
+                 FROM skill_casts sc JOIN characters c
+                   ON c.id = CASE WHEN sc.source_owner IS NOT NULL AND sc.source_owner<>0
+                                  THEN sc.source_owner ELSE (sc.source & 2147483647) END
+                 WHERE c.class <> ''
+                 GROUP BY 1,2",
+            )
+            .unwrap();
+        let rows: Vec<(String, u32, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        let mut names: HashMap<u32, String> = HashMap::new();
+        if let Ok(mut st) = conn.prepare("SELECT id,name FROM skill_names") {
+            if let Ok(it) = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))) {
+                for (id, name) in it.flatten() {
+                    names.insert(id, name);
+                }
+            }
+        }
+        let mut by_skill: BTreeMap<u32, BTreeMap<String, i64>> = BTreeMap::new();
+        for (class, skill, n) in rows {
+            *by_skill.entry(skill).or_default().entry(class).or_default() += n;
+        }
+        let mut out: Vec<(u32, String, i64, i64)> = Vec::new();
+        for (skill, by) in by_skill {
+            let total: i64 = by.values().sum();
+            if total < 10 {
+                continue;
+            }
+            let name = names.get(&skill).cloned().unwrap_or_default();
+            let (class, n) = by.into_iter().max_by_key(|(_, n)| *n).unwrap();
+            if n * 100 >= total * 95 {
+                out.push((skill, class, n, total));
+            }
+            let _ = name;
+        }
+        out.sort_by(|a, b| b.3.cmp(&a.3));
+        for (skill, class, n, total) in out {
+            println!(
+                "{}\t{}\t{}\t{}/{}\t{}%",
+                skill,
+                class,
+                names.get(&skill).cloned().unwrap_or_default(),
+                n,
+                total,
+                n * 100 / total
+            );
         }
     }
 

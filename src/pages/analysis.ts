@@ -1,9 +1,10 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
+import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, cancelDecodeJob, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
 import { mountGrid } from "../components/grid";
+import { virtualizeTable } from "../components/vtable";
 import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
@@ -239,6 +240,8 @@ const GVG_VIEW_IDS: ViewId[] = [
 
 interface State {
   view: ViewId;
+  /** Задачи расшифровки: текущая и ожидающие. */
+  decodeItems?: { path: string; name: string; running: boolean }[];
   recs: Recording[];
   rec: number;
   gvgPick?: string[];
@@ -490,6 +493,35 @@ function decodeProgressText(p: DecodeProgress): string {
   return `${p.done}/${p.total}${queued} · ${p.name} · ${stages[p.status] ?? p.status}${pct}`;
 }
 
+/** Текст прогресса плюс очередь с отменой каждой записи. */
+function decodeStatusHtml(p: DecodeProgress): string {
+  return esc(decodeProgressText(p));
+}
+
+/** Постоянный блок очереди расшифровки под шапкой списка. */
+function decodeQueueHtml(s: State): string {
+  const items = s.decodeItems ?? [];
+  return `<div class="decode-queue" id="decode-queue" style="display:${items.length ? "flex" : "none"}">${decodeQueueItemsHtml(items)}</div>`;
+}
+
+function decodeQueueItemsHtml(items: { path: string; name: string; running: boolean }[]): string {
+  return items
+    .map(
+      (it) =>
+        `<span class="decode-q${it.running ? " run" : ""}"><button class="decode-q-x" data-cancel-job="${esc(it.path)}" title="${it.running ? "Остановить текущую запись" : "Убрать из очереди"}">×</button><b>${esc(it.name)}</b><span>${it.running ? "идёт" : "ждёт"}</span></span>`,
+    )
+    .join("");
+}
+
+/** Обновить блок очереди, не перерисовывая весь список записей. */
+function updateDecodeQueue(s: State): void {
+  const box = document.getElementById("decode-queue");
+  if (!box) return;
+  const items = s.decodeItems ?? [];
+  box.innerHTML = decodeQueueItemsHtml(items);
+  box.style.display = items.length ? "" : "none";
+}
+
 /** Есть ли у записи данные для этой вкладки. */
 function viewAvailable(rec: Recording, view: ViewId): boolean {
   const t = new Set([...rec.tables, ...(rec.files ?? [])]);
@@ -696,20 +728,25 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
       };
       void decodeProgress().then((p) => {
         state.decoding = p.running;
+        state.decodeItems = p.items ?? [];
         if (p.running || p.total > 0) {
           state.decodeText = decodeProgressText(p);
           const el = document.getElementById("decode-status");
-          if (el) el.textContent = state.decodeText;
+          if (el) el.innerHTML = decodeStatusHtml(p);
         }
+        updateDecodeQueue(state);
         if (p.running) void draw();
       });
       void onDecodeProgress((p) => {
         state.decodeText = decodeProgressText(p);
+        state.decodeItems = p.items ?? [];
         const el = document.getElementById("decode-status");
-        if (el) el.textContent = state.decodeText;
+        if (el) el.innerHTML = decodeStatusHtml(p);
+        updateDecodeQueue(state);
       }).then((un) => decodeUnlisten.push(un));
       void onDecodeDone((msg) => {
         state.decoding = false;
+        state.decodeItems = [];
         state.decodeText = msg.split("\n")[0];
         void recordings(true)
           .then(async (fresh) => {
@@ -893,6 +930,22 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
               alert(String(e));
             }
           })();
+          return;
+        }
+        const cancelJob = t.closest<HTMLElement>("[data-cancel-job]");
+        if (cancelJob) {
+          const path = cancelJob.dataset.cancelJob ?? "";
+          void cancelDecodeJob(path)
+            .then(() =>
+              decodeProgress().then((p) => {
+                state.decodeText = decodeProgressText(p);
+                state.decodeItems = p.items ?? [];
+                const el = document.getElementById("decode-status");
+                if (el) el.innerHTML = decodeStatusHtml(p);
+                updateDecodeQueue(state);
+              }),
+            )
+            .catch((e) => alert(String(e)));
           return;
         }
         if (t.closest("[data-cancel-decode]")) {
@@ -2027,7 +2080,7 @@ function recList(s: State): string {
       ${r.error ? `<div class="l2"><span class="warn-text" title="${esc(r.error)}">${esc(r.error.length > 90 ? r.error.slice(0, 90) + "…" : r.error)}</span></div>` : ""}
     </div>`;
   const groups = groupRecordingsByDay(vis);
-  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}${recGvgFilter(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` +
+  return `<div class="head" style="flex-wrap:wrap;gap:4px"><span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}${recGvgFilter(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button><button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span></div>` + decodeQueueHtml(s) +
     groups.map((g) => {
       if (g.items.length === 1) return row(g.items[0]);
       const open = (s.openDays ?? []).includes(g.key) || g.items.some((x) => x.i === s.rec);
@@ -2071,6 +2124,7 @@ function recListPick(s: State, picked: Set<string>): string {
   return `<div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="t">Записи · ${vis.length}</span>${recFilterButtons(s)}<input data-rec-query placeholder="фильтр по имени" value="${esc(s.recQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;width:140px" />${recWeekSelect(s)}${recGvgFilter(s)}<button class="btn sm ${s.autoRefresh ? "pri" : ""}" data-auto-recs title="Проверять новые записи и расшифровывать присланные каждые 10 секунд">Авто</button>${gvgLiveBtn()}<button class="btn sm" data-import-zip title="Распаковать присланный ZIP в Присланные">ZIP</button><button class="btn sm" data-export-pcap title="Скопировать pcap всех видимых записей и ключи в папку «Данные-записи»">pcap</button><button class="btn sm" data-decode-pending title="Расшифровать все записи с pcap без разбора">Расшифровать</button><button class="btn sm" data-reparse-stale title="Переразобрать записи, сделанные старой версией парсера">Переразобрать старые</button><button class="btn sm" data-reparse-all title="Переразобрать все записи текущим парсером">Обновить все</button>${s.decoding ? `<button class="btn sm danger" data-cancel-decode>Стоп</button>` : ""}<button class="btn sm" data-reload-recs title="Перечитать папки записей">Обновить</button><span id="decode-status" class="muted" style="font-size:12px">${esc(s.decodeText ?? "")}</span>
     </div>
+    ${decodeQueueHtml(s)}
     <div class="head" style="flex-wrap:wrap;gap:4px">
       <span class="chip" id="pick-count">${picked.size}</span>
       <button class="btn sm" data-pick-all>Все</button>
@@ -2519,6 +2573,7 @@ async function drawGvg(
   pane.innerHTML = dragons
     ? `<div class="gvg">${shownEvents.map(gvgEventHtml).join("")}${cov ? gvgCoverageHtml(cov) : ""}${s.eventMode && s.gvgEventDate ? "" : gvgSummaryHtml(r.summary)}</div>`
     : `<div class="empty"><b>ГВГ в выбранных записях нет</b>Дракон определяется по потолочному урону 100 000 по одной цели. Если урон не разобран, проверьте экран «Бой».</div>`;
+  virtualizeGvgSummary(pane);
   insp.innerHTML = `
     <h3>Драконы ГВГ</h3>
     <div class="kv">
@@ -2738,7 +2793,7 @@ function gvgSummaryHtml(s: GvgSummary): string {
         <span class="gvg-sum-title" style="color:${gvgColor(c.name)}">${esc(c.name)}</span>
         <span class="gvg-sum-sub">${c.players} игроков · ${kk(c.damage)} · ${((100 * c.damage) / total).toFixed(1)}%</span>
       </div>
-      <div class="gvg-sum-scroll">
+      <div class="gvg-sum-scroll" style="overflow:auto;max-height:420px">
         <table class="gvg-table">
           <thead><tr><th>№</th><th>Игрок</th><th>Класс</th>${head}<th>Драк.</th><th>Всего</th><th>Доля</th></tr></thead>
           <tbody>${rows}</tbody>
@@ -2752,6 +2807,14 @@ function gvgSummaryHtml(s: GvgSummary): string {
     <div class="gvg-sum-pair">${side(s.clans[0])}${side(s.clans[1])}</div>
     <div class="gvg-sum-note">Только те, кто нанёс урон хотя бы одному дракону: нулевые удары и не бившие убраны.</div>
   </div>`;
+}
+
+/** Оконная отрисовка длинных таблиц сводки ГВГ: в DOM только строки у прокрутки. */
+function virtualizeGvgSummary(pane: HTMLElement): void {
+  pane.querySelectorAll<HTMLTableElement>(".gvg-sum-scroll table.gvg-table").forEach((table) => {
+    const wrap = table.closest<HTMLElement>(".gvg-sum-scroll");
+    if (wrap) virtualizeTable(table, wrap);
+  });
 }
 
 /** Подпись времени на графике: мм:сс от начала записи. */
@@ -7178,6 +7241,7 @@ async function drawGvgAll(
         .map((ev) => gvgEventHtml(ev))
         .join("")}${s.eventMode && s.gvgEventDate ? "" : gvgSummaryHtml(r.summary)}${s.eventMode && s.gvgEventDate ? "" : gvgDeathsTablesHtml(r.deaths)}</div>`
     : `<div class="empty"><b>ГВГ пока нет</b>В выбранных записях нет драконов.</div>`;
+  virtualizeGvgSummary(pane);
   insp.innerHTML = `
     <h3>Всё ГВГ</h3>
     <div class="kv">

@@ -421,18 +421,36 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
     }
     raw.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
 
+    // Записывающие: их смерти важны, даже если клан не определился.
+    let recorder_ids: HashSet<u32> = sessions
+        .iter()
+        .filter_map(|s| recorder_identity(db, s).1)
+        .collect();
+
     // Один и тот же бой виден нескольким наблюдателям/записям.
+    // Часы наблюдателей выравниваем так же, как в уроне.
+    let shifts = clock_shifts_from(raw.iter().map(|d| {
+        (
+            (d.sid as usize, d.stream),
+            d.time,
+            (d.killer, d.victim, 0, 0),
+        )
+    }));
+    let norm = |sid: i64, stream: i64, t: f64| {
+        t - shifts.get(&(sid as usize, stream)).copied().unwrap_or(0.0)
+    };
     let mut recent: HashMap<(u32, u32), Vec<(f64, i64, i64)>> = HashMap::new();
     let mut kept: Vec<Raw> = Vec::new();
     for d in raw {
         if !in_period(d.time, period) {
             continue;
         }
+        let nt = norm(d.sid, d.stream, d.time);
         let entries = recent.entry((d.killer, d.victim)).or_default();
-        entries.retain(|(t, _, _)| d.time - *t <= 5.5);
-        let duplicate = entries
-            .iter()
-            .any(|(t, sid, stream)| (*sid != d.sid || *stream != d.stream) && (d.time - *t).abs() <= 5.0);
+        entries.retain(|(t, _, _)| d.time - *t <= 20.0);
+        let duplicate = entries.iter().any(|(t, sid, stream)| {
+            (*sid != d.sid || *stream != d.stream) && (nt - norm(*sid, *stream, *t)).abs() <= 5.0
+        });
         if duplicate {
             continue;
         }
@@ -533,8 +551,11 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             .and_then(|m| m.get(&d.victim))
             .cloned()
             .unwrap_or_default();
-        // Оставляем смерти только участников двух сторон ГВГ.
-        if victim_clan != OUR_CLAN && victim_clan != ENEMY_CLAN {
+        // Оставляем смерти участников двух сторон ГВГ и самих записывающих.
+        if victim_clan != OUR_CLAN
+            && victim_clan != ENEMY_CLAN
+            && !recorder_ids.contains(&d.victim)
+        {
             continue;
         }
         let killer_clan = cmap
@@ -863,6 +884,35 @@ fn stream_positions_from_csv(
     (first, pts, ids, names, recorder_streams)
 }
 
+/// Ник и ID записывающего: `ник.txt` рядом с записью, иначе настройка «мой ник».
+fn recorder_identity(db: &Db, session_path: &str) -> (String, Option<u32>) {
+    let file_nick = std::fs::read_to_string(Path::new(session_path).join("ник.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let my_nick = if file_nick.is_empty() {
+        crate::settings::Settings::load().my_nick
+    } else {
+        file_nick
+    };
+    let nick = my_nick.trim().to_string();
+    let id = if nick.is_empty() {
+        None
+    } else {
+        db.connection()
+            .query_row(
+                "SELECT id FROM characters WHERE lower(nickname)=lower(?1) LIMIT 1",
+                params![nick],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| v as u32)
+    };
+    (nick, id)
+}
+
 /// Карта ГВГ: тепловая сетка и треки игроков/драконов из `positions`.
 /// Появление дракона имеет смысл только незадолго до первого удара.
 fn sane_spawn(t: Option<f64>, start: f64) -> Option<f64> {
@@ -937,29 +987,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         .ok_or_else(|| format!("запись не в базе: {session_path}"))?;
     let (chars, _guilds, clan_map) = load_session_identity(db, sid);
     // Записывающий: ник из `ник.txt` рядом с записью, иначе из настроек.
-    let file_nick = std::fs::read_to_string(Path::new(session_path).join("ник.txt"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let my_nick = if file_nick.is_empty() {
-        crate::settings::Settings::load().my_nick
-    } else {
-        file_nick
-    };
-    let recorder_id: Option<u32> = if my_nick.trim().is_empty() {
-        None
-    } else {
-        conn.query_row(
-            "SELECT id FROM characters WHERE lower(nickname)=lower(?1) LIMIT 1",
-            params![my_nick.trim()],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .map(|v| v as u32)
-    };
-    let recorder_nick = my_nick.trim().to_string();
+    let (recorder_nick, recorder_id) = recorder_identity(db, session_path);
     // Машины: набор WID, основной водитель (по числу записей привязки)
     // и история водителей/HP для показа только реальных машин в момент времени.
     let mut machine_ids: HashSet<u32> = HashSet::new();
@@ -2732,12 +2760,16 @@ fn time_secs(s: &str) -> Option<i64> {
 }
 
 /// Драконы одного события считаются одним, если начало отличается не больше
-/// чем на минуту. Если время не разобралось, сравниваем строки точно.
-fn starts_close(a: &str, b: &str) -> bool {
+/// чем на `secs`. Если время не разобралось, сравниваем строки точно.
+fn starts_within(a: &str, b: &str, secs: i64) -> bool {
     match (time_secs(a), time_secs(b)) {
-        (Some(x), Some(y)) => (x - y).abs() <= 60,
+        (Some(x), Some(y)) => (x - y).abs() <= secs,
         _ => a == b,
     }
+}
+
+fn starts_close(a: &str, b: &str) -> bool {
+    starts_within(a, b, 60)
 }
 
 /// Это один и тот же дракон в двух записях?
@@ -2771,24 +2803,6 @@ fn same_dragon(a: &GvgDragon, b: &GvgDragon) -> bool {
         }
         _ => 0.0,
     };
-    // Настоящие имена берём из сообщений о появлении: сравниваем время
-    // появления или начала боя, но не растягиваем на весь час — иначе два
-    // разных «Древних дракона» сольются.
-    let time_ok = if real(an) && real(bn) {
-        start_close || spawn_close
-    } else {
-        start_close || spawn_close || overlap >= 15.0
-    };
-    if !time_ok {
-        return false;
-    }
-    if same_name {
-        return true;
-    }
-    if real(an) && real(bn) {
-        return false; // разные настоящие имена — разные драконы
-    }
-
     let ids = |d: &GvgDragon| -> std::collections::BTreeSet<u32> {
         d.all_players
             .iter()
@@ -2797,14 +2811,32 @@ fn same_dragon(a: &GvgDragon, b: &GvgDragon) -> bool {
             .collect()
     };
     let (ia, ib) = (ids(a), ids(b));
-    if ia.is_empty() || ib.is_empty() {
-        return false;
-    }
     let common = ia.intersection(&ib).count();
     let smaller = ia.len().min(ib.len()).max(1);
     // 3 общих игрока или треть меньшей стороны — достаточно, чтобы считать
     // бой одним. Два дракона в разных логовах так не совпадают.
-    common >= 3 || common * 100 >= smaller * 30
+    let strong = !ia.is_empty() && !ib.is_empty() && (common >= 3 || common * 100 >= smaller * 30);
+    // Настоящие имена берём из сообщений о появлении: сравниваем время
+    // появления или начала боя, но не растягиваем на весь час — иначе два
+    // разных «Древних дракона» сольются.
+    let time_ok = if real(an) && real(bn) {
+        start_close || spawn_close
+    } else {
+        start_close || spawn_close || overlap >= 15.0
+    };
+    // Запись могла начаться позже дракона: при том же настоящем имени и
+    // общих атакующих допускаем расхождение до 10 минут, но не больше.
+    let late_ok = same_name && strong && starts_within(&a.start, &b.start, 600);
+    if !time_ok && !late_ok {
+        return false;
+    }
+    if same_name {
+        return true;
+    }
+    if real(an) && real(bn) {
+        return false; // разные настоящие имена — разные драконы
+    }
+    strong
 }
 
 fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
@@ -3108,18 +3140,33 @@ fn load_merged_heals(db: &Db, rows: &[GvgSessionRow], only: Option<u32>) -> Resu
             .then_with(|| a.offset.cmp(&b.offset))
             .then_with(|| sa.cmp(sb))
     });
+    // Выравниваем часы наблюдателей и для лечения: та же проблема, что с уроном.
+    let shifts = clock_shifts_from(all.iter().filter_map(|(rank, h)| {
+        h.time.map(|t| {
+            (
+                (*rank, h.stream),
+                t,
+                (h.healer, h.target, h.skill, h.amount),
+            )
+        })
+    }));
+    let norm = |sid: usize, stream: i64, t: f64| {
+        t - shifts.get(&(sid, stream)).copied().unwrap_or(0.0)
+    };
     let mut recent: HashMap<(u32, u32, u32, u64), Vec<(f64, usize, i64)>> = HashMap::new();
     let mut kept: Vec<Heal> = Vec::with_capacity(all.len());
     for (sid, h) in all {
         if let Some(t) = h.time {
+            let nt = norm(sid, h.stream, t);
             let key = (h.healer, h.target, h.skill, h.amount);
             let entries = recent.entry(key).or_default();
-            entries.retain(|(et, _, _)| t - *et <= 2.5);
+            entries.retain(|(et, _, _)| t - *et <= 15.0);
             let duplicate = entries.iter().any(|(et, esid, estream)| {
+                let en = norm(*esid, *estream, *et);
                 if *esid != sid {
-                    (t - *et).abs() <= 2.5
+                    (nt - en).abs() <= 2.5
                 } else {
-                    *estream != h.stream && (t - *et).abs() <= 2.0
+                    *estream != h.stream && (nt - en).abs() <= 2.0
                 }
             });
             if duplicate {
@@ -3811,6 +3858,18 @@ fn dedup_stream_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.offset.cmp(&b.offset))
     });
+    // Часы наблюдателей расходятся на секунды: выравниваем потоки, иначе
+    // один и тот же удар остаётся дважды.
+    let shifts = clock_shifts_from(hits.iter().filter_map(|h| {
+        h.time.map(|t| {
+            (
+                (0usize, h.stream),
+                t,
+                (h.attacker, h.target, h.skill, h.damage),
+            )
+        })
+    }));
+    let norm = |stream: i64, t: f64| t - shifts.get(&(0usize, stream)).copied().unwrap_or(0.0);
     let mut recent: HashMap<(u32, u32, u32, u64), Vec<(f64, i64)>> = HashMap::new();
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
@@ -3818,12 +3877,13 @@ fn dedup_stream_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
             out.push(h);
             continue;
         };
+        let nt = norm(h.stream, t);
         let key = (h.attacker, h.target, h.skill, h.damage);
         let entries = recent.entry(key).or_default();
-        entries.retain(|(et, _)| t - *et <= TOL + 0.5);
+        entries.retain(|(et, _)| t - *et <= 15.0);
         let duplicate = entries
             .iter()
-            .any(|(et, es)| *es != h.stream && (t - *et).abs() <= TOL);
+            .any(|(et, es)| *es != h.stream && (nt - norm(*es, *et)).abs() <= TOL);
         if duplicate {
             continue;
         }
@@ -6071,6 +6131,22 @@ pub fn export(db: &Db, session: &str, out_dir: &Path) -> Result<Vec<PathBuf>, St
     Ok(files)
 }
 
+/// Выгрузить объединённый разбор нескольких записей за один период ГВГ.
+pub fn export_period_many(
+    db: &Db,
+    sessions: &[String],
+    period: &str,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let r = build_period(db, sessions, period)?;
+    let deaths_info = deaths(db, sessions, period).ok();
+    let mut files = export_report(&r, deaths_info.as_ref(), out_dir)?;
+    if let Some(p) = export_machines(db, sessions, out_dir)? {
+        files.push(p);
+    }
+    Ok(files)
+}
+
 /// Выгрузить объединённый разбор нескольких записей.
 pub fn export_many(db: &Db, sessions: &[String], out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let r = build_many(db, sessions)?;
@@ -6090,6 +6166,9 @@ fn export_machines(
 ) -> Result<Option<PathBuf>, String> {
     let conn = db.connection();
     let mut rows: Vec<Vec<String>> = Vec::new();
+    // Одно и то же окно машины видно в нескольких записях: выгружаем один раз.
+    let mut seen_spans: std::collections::HashSet<(u32, u32, i64, i64)> =
+        std::collections::HashSet::new();
     for session in sessions {
         let sid: Option<i64> = conn
             .query_row(
@@ -6142,6 +6221,14 @@ fn export_machines(
         }
         spans.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
         for (machine, player, start, end) in spans {
+            if !seen_spans.insert((
+                machine,
+                player,
+                (start * 10.0).round() as i64,
+                (end * 10.0).round() as i64,
+            )) {
+                continue;
+            }
             let nick = chars
                 .get(&player)
                 .map(|(n, _, _)| n.clone())
@@ -7023,20 +7110,17 @@ fn msk_weekday(y: i64, m: u32, d: u32) -> u32 {
 /// Время старта может съехать на минуту-две из-за разных территорий,
 /// поэтому границы окон чуть мягче.
 fn gvg_window(ts: f64) -> Option<u32> {
-    let (y, m, d, h, mi, _) = msk_parts(ts);
+    let (y, m, d, h, _, _) = msk_parts(ts);
     match msk_weekday(y, m, d) {
-        // Воскресенье: окно 20:00 длится до 22:00; мягкий старт 22:00
-        // обрабатывает event_window_at() (иначе поздняя запись 21:56
-        // ошибочно прилипала бы к 20:00).
+        // Воскресенье: окно 20:00 длится до 22:00, затем 22:00.
+        // Всё, что раньше 20:00, не ГВГ.
         0 => match h {
-            19 if mi >= 50 => Some(20),
             20 | 21 => Some(20),
             22 | 23 => Some(22),
             _ => None,
         },
-        // Четверг: только позднее окно.
+        // Четверг: только позднее окно, начиная ровно с 22:00.
         4 => match h {
-            21 if mi >= 50 => Some(22),
             22 | 23 => Some(22),
             _ => None,
         },
@@ -7047,11 +7131,7 @@ fn gvg_window(ts: f64) -> Option<u32> {
 /// Окно ГВГ вместе с датой его начала. Для боёв 22:00, которые
 /// перевалили за полночь, дата остаётся датой старта (четверг/воскресенье).
 fn event_window_at(ts: f64) -> Option<(String, u32)> {
-    let (y, m, d, h, mi, _) = msk_parts(ts);
-    // Воскресный бой 22:00 мог начаться в 21:50–21:59 по мягкой границе.
-    if msk_weekday(y, m, d) == 0 && h == 21 && mi >= 50 {
-        return Some((format!("{d:02}.{m:02}.{y}"), 22));
-    }
+    let (y, m, d, h, _, _) = msk_parts(ts);
     if let Some(base) = gvg_window(ts) {
         return Some((format!("{d:02}.{m:02}.{y}"), base));
     }
@@ -7084,8 +7164,8 @@ fn split_period(period: &str) -> (Option<&str>, &str) {
 
 /// Час попадает в выбранный период ГВГ.
 ///
-/// Старт — 20:00 или 22:00 по МСК (четверг/воскресенье), с мягким входом
-/// за 10 минут до окна. Конец не обрезается по 00:00: ночной бой 22:00
+/// Старт — ровно 20:00 или 22:00 по МСК (четверг/воскресенье): всё, что
+/// раньше, не считается. Конец не обрезается по 00:00: ночной бой 22:00
 /// продолжается и после полуночи, пока в записи есть данные.
 fn in_period(time: f64, period: &str) -> bool {
     if period.trim().is_empty() {
@@ -7399,6 +7479,116 @@ fn load_merged_participants(
     Ok(out)
 }
 
+/// Попарные разницы времён одинаковых событий из разных потоков.
+#[derive(Default)]
+pub(crate) struct ClockEvidence {
+    pairs: HashMap<((usize, i64), (usize, i64)), Vec<f64>>,
+    counts: HashMap<(usize, i64), usize>,
+}
+
+impl ClockEvidence {
+    /// Добавить свидетельства: событие = (наблюдатель, время, ключ).
+    ///
+    /// Ключ одинаков у одного и того же события в разных потоках: удар
+    /// (атакующий, цель, навык, урон), HP строения (строение, HP) и т.п.
+    pub(crate) fn add<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = ((usize, i64), f64, (u32, u32, u32, u64))>,
+    {
+        let mut by_key: HashMap<(u32, u32, u32, u64), Vec<((usize, i64), f64)>> = HashMap::new();
+        for (obs, t, key) in items {
+            *self.counts.entry(obs).or_default() += 1;
+            by_key.entry(key).or_default().push((obs, t));
+        }
+        for list in by_key.values() {
+            if list.len() < 2 {
+                continue;
+            }
+            for i in 0..list.len() {
+                for j in i + 1..list.len() {
+                    if list[i].0 == list[j].0 {
+                        continue;
+                    }
+                    let d = list[j].1 - list[i].1;
+                    if d.abs() > 12.0 {
+                        continue;
+                    }
+                    let (a, b) = if list[i].0 <= list[j].0 {
+                        (list[i].0, list[j].0)
+                    } else {
+                        (list[j].0, list[i].0)
+                    };
+                    // d всегда «время b минус время a».
+                    let d = if list[i].0 == a { d } else { -d };
+                    let e = self.pairs.entry((a, b)).or_default();
+                    if e.len() < 2000 {
+                        e.push(d);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Сдвиги часов: пары с устойчивой медианой связываются в граф, от самого
+    /// полного потока каждой компоненты считается общий сдвиг.
+    pub(crate) fn solve(&mut self) -> HashMap<(usize, i64), f64> {
+        let mut edges: HashMap<(usize, i64), Vec<((usize, i64), f64)>> = HashMap::new();
+        for ((a, b), mut ds) in std::mem::take(&mut self.pairs) {
+            if ds.len() < 30 {
+                continue;
+            }
+            ds.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let med = ds[ds.len() / 2];
+            let near = ds.iter().filter(|d| (*d - med).abs() <= 2.0).count();
+            if near * 100 < ds.len() * 50 {
+                continue; // разброс большой: это не одно и то же событие
+            }
+            edges.entry(a).or_default().push((b, med));
+            edges.entry(b).or_default().push((a, -med));
+        }
+        let mut shifts: HashMap<(usize, i64), f64> = HashMap::new();
+        // Детерминированный обход: иначе пограничные события то сходятся, то нет.
+        for list in edges.values_mut() {
+            list.sort_by_key(|(o, _)| *o);
+        }
+        let mut roots: Vec<(usize, i64)> = self.counts.keys().copied().collect();
+        roots.sort_by(|a, b| {
+            self.counts
+                .get(b)
+                .cmp(&self.counts.get(a))
+                .then_with(|| a.cmp(b))
+        });
+        for root in roots {
+            if shifts.contains_key(&root) {
+                continue;
+            }
+            shifts.insert(root, 0.0);
+            let mut queue = vec![root];
+            while let Some(cur) = queue.pop() {
+                let shift = shifts.get(&cur).copied().unwrap_or(0.0);
+                for (next, d) in edges.get(&cur).cloned().unwrap_or_default() {
+                    if shifts.contains_key(&next) {
+                        continue;
+                    }
+                    shifts.insert(next, shift + d);
+                    queue.push(next);
+                }
+            }
+        }
+        shifts
+    }
+}
+
+/// Сдвиги часов наблюдателей по одному источнику свидетельств.
+pub(crate) fn clock_shifts_from<I>(items: I) -> HashMap<(usize, i64), f64>
+where
+    I: IntoIterator<Item = ((usize, i64), f64, (u32, u32, u32, u64))>,
+{
+    let mut ev = ClockEvidence::default();
+    ev.add(items);
+    ev.solve()
+}
+
 fn load_merged_hits(
     db: &Db,
     rows: &[GvgSessionRow],
@@ -7458,18 +7648,35 @@ fn load_merged_hits(
             .then_with(|| a.offset.cmp(&b.offset))
             .then_with(|| sa.cmp(sb))
     });
+    // Выравниваем часы наблюдателей: один удар у разных записей расходится
+    // на секунды, и без этого он остаётся дважды.
+    let shifts = clock_shifts_from(all.iter().filter_map(|(rank, h)| {
+        h.time.map(|t| {
+            (
+                (*rank, h.stream),
+                t,
+                (h.attacker, h.target, h.skill, h.damage),
+            )
+        })
+    }));
+    let norm = |sid: usize, stream: i64, t: f64| {
+        t - shifts.get(&(sid, stream)).copied().unwrap_or(0.0)
+    };
     let mut recent: HashMap<(u32, u32, u32, u64), Vec<(f64, usize, i64)>> = HashMap::new();
     let mut kept: Vec<Hit> = Vec::with_capacity(all.len());
     for (sid, h) in all {
         if let Some(t) = h.time {
+            let nt = norm(sid, h.stream, t);
             let key = (h.attacker, h.target, h.skill, h.damage);
             let entries = recent.entry(key).or_default();
-            entries.retain(|(et, _, _)| t - *et <= 2.5);
+            // Окно сырых времён с запасом на сдвиг часов.
+            entries.retain(|(et, _, _)| t - *et <= 15.0);
             let duplicate = entries.iter().any(|(et, esid, estream)| {
+                let en = norm(*esid, *estream, *et);
                 if *esid != sid {
-                    (t - *et).abs() <= 2.5
+                    (nt - en).abs() <= 2.5
                 } else {
-                    *estream != h.stream && (t - *et).abs() <= 2.0
+                    *estream != h.stream && (nt - en).abs() <= 2.0
                 }
             });
             if duplicate {
@@ -9662,17 +9869,17 @@ mod tests {
         assert_eq!(period_base(at(13, 18, 0)), None);
         assert_eq!(msk_event(at(13, 18, 0)), None);
         assert!(!in_period(at(13, 18, 0), "18:00"));
-        // Воскресенье: два окна.
-        assert_eq!(gvg_window(at(13, 19, 55)), Some(20));
+        // Воскресенье: два окна, до 20:00 ничего не считаем.
+        assert_eq!(gvg_window(at(13, 19, 55)), None);
         assert_eq!(gvg_window(at(13, 20, 0)), Some(20));
         assert_eq!(gvg_window(at(13, 21, 59)), Some(20));
         assert_eq!(gvg_window(at(13, 22, 0)), Some(22));
         assert_eq!(gvg_window(at(13, 23, 59)), Some(22));
         assert_eq!(msk_event(at(13, 22, 15)).as_deref(), Some("22:00"));
         assert!(in_period(at(13, 22, 15), "22:00"));
-        // Четверг: только 22:00.
+        // Четверг: только 22:00, до 22:00 не считаем.
         assert_eq!(gvg_window(at(17, 20, 30)), None);
-        assert_eq!(gvg_window(at(17, 21, 55)), Some(22));
+        assert_eq!(gvg_window(at(17, 21, 55)), None);
         assert_eq!(gvg_window(at(17, 22, 30)), Some(22));
         assert!(!in_period(at(17, 20, 30), "20:00"));
         // Другие дни недели не ГВГ.
@@ -9683,10 +9890,11 @@ mod tests {
         assert!(!in_period(at(13, 20, 30), "14.12.2026 20:00"));
         assert!(in_period(at(13, 20, 30), "13.12.2026"));
         assert!(in_period(at(13, 20, 30), ""));
-        // Мягкий вход 20:00 и 22:00 не обрезает предстартовые точки.
-        assert!(in_period(at(13, 19, 56), "13.12.2026 20:00"));
-        assert!(in_period(at(13, 21, 55), "13.12.2026 22:00"));
-        assert!(!in_period(at(13, 21, 55), "13.12.2026 20:00"));
+        // До 20:00 и до 22:00 ничего не считаем.
+        assert!(!in_period(at(13, 19, 56), "13.12.2026 20:00"));
+        assert!(!in_period(at(13, 21, 55), "13.12.2026 22:00"));
+        assert!(in_period(at(13, 21, 55), "13.12.2026 20:00"));
+        assert!(in_period(at(13, 22, 0), "13.12.2026 22:00"));
         // Ночной бой 22:00 продолжается после полуночи и остаётся в дате старта.
         assert!(in_period(at(18, 0, 30), "17.12.2026 22:00"));
         assert!(!in_period(at(18, 0, 30), "18.12.2026 22:00"));
@@ -10464,6 +10672,10 @@ mod tests {
 
         let far = sample_dragon("Древний дракон", "21:30:00", 120.0, &[1, 2, 3]);
         assert!(!same_dragon(&a, &far));
+
+        // Запись началась позже: имя и атакующие те же, расхождение 5 минут.
+        let late = sample_dragon("Древний дракон", "20:28:00", 120.0, &[1, 2, 3, 4]);
+        assert!(same_dragon(&a, &late));
     }
 
     #[test]

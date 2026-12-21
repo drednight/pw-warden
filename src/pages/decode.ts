@@ -1,5 +1,5 @@
 /** «Расшифровка»: записи, pcap, ключи, объединение и восстановление. */
-import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, onDecodeProgress, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording } from "../api";
+import { archiveMergedSources, decodePcap, deleteRecording, deleteRecordingForever, deletedRecordings, deriveKeys, diskStats, dropRecordingPcap, importIncomingFolder, importIncomingRecording, importIncomingZip, importKeys, mergePcaps, onDecodeProgress, openFolder, pickFolder, pickFiles, recordingDirs, recordings, recoverKey, removeRecordingDir, restoreRecording, ingestStart, ingestStatus, ingestStop, settingsGet, settingsSave } from "../api";
 import type { DecodeProgress } from "../api";
 import type { PageResult, Recording } from "../types";
 import { bytes, esc, mskTime, weekLabel, weekStartOf } from "../util";
@@ -62,6 +62,18 @@ export async function renderDecode(): Promise<PageResult> {
           </div>
         </div>
       </div>
+
+      <details class="card"><summary style="cursor:pointer;padding:10px 12px;font-weight:600">Приём записей с Recorder <span class="chip" id="ingest-chip" style="margin-left:6px">выключен</span></summary>
+        <div class="bd">
+          <div class="muted" style="font-size:12px;margin-bottom:8px">Recorder отправляет ZIP на этот адрес: архив распакуется в «Присланные» и расшифруется сам.</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <label class="muted" style="font-size:12px">Порт <input id="ingest-port" type="number" min="1" max="65535" style="width:90px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px" /></label>
+            <label class="muted" style="font-size:12px">Токен <input id="ingest-token" type="text" placeholder="любой секрет" style="width:180px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px" /></label>
+            <button class="btn sm pri" id="ingest-start">Запустить</button>
+            <button class="btn sm" id="ingest-stop">Остановить</button>
+          </div>
+          <div class="muted" id="ingest-addr" style="font-size:12px;margin-top:8px">приём выключен</div>
+        </div></details>
 
       <div class="card"><div class="hd"><span class="t">Журнал</span><span class="right"><button class="btn sm" id="log-clear">Очистить</button></span></div>
         <div class="bd"><div class="log" id="dec-log" style="max-height:220px;overflow:auto">готово</div></div></div>
@@ -146,6 +158,45 @@ export async function renderDecode(): Promise<PageResult> {
       };
       root.querySelector("#disk-refresh")?.addEventListener("click", () => void loadDisk());
       void loadDisk();
+
+      // Приём записей от Recorder.
+      const ingestPort = root.querySelector<HTMLInputElement>("#ingest-port");
+      const ingestToken = root.querySelector<HTMLInputElement>("#ingest-token");
+      const ingestChip = root.querySelector<HTMLElement>("#ingest-chip");
+      const ingestAddr = root.querySelector<HTMLElement>("#ingest-addr");
+      const refreshIngest = async () => {
+        try {
+          const addr = await ingestStatus();
+          if (ingestChip) ingestChip.textContent = addr ? "включён" : "выключен";
+          if (ingestAddr) ingestAddr.textContent = addr ? `Приём: ${addr}` : "приём выключен";
+        } catch {
+          /* приём не запущен */
+        }
+      };
+      void settingsGet()
+        .then((st) => {
+          if (ingestPort) ingestPort.value = String(st.ingest_port || 47654);
+          if (ingestToken) ingestToken.value = st.ingest_token || "";
+        })
+        .then(refreshIngest)
+        .catch(() => {});
+      root.querySelector("#ingest-start")?.addEventListener("click", () => {
+        void (async () => {
+          try {
+            const port = Number(ingestPort?.value) || 47654;
+            const token = ingestToken?.value.trim() || "";
+            const st = await settingsGet();
+            await settingsSave(st.my_nick, st.auto_decode, st.map_stand_sec, st.map_towers, port, token);
+            log(`приём записей: ${await ingestStart(port, token)}`);
+            await refreshIngest();
+          } catch (e) {
+            log(String(e));
+          }
+        })();
+      });
+      root.querySelector("#ingest-stop")?.addEventListener("click", () => {
+        void ingestStop().then(refreshIngest);
+      });
 
       const decodeRec = async (r: Recording) => {
         log("расшифровка " + r.name);

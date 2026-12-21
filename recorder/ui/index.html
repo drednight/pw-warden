@@ -98,6 +98,26 @@
     </div>
 
     <div class="card">
+      <h2>Отправка на сервер</h2>
+      <div class="field">
+        <label for="server-url">Адрес приёма в PW Warden</label>
+        <input id="server-url" type="text" placeholder="http://192.168.1.10:47654/upload" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="server-token">Токен приёма</label>
+        <input id="server-token" type="text" placeholder="тот же, что в PW Warden" autocomplete="off" />
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn sm" id="send-last" style="display:none">Отправить ZIP на сервер</button>
+      </div>
+      <div class="note">
+        Если адрес заполнен, ZIP отправится сразу после остановки записи.
+        Принять его должен PW Warden с запущенным приёмом
+        («Расшифровка → Приём записей с Recorder»).
+      </div>
+    </div>
+
+    <div class="card">
       <h2>Порядок действий</h2>
       <ol>
         <li><b>Запустите PW Warden Recorder от имени администратора.</b> Windows покажет запрос UAC — разрешите. Без прав администратора запись не пойдёт.</li>
@@ -106,7 +126,7 @@
         <li>Нажмите <b>«Начать запись»</b>.</li>
         <li><b>Войдите в игру</b> и играйте как обычно: запись идёт фоном. Следите, чтобы индикаторы «рукопожатие» и «ключи» стали зелёными.</li>
         <li>После игры нажмите <b>«Остановить запись»</b> и дождитесь надписи «Готово» и числа ключей.</li>
-        <li>Нажмите <b>«Собрать ZIP»</b> и отправьте получившийся ZIP-файл.</li>
+        <li>ZIP собирается сам. Если заполнен адрес сервера, он сразу отправится в PW Warden; иначе отправьте ZIP вручную.</li>
       </ol>
       <div class="note">
         Важно: запись нужно начинать <b>до входа в игру</b>, иначе ключи сессии не выведутся.
@@ -126,6 +146,7 @@
     const $ = (id) => document.getElementById(id);
     let running = false;
     let lastFolder = "";
+    let lastZip = "";
     let timer = null;
     let saveTimer = null;
     let warnedNoHs = false;
@@ -194,12 +215,21 @@
       } catch (e) { /* окно закрывается */ }
     }
 
-    $("nick").addEventListener("input", () => {
-      setControls();
+    const saveSettings = () => {
       clearTimeout(saveTimer);
       saveTimer = setTimeout(() => {
-        invoke("settings_save", { nick: $("nick").value.trim() }).catch(() => {});
+        invoke("settings_save", {
+          nick: $("nick").value.trim(),
+          serverUrl: $("server-url").value.trim(),
+          serverToken: $("server-token").value.trim(),
+        }).catch(() => {});
       }, 400);
+    };
+    ["nick", "server-url", "server-token"].forEach((id) => {
+      $(id).addEventListener("input", () => {
+        if (id === "nick") setControls();
+        saveSettings();
+      });
     });
 
     $("start").addEventListener("click", async () => {
@@ -211,6 +241,8 @@
         const folder = await invoke("start_capture", { nick });
         $("open-last").style.display = "none";
         $("zip-last").style.display = "none";
+        $("send-last").style.display = "none";
+        lastZip = "";
         setRunning(true, folder, nick);
         show("Запись пошла. Теперь входите в игру.", "ok");
       } catch (e) {
@@ -225,6 +257,7 @@
       try {
         const r = await invoke("stop_capture");
         lastFolder = r.folder;
+        lastZip = r.zip || "";
         setRunning(false, r.folder);
         $("lamp-hs").className = r.keys > 0 ? "ok" : "";
         $("lamp-keys").className = r.keys > 0 ? "ok" : "";
@@ -232,10 +265,18 @@
         $("keys-count").textContent = String(r.keys);
         $("open-last").style.display = "";
         $("zip-last").style.display = "";
-        if (r.keys > 0) {
-          show("Готово. Ключей: " + r.keys + ". Нажмите «Собрать ZIP» и отправьте ZIP-файл:\n" + r.folder, "ok");
-        } else {
-          show("Запись сохранена, но ключи не выведены: вероятно, вход в игру был до начала записи. Нажмите «Собрать ZIP» и отправьте его — разберёмся.\n" + r.folder, "warn");
+        $("send-last").style.display = lastZip ? "" : "none";
+        const base =
+          (r.keys > 0 ? "Готово. Ключей: " + r.keys + ". " : "Запись сохранена, но ключи не выведены. ") +
+          (lastZip ? "ZIP: " + lastZip : "ZIP не собран.");
+        show(base, r.keys > 0 ? "ok" : "warn");
+        if (lastZip && $("server-url").value.trim()) {
+          try {
+            const ans = await invoke("upload_recording", { zip: lastZip });
+            show(base + "\nОтправлено на сервер: " + ans, "ok");
+          } catch (e) {
+            show(base + "\nОтправить не удалось: " + e, "warn");
+          }
         }
       } catch (e) {
         show(String(e));
@@ -249,8 +290,9 @@
       if (!lastFolder) return;
       $("zip-last").disabled = true;
       try {
-        const zip = await invoke("zip_recording", { path: lastFolder });
-        show("ZIP готов, его можно отправлять:\n" + zip, "ok");
+        lastZip = await invoke("zip_recording", { path: lastFolder });
+        $("send-last").style.display = "";
+        show("ZIP готов, его можно отправлять:\n" + lastZip, "ok");
       } catch (e) {
         show(String(e));
       } finally {
@@ -258,10 +300,33 @@
       }
     });
 
+    $("send-last").addEventListener("click", async () => {
+      if (!lastZip && lastFolder) {
+        try {
+          lastZip = await invoke("zip_recording", { path: lastFolder });
+        } catch (e) {
+          show(String(e));
+          return;
+        }
+      }
+      if (!lastZip) return;
+      $("send-last").disabled = true;
+      try {
+        show("Отправлено на сервер: " + (await invoke("upload_recording", { zip: lastZip })), "ok");
+      } catch (e) {
+        show("Не удалось отправить: " + e, "warn");
+      } finally {
+        $("send-last").disabled = false;
+      }
+    });
+
     (async () => {
       try {
         $("ver").textContent = "v" + (await invoke("app_version")) + " · фильтр 29000";
-        $("nick").value = await invoke("settings_get");
+        const st = await invoke("settings_get");
+        $("nick").value = st.nick || "";
+        $("server-url").value = st.server_url || "";
+        $("server-token").value = st.server_token || "";
         $("path").textContent = await invoke("recording_root");
         const s = await invoke("capture_status");
         if (s.running) setRunning(true, s.folder, s.nick);

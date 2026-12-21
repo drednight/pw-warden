@@ -132,6 +132,19 @@ impl LiveHandle {
     }
 }
 
+const ICON: &[u8] = include_bytes!("../icons/icon.png");
+
+/// Добавить в отдаваемый HTML всё для ярлыка «как приложение» на телефоне.
+fn inject_mobile_head(html: String, token: &str) -> String {
+    let extra = format!(
+        r##"<link rel="manifest" href="/manifest.webmanifest?t={token}"><meta name="theme-color" content="#0b1020"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">"##
+    );
+    match html.find("</head>") {
+        Some(i) => format!("{}{}{}", &html[..i], extra, &html[i..]),
+        None => html,
+    }
+}
+
 fn token() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -195,7 +208,7 @@ pub async fn start(
     let shared = load_shared(persist.as_deref());
     let (tx, _) = broadcast::channel(1024);
     let ctx = Arc::new(Ctx {
-        html,
+        html: inject_mobile_head(html, &token),
         token: token.clone(),
         shared: Mutex::new(shared),
         tx,
@@ -205,6 +218,8 @@ pub async fn start(
     });
     let app = Router::new()
         .route("/", get(index))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon.png", get(icon))
         .route("/ws", get(ws))
         .route("/rpc", post(rpc_endpoint))
         .with_state(ctx);
@@ -228,6 +243,39 @@ async fn index(State(ctx): State<Arc<Ctx>>, Query(q): Query<Auth>) -> impl IntoR
         return (StatusCode::FORBIDDEN, "нет доступа: ссылка неполная").into_response();
     }
     Html(ctx.html.clone()).into_response()
+}
+
+/// Манифест для ярлыка на телефоне: имя, цвет, иконка и адрес запуска.
+async fn manifest(State(ctx): State<Arc<Ctx>>, Query(q): Query<Auth>) -> impl IntoResponse {
+    if !valid(&ctx, &q.t) {
+        return (StatusCode::FORBIDDEN, "нет доступа: ссылка неполная").into_response();
+    }
+    let body = serde_json::json!({
+        "name": "PW Warden",
+        "short_name": "PW Warden",
+        "start_url": format!("/?t={}", ctx.token),
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#0b1020",
+        "theme_color": "#0b1020",
+        "icons": [{
+            "src": format!("/icon.png?t={}", ctx.token),
+            "sizes": "512x512",
+            "type": "image/png"
+        }]
+    });
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/manifest+json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+async fn icon() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "image/png")],
+        ICON,
+    )
 }
 
 async fn rpc_endpoint(
@@ -377,6 +425,19 @@ mod tests {
             persist: None,
             rpc: None,
         })
+    }
+
+    #[test]
+    fn mobile_head_adds_manifest() {
+        let html = inject_mobile_head(
+            "<html><head><title>x</title></head><body></body></html>".into(),
+            "abc",
+        );
+        assert!(html.contains("/manifest.webmanifest?t=abc"), "{html}");
+        assert!(html.contains("theme-color"));
+        assert!(html.contains("apple-mobile-web-app-capable"));
+        // Без <head> ничего не ломается.
+        assert_eq!(inject_mobile_head("просто текст".into(), "t"), "просто текст");
     }
 
     #[test]

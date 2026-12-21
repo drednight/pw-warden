@@ -30,6 +30,12 @@ impl PcapReader<BufReader<File>> {
         let f = File::open(path)?;
         PcapReader::new(BufReader::with_capacity(1 << 20, f))
     }
+
+    /// Перейти к байту `pos` (продолжение чтения с контрольной точки).
+    pub fn seek_to(&mut self, pos: u64) -> io::Result<u64> {
+        use std::io::{Seek, SeekFrom};
+        self.r.seek(SeekFrom::Start(pos))
+    }
 }
 
 impl<R: Read> PcapReader<R> {

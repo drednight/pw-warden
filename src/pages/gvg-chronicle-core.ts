@@ -12,6 +12,7 @@ import type {
   GvgMapTrack,
   GvgPlayer,
   GvgReport,
+  GvgSummaryPlayer,
   PlayerSummary,
   PlayersReport,
 } from "../types";
@@ -473,6 +474,112 @@ export function chronicleDragons(data: ChronicleData): ChronicleDragon[] {
   }));
 }
 
+export interface ChronicleDragonTopPlayer {
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  damage: number;
+  share: number;
+}
+
+export interface ChronicleDragonDamage {
+  key: string;
+  title: string;
+  name: string;
+  event: string;
+  date: string;
+  total: number;
+  share: number;
+  players: number;
+  clans: number;
+  top: ChronicleDragonTopPlayer[];
+}
+
+export interface ChronicleTopPlayer {
+  id: number;
+  nick: string;
+  class: string;
+  clan: string;
+  damage: number;
+  share: number;
+  dragons: number;
+}
+
+function summaryPlayerRows(data: ChronicleData): GvgSummaryPlayer[] {
+  return (data.report?.summary?.clans ?? []).flatMap((c) => c.rows ?? []);
+}
+
+/** Урон по каждому дракону с топом игроков: агрегирует разбивку из сводки отчёта. */
+export function chronicleDragonDamage(data: ChronicleData, topLimit = 5): ChronicleDragonDamage[] {
+  const dragons = data.report?.summary?.dragons ?? [];
+  const rows = summaryPlayerRows(data);
+  const list = dragons.map((d, i) => {
+    const per = rows
+      .map((p) => ({ p, damage: p.by_dragon?.[i] ?? 0 }))
+      .filter((x) => x.damage > 0)
+      .sort((a, b) => b.damage - a.damage || a.p.nick.localeCompare(b.p.nick, "ru"));
+    const total = per.length ? per.reduce((n, x) => n + x.damage, 0) : d.total || 0;
+    return {
+      key: `${d.n}:${i}`,
+      title: d.title || `Дракон ${d.n}`,
+      name: d.name || "Дракон",
+      event: d.event || "",
+      date: d.date || "",
+      total,
+      share: 0,
+      players: per.length,
+      clans: new Set(per.map((x) => x.p.clan).filter(Boolean)).size,
+      top: per.slice(0, Math.max(0, topLimit)).map((x) => ({
+        id: x.p.id,
+        nick: x.p.nick,
+        class: x.p.class,
+        clan: x.p.clan,
+        damage: x.damage,
+        share: total ? (100 * x.damage) / total : 0,
+      })),
+    };
+  });
+  const grand = list.reduce((n, d) => n + d.total, 0);
+  return list.map((d) => ({ ...d, share: grand ? (100 * d.total) / grand : 0 }));
+}
+
+/** Топ игроков по урону в драконах: из сводки отчёта, а без неё — из отчёта игроков. */
+export function chronicleTopPlayers(data: ChronicleData, limit = 5): ChronicleTopPlayer[] {
+  const rows = summaryPlayerRows(data);
+  if (rows.length) {
+    const total = rows.reduce((n, p) => n + (p.damage || 0), 0) || 1;
+    return rows
+      .slice()
+      .sort((a, b) => b.damage - a.damage || a.nick.localeCompare(b.nick, "ru"))
+      .slice(0, Math.max(0, limit))
+      .map((p) => ({
+        id: p.id,
+        nick: p.nick,
+        class: p.class,
+        clan: p.clan,
+        damage: p.damage,
+        share: (100 * p.damage) / total,
+        dragons: p.dragons,
+      }));
+  }
+  const players = data.players?.players ?? [];
+  const total = players.reduce((n, p) => n + (p.damage_out || 0), 0) || 1;
+  return players
+    .slice()
+    .sort((a, b) => b.damage_out - a.damage_out || a.nick.localeCompare(b.nick, "ru"))
+    .slice(0, Math.max(0, limit))
+    .map((p) => ({
+      id: p.id,
+      nick: p.nick,
+      class: p.class,
+      clan: p.guild,
+      damage: p.damage_out || 0,
+      share: (100 * (p.damage_out || 0)) / total,
+      dragons: 0,
+    }));
+}
+
 export function chronicleHealers(data: ChronicleData): ChronicleHealer[] {
   const pairs = data.heal?.pairs ?? [];
   const players = data.heal?.players ?? [];
@@ -498,8 +605,12 @@ export function chronicleHealers(data: ChronicleData): ChronicleHealer[] {
     .sort((a, b) => b.heal_out - a.heal_out || b.utility - a.utility || a.nick.localeCompare(b.nick, "ru"));
 }
 
-export function constellationPlayers(data: ChronicleData): PlayerSummary[] {
-  const players = (data.players?.players ?? []).filter((p) => (p.damage_out || 0) + (p.heal_out || 0) > 0);
+export function constellationPlayers(data: ChronicleData, className = ""): PlayerSummary[] {
+  const players = (data.players?.players ?? []).filter(
+    (p) =>
+      (p.damage_out || 0) + (p.heal_out || 0) > 0 &&
+      (!className || p.class === className),
+  );
   const impact = (p: PlayerSummary) => (p.damage_out || 0) + (p.heal_out || 0) * 3 + (p.kills || 0) * 12000;
   return players.sort((a, b) => impact(b) - impact(a) || a.nick.localeCompare(b.nick, "ru")).slice(0, 22);
 }

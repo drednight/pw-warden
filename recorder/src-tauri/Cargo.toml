@@ -1,6 +1,6 @@
 [package]
 name = "pw-warden-recorder"
-version = "0.1.1"
+version = "0.1.2"
 description = "PW Warden Recorder — запись трафика для расшифровки"
 edition = "2021"
 

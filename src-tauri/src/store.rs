@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 5;
@@ -267,6 +267,22 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
     if version < 18 {
         // Таблицы skill_casts и effect_events создаются идемпотентно в основной схеме.
         version = 18;
+    }
+    if version < 19 {
+        // «Гост» — историческое имя того же класса, что «Призрак».
+        for sql in [
+            "UPDATE characters SET class='Призрак' WHERE class='Гост'",
+            "UPDATE character_classes SET class='Призрак' WHERE class='Гост'",
+            "UPDATE clan_members SET class='Призрак' WHERE class='Гост'",
+        ] {
+            match conn.execute(sql, []) {
+                Ok(_) => {}
+                // В урезанной базе (тесты) таблицы может не быть.
+                Err(e) if e.to_string().contains("no such table") => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        version = 19;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -1092,6 +1108,14 @@ impl Db {
         Ok(true)
     }
 
+    /// Официальное имя класса: «Гост» исторически то же, что «Призрак».
+    fn canon_class(name: &str) -> String {
+        match name.trim() {
+            "Гост" => "Призрак".to_string(),
+            other => other.to_string(),
+        }
+    }
+
     fn upsert_character(
         conn: &Connection,
         id: u32,
@@ -1103,6 +1127,8 @@ impl Db {
         merit: &str,
         seen_at: &str,
     ) -> Result<(), String> {
+        let class = Self::canon_class(class);
+        let class = class.as_str();
         let now = now_iso();
         let current: Option<(String, String)> = conn
             .query_row(
@@ -1472,7 +1498,7 @@ impl Db {
                         text(r, col(&h, "Никнейм")),
                         text(r, col(&h, "Титул")),
                         text(r, col(&h, "Уровень")),
-                        text(r, col(&h, "Класс")),
+                        Self::canon_class(&text(r, col(&h, "Класс"))),
                         text(r, col(&h, "Должность")),
                         text(r, col(&h, "Доблесть"))
                     ],

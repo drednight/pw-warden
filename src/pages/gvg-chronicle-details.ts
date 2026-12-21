@@ -8,8 +8,10 @@ import { esc } from "../util";
 import { skillIconHtml } from "../skill-icons";
 import {
   chronicleClans,
+  chronicleDragonDamage,
   chronicleDragons,
   chronicleKpis,
+  chronicleTopPlayers,
   clanColor,
   exactNum,
   fmtClock,
@@ -211,8 +213,69 @@ function renderOverview(ctx: ChronicleDrillContext): string {
     esc(data.event.sessions_names?.[i] || "—"),
     `<span class="chr-mono">${esc(s)}</span>`,
   ]);
+  const dragonDamage = chronicleDragonDamage(data);
+  const topPlayers = chronicleTopPlayers(data);
+  const dragonDamageTotal = dragonDamage.reduce((n, d) => n + d.total, 0);
+  const dragonDamageRows = dragonDamage.map((d) => [
+    esc(d.title),
+    esc(d.name),
+    esc([d.date, d.event].filter(Boolean).join(" · ") || "—"),
+    esc(exactNum(d.total)),
+    esc(pct(d.share)),
+    esc(String(d.players)),
+    esc(String(d.clans)),
+    d.top
+      .map(
+        (p) =>
+          `<span class="chr-dragon-p"><i style="background:${clanColor(p.clan)}"></i>${esc(p.nick || `#${p.id}`)} <b>${esc(shortNum(p.damage))}</b></span>`,
+      )
+      .join(" ") || "—",
+  ]);
+  const topPlayerRows = topPlayers.map((p, i) => [
+    esc(String(i + 1)),
+    esc(p.nick || `#${p.id}`),
+    esc(p.class || "—"),
+    `<span class="chr-clan-dot" style="--c:${clanColor(p.clan)}"></span>${esc(p.clan || "—")}`,
+    esc(exactNum(p.damage)),
+    esc(pct(p.share)),
+    esc(String(p.dragons)),
+  ]);
   return [
     section("Ключевые показатели", tbl([{ label: "Показатель" }, { label: "Значение", num: true }], kpiRows)),
+    section(
+      "Урон по драконам · топ-5 игроков",
+      tbl(
+        [
+          { label: "Дракон" },
+          { label: "Имя" },
+          { label: "Событие" },
+          { label: "Урон", num: true },
+          { label: "Доля", num: true },
+          { label: "Игроков", num: true },
+          { label: "Кланов", num: true },
+          { label: "Топ-5" },
+        ],
+        dragonDamageRows,
+        "В событии нет драконов.",
+      ),
+      `${dragonDamage.length} драконов · ${exactNum(dragonDamageTotal)} урона`,
+    ),
+    section(
+      "Топ-5 игроков по урону в драконах",
+      tbl(
+        [
+          { label: "#", num: true },
+          { label: "Игрок" },
+          { label: "Класс" },
+          { label: "Клан" },
+          { label: "Урон", num: true },
+          { label: "Доля", num: true },
+          { label: "Драконов", num: true },
+        ],
+        topPlayerRows,
+        "Нет игроков с уроном по драконам.",
+      ),
+    ),
     section(
       "Границы и источники события",
       tbl(
@@ -1298,8 +1361,59 @@ function renderPlayer(ctx: ChronicleDrillContext): string {
     );
   const supportSkills = f?.support_skills ?? [];
   const supportEvents = f?.support_events ?? [];
+  // Кого персонаж убил и от кого умер, по времени от начала ГВГ.
+  const deathList = ctx.data.deaths?.deaths?.length
+    ? ctx.data.deaths.deaths
+    : ctx.data.map?.deaths ?? [];
+  const duels = deathList
+    .flatMap((d) => {
+      const out: { t: number; kill: boolean; nick: string; cls: string; clan: string }[] = [];
+      if (d.killer === id) {
+        out.push({
+          t: d.time,
+          kill: true,
+          nick: d.victim_nick || `#${d.victim}`,
+          cls: d.victim_class || "—",
+          clan: d.victim_clan || "—",
+        });
+      }
+      if (d.victim === id) {
+        out.push({
+          t: d.time,
+          kill: false,
+          nick: d.killer_nick || `#${d.killer}`,
+          cls: d.killer_class || "—",
+          clan: d.killer_clan || "—",
+        });
+      }
+      return out;
+    })
+    .sort((a, b) => a.t - b.t || Number(a.kill) - Number(b.kill));
   return [
     section("Основные показатели", tbl([{ label: "Показатель" }, { label: "Значение", num: true }], baseRows, "Игрок не найден в сводке.")),
+    section(
+      "Убил / умер",
+      tbl(
+        [
+          { label: "Время от старта" },
+          { label: "Событие" },
+          { label: "Противник" },
+          { label: "Класс" },
+          { label: "Клан" },
+        ],
+        duels.map((d) => [
+          esc(fmtClock(d.t - ctx.range.t0)),
+          d.kill
+            ? `<b style="color:#8bf1df">убил</b>`
+            : `<b style="color:#ff9b9b">умер</b>`,
+          esc(d.nick || "—"),
+          esc(d.cls),
+          esc(d.clan),
+        ]),
+        "Нет убийств и смертей этого игрока.",
+      ),
+      `${duels.length} событий`,
+    ),
     ctx.focusLoading && !f
       ? `<div class="chr-empty-mini">Загружаю полный разбор игрока…</div>`
       : f

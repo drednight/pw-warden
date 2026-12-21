@@ -2,9 +2,9 @@
 use std::fmt;
 
 pub struct Rc4 {
-    s: [u8; 256],
-    i: u8,
-    j: u8,
+    pub(crate) s: [u8; 256],
+    pub(crate) i: u8,
+    pub(crate) j: u8,
 }
 
 impl Rc4 {
@@ -169,9 +169,9 @@ fn token(
 /// Потоковый декодер: данные можно подавать кусками любого размера.
 /// Маркер конца блока (1111 000000) выравнивает поток по байту; история сохраняется.
 pub struct MppcDecoder {
-    buf: Vec<u8>,
-    pos: usize, // битовая позиция внутри buf
-    hist: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
+    pub(crate) pos: usize, // битовая позиция внутри buf
+    pub(crate) hist: Vec<u8>,
 }
 
 impl MppcDecoder {

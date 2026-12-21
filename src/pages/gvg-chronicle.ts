@@ -82,6 +82,8 @@ import type {
   ChronicleDrillContext,
   ChronicleJournalPairsState,
 } from "./gvg-chronicle-details";
+import { virtualizeTable } from "../components/vtable";
+import type { VTable } from "../components/vtable";
 
 const RHYTHM_W = 1000;
 const RHYTHM_H = 170;
@@ -107,6 +109,8 @@ interface ChronicleState {
   lastTs: number;
   lastMapDraw: number;
   selectedPlayer: number | null;
+  /** Фильтр по классу: пусто — все классы. */
+  classFilter: string;
   /** Приближение карты и сдвиг (в пикселях канвы). */
   mapZoom: number;
   mapPanX: number;
@@ -841,6 +845,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">ТАКТИЧЕСКАЯ СЦЕНА</div><h2>Карта боя</h2></div>
               <div class="chr-map-tools">
+                <select id="chr-class" class="chr-select chr-select-sm" title="Показать только один класс"></select>
                 <select id="chr-map-player" class="chr-select chr-select-sm" title="Подсветить игрока на карте"></select>
                 <label class="chr-check"><input type="checkbox" data-chr-layer="heat" checked /> тепло</label>
                 <label class="chr-check"><input type="checkbox" data-chr-layer="tracks" checked /> треки</label>
@@ -871,6 +876,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
                 <button class="chr-btn chr-btn-gold" id="chr-map-video" title="Записать мини-видео карты в WebM">⏺ Записать видео</button>
               </div>
             </div>
+            <div class="chr-class-monitor" id="chr-class-monitor"></div>
             <div class="chr-video-progress"><i id="chr-video-progress"></i></div>
           </div>
 
@@ -997,6 +1003,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         lastTs: 0,
         lastMapDraw: 0,
         selectedPlayer: null,
+        classFilter: "",
         mapZoom: 1,
         mapPanX: 0,
         mapPanY: 0,
@@ -1024,6 +1031,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const constellationRoot = el<HTMLElement>("#chr-constellation");
       const dossierRoot = el<HTMLElement>("#chr-dossier");
       const playerSelect = el<HTMLSelectElement>("#chr-map-player");
+      const classSelect = el<HTMLSelectElement>("#chr-class");
+      const classMonitor = el<HTMLElement>("#chr-class-monitor");
       const mapStatus = el<HTMLElement>("#chr-map-status");
       const videoBtn = el<HTMLButtonElement>("#chr-map-video");
       const videoDuration = el<HTMLSelectElement>("#chr-video-duration");
@@ -1035,6 +1044,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const modalBody = el<HTMLElement>("#chr-modal-body");
       const modalSearch = el<HTMLInputElement>("#chr-modal-search");
       const modalCount = el<HTMLElement>("#chr-modal-count");
+      /** Длинные таблицы модального окна с оконной отрисовкой. */
+      const vTables = new Map<HTMLTableElement, VTable>();
       const modalCsv = el<HTMLButtonElement>("#chr-modal-csv");
       const modalMd = el<HTMLButtonElement>("#chr-modal-md");
       const modalPdf = el<HTMLButtonElement>("#chr-modal-pdf");
@@ -1086,7 +1097,9 @@ export async function renderGvgChronicle(): Promise<PageResult> {
 
       const drawMapNow = () => {
         if (!state.data) return;
-        drawChronicleMap(mapCanvas, state.data.map, {
+        const map = mapForClass();
+        if (!map) return;
+        drawChronicleMap(mapCanvas, map, {
           cutoff: cutoffNow(),
           range: state.range,
           title: eventHeading(state.data.event),
@@ -1163,9 +1176,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         const selected = state.data.map.tracks.find((t) => t.id === state.selectedPlayer);
         const parts = [
           selected ? `в фокусе: ${selected.nick || `#${selected.id}`}` : "все игроки на карте",
+          state.classFilter ? `класс: ${state.classFilter}` : "",
           `точек ${state.data.map.points ?? 0}`,
           `драконов ${state.data.map.dragons?.length ?? 0}`,
-        ];
+        ].filter(Boolean);
         mapStatus.textContent = parts.join(" · ");
       };
 
@@ -1208,9 +1222,92 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         }
       };
 
+      /** Классы, встречающиеся в событии. */
+      function classesOf(data: ChronicleData): string[] {
+        const set = new Set<string>();
+        for (const p of data.players.players) if (p.class) set.add(p.class);
+        for (const t of data.map.tracks) if (t.class) set.add(t.class);
+        return [...set].sort((a, b) => a.localeCompare(b, "ru"));
+      }
+
+      /** Карта только с треками выбранного класса. */
+      let filteredMap: { src: GvgMap; cls: string; map: GvgMap } | undefined;
+      function mapForClass(): GvgMap | undefined {
+        if (!state.data) return undefined;
+        if (!state.classFilter) return state.data.map;
+        if (filteredMap && filteredMap.src === state.data.map && filteredMap.cls === state.classFilter) {
+          return filteredMap.map;
+        }
+        const map: GvgMap = {
+          ...state.data.map,
+          tracks: state.data.map.tracks.filter((t) => t.class === state.classFilter),
+        };
+        filteredMap = { src: state.data.map, cls: state.classFilter, map };
+        return map;
+      }
+
+      function renderClassSelect(): void {
+        if (!state.data) return;
+        const classes = classesOf(state.data);
+        if (state.classFilter && !classes.includes(state.classFilter)) state.classFilter = "";
+        classSelect.innerHTML =
+          `<option value="">все классы</option>` +
+          classes.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+        classSelect.value = state.classFilter;
+      }
+
+      function renderPlayerSelect(): void {
+        if (!state.data) return;
+        const trackPlayers = (mapForClass()?.tracks ?? [])
+          .slice()
+          .sort((a, b) => b.points.length - a.points.length || a.nick.localeCompare(b.nick, "ru"));
+        const seen = new Set<number>();
+        const opts = [`<option value="">все игроки</option>`];
+        for (const t of trackPlayers) {
+          if (seen.has(t.id)) continue;
+          seen.add(t.id);
+          opts.push(
+            `<option value="${t.id}">${esc(t.nick || `#${t.id}`)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
+          );
+        }
+        playerSelect.innerHTML = opts.join("");
+        playerSelect.value = state.selectedPlayer == null ? "" : String(state.selectedPlayer);
+      }
+
+      /** Сводка по выбранному классу: игроки, урон, лечение, K/D и топ-5. */
+      function renderClassMonitor(): void {
+        if (!state.data) return;
+        const list = state.classFilter
+          ? state.data.players.players.filter((p) => p.class === state.classFilter)
+          : state.data.players.players;
+        const sum = (f: (p: PlayerSummary) => number) =>
+          list.reduce((n, p) => n + (Number(f(p)) || 0), 0);
+        const top = list
+          .slice()
+          .sort((a, b) => b.damage_out - a.damage_out)
+          .slice(0, 5);
+        const chip = (k: string, v: string) =>
+          `<span class="chr-cm-chip"><span>${k}</span><b>${v}</b></span>`;
+        classMonitor.innerHTML = [
+          chip("класс", state.classFilter ? esc(state.classFilter) : "все"),
+          chip("игроков", String(list.length)),
+          chip("урон", shortNum(sum((p) => p.damage_out))),
+          chip("лечение", shortNum(sum((p) => p.heal_out))),
+          chip("убил / умер", `${sum((p) => p.kills)} / ${sum((p) => p.deaths)}`),
+          top.length
+            ? `<span class="chr-cm-top">${top
+                .map(
+                  (p) =>
+                    `<span class="chr-cm-chip">${esc(p.nick || `#${p.id}`)}<b>${shortNum(p.damage_out)}</b></span>`,
+                )
+                .join("")}</span>`
+            : "",
+        ].join("");
+      }
+
       const renderConstellation = () => {
         if (!state.data) return;
-        const list = constellationPlayers(state.data);
+        const list = constellationPlayers(state.data, state.classFilter);
         constellationRoot.innerHTML = constellationSvg(list, state.selectedPlayer);
       };
 
@@ -1322,16 +1419,39 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         journalPairs: state.modalJournalPairs,
       });
 
+      /** Включить оконную отрисовку в длинных таблицах модального окна. */
+      const setupModalTables = () => {
+        vTables.clear();
+        modalBody.querySelectorAll<HTMLTableElement>("table.chr-table").forEach((table) => {
+          const wrap = table.closest<HTMLElement>(".chr-table-wrap");
+          if (!wrap) return;
+          const v = virtualizeTable(table, wrap);
+          if (v) vTables.set(table, v);
+        });
+      };
+
       const applyModalFilter = () => {
         const q = modalSearch.value.trim().toLowerCase();
         let visible = 0;
-        const rows = modalBody.querySelectorAll<HTMLTableRowElement>("table.chr-table tbody tr");
-        rows.forEach((tr) => {
-          const hit = !q || (tr.textContent || "").toLowerCase().includes(q);
-          tr.hidden = !hit;
-          if (hit) visible++;
+        let totalRows = 0;
+        modalBody.querySelectorAll<HTMLTableElement>("table.chr-table").forEach((table) => {
+          const v = vTables.get(table);
+          if (v) {
+            v.filter(q);
+            visible += v.shown;
+            totalRows += v.total;
+            return;
+          }
+          table.querySelectorAll<HTMLTableRowElement>("tbody tr").forEach((tr) => {
+            const hit = !q || (tr.textContent || "").toLowerCase().includes(q);
+            tr.hidden = !hit;
+            if (hit) visible++;
+            totalRows++;
+          });
         });
-        modalCount.textContent = q ? `Показано строк: ${visible} из ${rows.length}` : `Строк в таблицах: ${rows.length}`;
+        modalCount.textContent = q
+          ? `Показано строк: ${visible} из ${totalRows}`
+          : `Строк в таблицах: ${totalRows}`;
       };
 
       const renderModal = () => {
@@ -1342,6 +1462,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         modalTitle.textContent = meta.title;
         modalSub.textContent = meta.sub;
         modalBody.innerHTML = renderDrill(state.modalKind, ctx);
+        setupModalTables();
         applyModalFilter();
       };
 
@@ -1419,6 +1540,21 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         const quote = (s: string) => `"${s.replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
         modalBody.querySelectorAll<HTMLTableElement>("table.chr-table").forEach((table, ti) => {
           if (ti) lines.push("");
+          const vt = vTables.get(table);
+          if (vt) {
+            const head = table.querySelector("thead tr");
+            if (head) {
+              lines.push(
+                Array.from(head.querySelectorAll("th"))
+                  .map((th) => quote((th.textContent || "").replace("⇅", "").replace(/\s+/g, " ").trim()))
+                  .join(";"),
+              );
+            }
+            for (const row of vt.rows()) {
+              if (row.cells.length) lines.push(row.cells.map(quote).join(";"));
+            }
+            return;
+          }
           table.querySelectorAll("tr").forEach((tr) => {
             const cells = Array.from(tr.querySelectorAll("th,td"))
               .filter((cell) => !(cell as HTMLElement).hidden && (cell as HTMLElement).style.display !== "none")
@@ -1450,6 +1586,25 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             return;
           }
           const table = node as HTMLTableElement;
+          const vt = vTables.get(table);
+          if (vt) {
+            if (!vt.shown) return;
+            const headTr = table.querySelector<HTMLTableRowElement>("thead tr");
+            const head = headTr
+              ? Array.from(headTr.cells).map((c) =>
+                  (c.textContent || "").replace("⇅", "").replace(/\s+/g, " ").trim(),
+                )
+              : [];
+            if (head.length) {
+              lines.push(`| ${head.join(" | ")} |`);
+              lines.push(`| ${head.map(() => "---").join(" | ")} |`);
+            }
+            for (const row of vt.rows()) {
+              if (row.cells.length) lines.push(`| ${row.cells.join(" | ")} |`);
+            }
+            lines.push("");
+            return;
+          }
           const rows = Array.from(table.rows).filter((tr) => !tr.hidden);
           if (!rows.length) return;
           const cells = (tr: HTMLTableRowElement) =>
@@ -1484,7 +1639,16 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const exportModalPdf = () => {
         if (!state.data || !state.modalKind) return;
         const title = modalTitle.textContent || "Таблица";
+        // В PDF должны попасть все строки, а не только окно прокрутки.
+        const expandedNow: VTable[] = [];
+        vTables.forEach((v) => {
+          if (!v.expanded) {
+            v.expand();
+            expandedNow.push(v);
+          }
+        });
         const body = modalBody.innerHTML.replace(/ hidden/g, ' style="display:none"');
+        expandedNow.forEach((v) => v.collapse());
         const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
 <style>
   @page { size: A4; margin: 10mm; }
@@ -1605,20 +1769,9 @@ ${body}
         renderJournal();
 
         // Игроки в селекте карты: сначала заметные, затем остальные треки.
-        const trackPlayers = (data.map.tracks ?? [])
-          .slice()
-          .sort((a, b) => b.points.length - a.points.length || a.nick.localeCompare(b.nick, "ru"));
-        const seen = new Set<number>();
-        const opts = [`<option value="">все игроки</option>`];
-        for (const t of trackPlayers) {
-          if (seen.has(t.id)) continue;
-          seen.add(t.id);
-          opts.push(
-            `<option value="${t.id}">${esc(t.nick || `#${t.id}`)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
-          );
-        }
-        playerSelect.innerHTML = opts.join("");
-        playerSelect.value = "";
+        renderClassSelect();
+        renderPlayerSelect();
+        renderClassMonitor();
 
         renderConstellation();
         renderDossier();
@@ -1694,14 +1847,19 @@ ${body}
       const sortTableByColumn = (th: HTMLElement) => {
         const table = th.closest<HTMLTableElement>("table.chr-table");
         const tbody = table?.tBodies[0];
-        if (!tbody) return;
+        if (!table || !tbody) return;
         const idx = Number(th.dataset.chrSort);
         if (!Number.isFinite(idx)) return;
         const dir = th.dataset.dir === "asc" ? "desc" : "asc";
-        table!.querySelectorAll<HTMLElement>("th[data-chr-sort]").forEach((node) => {
+        table.querySelectorAll<HTMLElement>("th[data-chr-sort]").forEach((node) => {
           if (node !== th) delete node.dataset.dir;
         });
         th.dataset.dir = dir;
+        const vt = vTables.get(table);
+        if (vt) {
+          vt.sort(idx, dir === "asc" ? 1 : -1);
+          return;
+        }
         const rows = Array.from(tbody.rows);
         const valueOf = (tr: HTMLTableRowElement) => (tr.cells[idx]?.textContent || "").replace(/\s+/g, " ").trim();
         const numeric = rows.every((tr) => /^-?[\d\s\u00a0]+([.,]\d+)?%?$/.test(valueOf(tr)));
@@ -1814,6 +1972,19 @@ ${body}
       playerSelect.addEventListener("change", () => {
         const id = Number(playerSelect.value);
         selectPlayer(Number.isFinite(id) && id > 0 ? id : null);
+      });
+      classSelect.addEventListener("change", () => {
+        state.classFilter = classSelect.value;
+        // Фокус мог остаться на игроке другого класса.
+        const focused = state.data?.map.tracks.find((t) => t.id === state.selectedPlayer);
+        if (focused && state.classFilter && focused.class !== state.classFilter) {
+          selectPlayer(null);
+        }
+        renderPlayerSelect();
+        renderConstellation();
+        renderClassMonitor();
+        updateMapMeta();
+        drawMapNow();
       });
 
       // Созвездие и досье.

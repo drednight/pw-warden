@@ -21,6 +21,16 @@ pub struct Settings {
     /// а база остаётся компактной и быстрее.
     #[serde(default)]
     pub store_chat: bool,
+    /// Порт приёма записей от Recorder (ZIP по HTTP).
+    #[serde(default = "default_ingest_port")]
+    pub ingest_port: u16,
+    /// Токен приёма: без него сервер не принимает архивы.
+    #[serde(default)]
+    pub ingest_token: String,
+}
+
+fn default_ingest_port() -> u16 {
+    47654
 }
 
 fn default_map_stand_sec() -> u32 {
@@ -73,6 +83,8 @@ mod tests {
             map_stand_sec: 60,
             map_towers: true,
             store_chat: false,
+            ingest_port: 47654,
+            ingest_token: "секрет".into(),
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();

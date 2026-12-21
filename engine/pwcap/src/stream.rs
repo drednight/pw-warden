@@ -5,9 +5,9 @@ const HALF: u32 = 1 << 31;
 
 pub struct Reassembler {
     pub next: Option<u32>,
-    pending: HashMap<u32, Vec<u8>>,
-    pending_bytes: usize,
-    max_pending: usize,
+    pub(crate) pending: HashMap<u32, Vec<u8>>,
+    pub(crate) pending_bytes: usize,
+    pub(crate) max_pending: usize,
     pub lost: u64,
     pub isn: Option<u32>,
     pub first_seq: Option<u32>,
