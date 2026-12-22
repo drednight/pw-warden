@@ -339,6 +339,21 @@ pub struct DeathDamage {
     pub hits: usize,
 }
 
+/// Окно ассиста: урон по жертве за столько секунд до смерти.
+pub const ASSIST_WINDOW: f64 = 10.0;
+
+/// Один ассистент: наносил урон жертве незадолго до её смерти.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeathAssist {
+    pub attacker: u32,
+    pub nick: String,
+    pub class: String,
+    pub damage: u64,
+    pub hits: usize,
+    /// Секунд до смерти от последнего удара.
+    pub last: f64,
+}
+
 /// Смерть игрока в ГВГ (из пакета `PLAYER_DEAD`, `S2C::CMD 27`).
 #[derive(Clone, Debug, Serialize)]
 pub struct GvgDeath {
@@ -360,6 +375,9 @@ pub struct GvgDeath {
     pub damage: Vec<DeathDamage>,
     /// Суммарный входящий урон за 30 секунд до смерти.
     pub damage_total: u64,
+    /// Ассистенты: урон по жертве за окно ASSIST_WINDOW до смерти,
+    /// кроме убийцы и самой жертвы, по убыванию урона.
+    pub assists: Vec<DeathAssist>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -371,6 +389,7 @@ pub struct GvgDeathPlayer {
     pub clan: String,
     pub deaths: usize,
     pub kills: usize,
+    pub assists: usize,
     pub kd: f64,
 }
 
@@ -756,6 +775,47 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
                 .then_with(|| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()))
                 .then_with(|| a.skill.cmp(&b.skill))
         });
+        // Ассисты: кто бил жертву за ASSIST_WINDOW до смерти, кроме убийцы.
+        let mut assist_agg: BTreeMap<u32, (u64, usize, f64)> = BTreeMap::new();
+        for h in &window {
+            let Some(t) = h.time else { continue };
+            if d.time - t > ASSIST_WINDOW
+                || h.attacker == 0
+                || h.attacker == d.killer
+                || h.attacker == d.victim
+                || is_nonplayer(h.attacker)
+            {
+                continue;
+            }
+            let e = assist_agg.entry(h.attacker).or_insert((0, 0, t));
+            e.0 += h.damage;
+            e.1 += 1;
+            if t > e.2 {
+                e.2 = t;
+            }
+        }
+        let mut assists: Vec<DeathAssist> = assist_agg
+            .into_iter()
+            .map(|(attacker, (damage, hits, last))| {
+                let (nick, class) = chars
+                    .get(&attacker)
+                    .map(|(n, c, _)| (n.clone(), c.clone()))
+                    .unwrap_or_else(|| (format!("id {attacker}"), String::new()));
+                DeathAssist {
+                    attacker,
+                    nick,
+                    class,
+                    damage,
+                    hits,
+                    last: d.time - last,
+                }
+            })
+            .collect();
+        assists.sort_by(|a, b| {
+            b.damage
+                .cmp(&a.damage)
+                .then_with(|| a.nick.to_lowercase().cmp(&b.nick.to_lowercase()))
+        });
         out.deaths.push(GvgDeath {
             time: d.time,
             time_text: msk_time(d.time),
@@ -772,7 +832,21 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             z,
             damage,
             damage_total,
+            assists: assists.clone(),
         });
+        for a in &assists {
+            let ap = players.entry(a.attacker).or_insert_with(|| GvgDeathPlayer {
+                id: a.attacker,
+                nick: a.nick.clone(),
+                class: a.class.clone(),
+                clan: cmap
+                    .and_then(|m| m.get(&a.attacker))
+                    .cloned()
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
+            ap.assists += 1;
+        }
     }
     out.deaths.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
     out.periods = periods
@@ -12142,6 +12216,72 @@ mod tests {
             .unwrap_or_default();
         assert!(md.contains("#### Не смогли бить дракона"), "{md}");
         assert!(md.contains("#### Массовые навыки"), "{md}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn death_assists_count_recent_damage() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-assists-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1796577430)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guilds(id,name) VALUES(5,'Eternals'),(6,'Aura')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+             (10,'Жертва','Маг',5),(20,'Убийца','Маг',6),(30,'Помощник','Лучник',5),(40,'Далёкий','Маг',5)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
+             (10,5,'',1,''),(20,6,'',1,''),(30,5,'',1,''),(40,5,'',1,'')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO deaths(session_id,\"offset\",time,killer,victim,stream) VALUES
+             (1,0,1796577440.0,20,10,0)",
+            [],
+        )
+        .unwrap();
+        // 30 бьёт жертву за 5 и 1 с до смерти, 40 — за 2 с, 20 (убийца) и
+        // удар за 20 с не должны стать ассистами.
+        c.execute(
+            "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
+             (1,10,1796577435.0,30,10,1001,1500,0),
+             (1,11,1796577439.0,30,10,1002,500,0),
+             (1,12,1796577420.0,30,10,1001,900,0),
+             (1,13,1796577439.5,20,10,1001,7000,0),
+             (1,14,1796577438.0,40,10,1001,300,0)",
+            [],
+        )
+        .unwrap();
+        let d = deaths(&db, &["/rec".to_string()], "").unwrap();
+        assert_eq!(d.deaths.len(), 1);
+        let asx = &d.deaths[0].assists;
+        assert_eq!(asx.len(), 2, "{asx:?}");
+        assert_eq!(asx[0].attacker, 30);
+        assert_eq!(asx[0].damage, 2000);
+        assert_eq!(asx[0].hits, 2);
+        assert!((asx[0].last - 1.0).abs() < 1e-6);
+        assert_eq!(asx[1].attacker, 40);
+        assert_eq!(asx[1].damage, 300);
+        let p30 = d.players.iter().find(|p| p.id == 30).unwrap();
+        assert_eq!((p30.assists, p30.kills, p30.deaths), (1, 0, 0));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

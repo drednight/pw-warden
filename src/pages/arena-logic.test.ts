@@ -30,6 +30,7 @@ function player(side: number, name: string, over: Partial<ArenaPlayer> = {}): Ar
   return {
     side, name, class: "Лучник", clan: "", kills: 0, deaths: 0, rating: 2000,
     wins: 10, games: 20, damage_out: 0, damage_in: 0, local: false, ...over,
+    assists: over.assists ?? 0,
   };
 }
 

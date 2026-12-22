@@ -380,6 +380,7 @@ export interface ArenaPlayer {
   clan: string;
   kills: number;
   deaths: number;
+  assists: number;
   rating: number;
   wins: number;
   games: number;
@@ -398,12 +399,20 @@ export interface ArenaHit {
   script?: boolean;
 }
 
+export interface ArenaAssist {
+  name: string;
+  side: number;
+  damage: number;
+}
+
 export interface ArenaDeath {
   t: number | null;
   killer_name: string;
   victim_name: string;
   killer_side: number;
   victim_side: number;
+  /** Ассистенты за 5 секунд до смерти, по убыванию урона. */
+  assists?: ArenaAssist[];
 }
 
 export interface ArenaDamage {
@@ -903,6 +912,16 @@ export interface DeathDamage {
   hits: number;
 }
 
+export interface DeathAssist {
+  attacker: number;
+  nick: string;
+  class: string;
+  damage: number;
+  hits: number;
+  /** Секунд до смерти от последнего удара. */
+  last: number;
+}
+
 export interface GvgDeath {
   time: number;
   time_text: string;
@@ -920,6 +939,8 @@ export interface GvgDeath {
   /** Входящий урон за 30 секунд до смерти, по убыванию урона. */
   damage?: DeathDamage[];
   damage_total?: number;
+  /** Ассистенты за 10 секунд до смерти, по убыванию урона. */
+  assists?: DeathAssist[];
 }
 
 export interface GvgDeathPlayer {
@@ -930,6 +951,7 @@ export interface GvgDeathPlayer {
   clan: string;
   deaths: number;
   kills: number;
+  assists: number;
   kd: number;
 }
 

@@ -4266,8 +4266,9 @@ function gvgDeathsTablesHtml(d: GvgDeaths | null | undefined): string {
         <td>${esc(p.clan)}</td>
         <td><b>${p.kills}</b></td>
         <td>${p.deaths}</td>
+        <td>${p.assists ?? 0}</td>
         <td>${kdFmt(p.kills, p.deaths)}</td>
-        <td>${p.kills + p.deaths}</td>
+        <td>${p.kills + p.deaths + (p.assists ?? 0)}</td>
       </tr>`,
     )
     .join("");
@@ -4283,7 +4284,7 @@ function gvgDeathsTablesHtml(d: GvgDeaths | null | undefined): string {
       <div class="hd"><span class="t">Убийства и смерти за все ГВГ · ${(d.players ?? []).length}</span>
         <span class="right"><span class="chip">по убыванию убийств</span></span></div>
       <div class="bd" style="max-height:340px;overflow:auto">
-        <table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Убийств</th><th>Смертей</th><th>K/D</th><th>Всего</th></tr></thead><tbody>${playerRows}</tbody></table>
+        <table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Убийств</th><th>Смертей</th><th>Ассистов</th><th>K/D</th><th>Всего</th></tr></thead><tbody>${playerRows}</tbody></table>
       </div>
     </div>`;
 }
@@ -4377,17 +4378,21 @@ async function drawGvgDeaths(
     mountGrid(
       pane,
       "deaths-grid",
-      ["Время", "Жертва", "Класс", "Клан", "Убийца", "Класс убийцы", "Клан убийцы", "Координаты"],
-      rows.map((x) => [
-        x.time_text,
-        x.victim_nick || "#" + x.victim,
-        x.victim_class,
-        x.victim_clan,
-        x.killer_nick || (x.killer ? "#" + x.killer : "—"),
-        x.killer_class,
-        x.killer_clan,
-        x.x != null && x.z != null ? `${x.x.toFixed(0)}, ${x.z.toFixed(0)}` : "—",
-      ]),
+      ["Время", "Жертва", "Класс", "Клан", "Убийца", "Класс убийцы", "Клан убийцы", "Ассисты", "Координаты"],
+      rows.map((x) => {
+        const as = x.assists ?? [];
+        return [
+          x.time_text,
+          x.victim_nick || "#" + x.victim,
+          x.victim_class,
+          x.victim_clan,
+          x.killer_nick || (x.killer ? "#" + x.killer : "—"),
+          x.killer_class,
+          x.killer_clan,
+          as.length ? `${as.length}: ${as.slice(0, 3).map((a) => a.nick).join(", ")}${as.length > 3 ? "…" : ""}` : "—",
+          x.x != null && x.z != null ? `${x.x.toFixed(0)}, ${x.z.toFixed(0)}` : "—",
+        ];
+      }),
       {
         rowClass: (i) => (rows[i]?.victim_clan === "Eternals" ? "hit-out" : "hit-in"),
       },
@@ -4410,7 +4415,7 @@ async function drawGvgDeaths(
     const status = pane.querySelector<HTMLElement>("#deaths-status");
     try {
       const lines = [
-        "Время;Жертва;ID жертвы;Класс жертвы;Клан жертвы;Убийца;ID убийцы;Класс убийцы;Клан убийцы;X;Z",
+        "Время;Жертва;ID жертвы;Класс жертвы;Клан жертвы;Убийца;ID убийцы;Класс убийцы;Клан убийцы;Ассисты;X;Z",
       ];
       for (const x of rows) {
         lines.push(
@@ -4424,6 +4429,7 @@ async function drawGvgDeaths(
             String(x.killer),
             x.killer_class,
             x.killer_clan,
+            (x.assists ?? []).map((a) => a.nick).join(", "),
             x.x != null ? x.x.toFixed(1) : "",
             x.z != null ? x.z.toFixed(1) : "",
           ]
@@ -4449,7 +4455,7 @@ async function drawGvgDeaths(
       if ((d?.other_kills ?? 0) > 0) lines.push(`Мобы/неизвестные;${d!.other_kills};;;;`);
       lines.push("");
       lines.push("Убийства и смерти за все ГВГ по игрокам");
-      lines.push("№;Игрок;ID;Класс;Клан;Убийств;Смертей;K/D;Всего");
+      lines.push("№;Игрок;ID;Класс;Клан;Убийств;Смертей;Ассистов;K/D;Всего");
       for (const p of d?.players ?? []) {
         lines.push(
           [
@@ -4460,8 +4466,9 @@ async function drawGvgDeaths(
             p.clan,
             p.kills,
             p.deaths,
+            p.assists ?? 0,
             kdFmt(p.kills, p.deaths),
-            p.kills + p.deaths,
+            p.kills + p.deaths + (p.assists ?? 0),
           ].join(";"),
         );
       }
@@ -6298,6 +6305,7 @@ function deathInfoHtml(d: GvgDeath | undefined): string {
     <div class="hd"><span class="t">☠ ${esc(d.victim_nick || `#${d.victim}`)}${d.victim_clan ? ` · ${esc(d.victim_clan)}` : ""}</span><span class="right"><span class="chip">${esc(d.time_text)}</span><button class="btn sm" id="map-death-close" title="Скрыть окно">×</button></span></div>
     <div class="bd" style="font-size:12px">
       <div style="margin-bottom:6px">Убил: <b>${esc(d.killer_nick || "неизвестно")}</b>${d.killer_class ? ` <span class="muted">(${esc(d.killer_class)})</span>` : ""}${d.killer_clan ? ` · ${esc(d.killer_clan)}` : ""}</div>
+      ${(d.assists ?? []).length ? `<div style="margin-bottom:6px">Ассисты: ${(d.assists ?? []).map((a) => `<b>${esc(a.nick)}</b>${a.class ? ` <span class="muted">(${esc(a.class)})</span>` : ""} <span class="muted">${num(a.damage)} · ${a.last.toFixed(1)} с до</span>`).join(", ")}</div>` : ""}
       <div class="muted" style="font-size:11px;margin-bottom:4px">Урон по жертве за 30 секунд до смерти:</div>
       ${rows || `<div class="muted" style="font-size:12px">Ударов по жертве за 30 с до смерти в записи нет.</div>`}
       <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:13px"><b>Итого за 30 с</b><b>${num(total)}</b></div>

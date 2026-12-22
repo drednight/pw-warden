@@ -100,7 +100,12 @@ function timelineHtml(m: ArenaMatch): string {
   const list = deaths.length
     ? `<div class="arena-timeline-list">${deaths
         .map(
-          (d) => `<span class="arena-death-item"><b class="arena-death-time">${fmtClock(d.t)}</b> <span class="side-${d.killer_side || 0}">${esc(d.killer_name)}</span> <span class="muted">→</span> <span class="side-${d.victim_side || 0}">${esc(d.victim_name)}</span></span>`,
+          (d) =>
+            `<span class="arena-death-item"><b class="arena-death-time">${fmtClock(d.t)}</b> <span class="side-${d.killer_side || 0}">${esc(d.killer_name)}</span> <span class="muted">→</span> <span class="side-${d.victim_side || 0}">${esc(d.victim_name)}</span>${
+              (d.assists ?? []).length
+                ? ` <span class="muted">· ассист:</span> ${(d.assists ?? []).map((a) => `<span class="side-${a.side || 0}">${esc(a.name)}</span>`).join(", ")}`
+                : ""
+            }</span>`,
         )
         .join("")}</div>`
     : `<div class="muted arena-timeline-empty">Смертей в записи не найдено.</div>`;
@@ -133,7 +138,7 @@ function playerRow(p: ArenaPlayer, idx: number, healOut = 0, healIn = 0): string
     <td class="nm">${esc(p.name)}${p.local ? ` <span class="tag">вы</span>` : ""}</td>
     <td class="cl">${esc(p.clan || "—")}</td>
     <td class="cl">${esc(p.class || "—")}</td>
-    <td>${p.kills} / ${p.deaths}</td>
+    <td>${p.kills} / ${p.deaths}${p.assists ? ` / ${p.assists}` : ""}</td>
     <td class="num">${num(p.rating)}</td>
     <td>${num(p.wins)} / ${num(p.games)}</td>
     <td class="num" title="${p.local ? "Итог из пакета результата по наблюдателю" : "Записанный в логе урон по игрокам, включая урон призывов с известным владельцем"}">${num(p.damage_out)}</td>

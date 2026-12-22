@@ -99,6 +99,17 @@ pub struct ArenaHit {
     pub script: bool,
 }
 
+/// Один ассистент в смерти Арены: кто ещё бил жертву незадолго до смерти.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaAssist {
+    pub name: String,
+    pub side: u8,
+    pub damage: u64,
+}
+
+/// Окно ассиста в Арене: урон по жертве за столько секунд до смерти.
+pub const ARENA_ASSIST_WINDOW: f64 = 5.0;
+
 /// Отметка смерти на таймлайне боя.
 #[derive(Clone, Debug, Serialize)]
 pub struct ArenaDeath {
@@ -107,6 +118,9 @@ pub struct ArenaDeath {
     pub victim_name: String,
     pub killer_side: u8,
     pub victim_side: u8,
+    /// Ассистенты за ARENA_ASSIST_WINDOW до смерти, кроме убийцы,
+    /// по убыванию урона.
+    pub assists: Vec<ArenaAssist>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -213,6 +227,7 @@ pub struct ArenaPlayer {
     pub clan: String,
     pub kills: u32,
     pub deaths: u32,
+    pub assists: u32,
     pub rating: u32,
     pub wins: u32,
     pub games: u32,
@@ -929,6 +944,7 @@ fn analyze_stream(
                 victim_name: res.records[victim_idx].name.clone(),
                 killer_side: killer_idx.map(|i| res.records[i].side).unwrap_or(0),
                 victim_side: res.records[victim_idx].side,
+                assists: Vec::new(),
             })
         })
         .collect();
@@ -961,6 +977,7 @@ fn analyze_stream(
                     victim_name: res.records[victim_idx].name.clone(),
                     killer_side: killer_idx.map(|i| res.records[i].side).unwrap_or(0),
                     victim_side: res.records[victim_idx].side,
+                    assists: Vec::new(),
                 });
             }
         }
@@ -990,6 +1007,8 @@ fn analyze_stream(
     let mut hits_total = 0u32;
     let mut script_damage = 0u64;
     let mut script_hits = 0u32;
+    // Удары по участникам для ассистов: цель -> (время, кто нанёс, урон).
+    let mut assist_hits: HashMap<usize, Vec<(Option<f64>, usize, u64)>> = HashMap::new();
     for h in damage::extract_all(&buf, &packets) {
         let script = h.packet == 603;
         let Some(a) = h.attacker else { continue };
@@ -1069,6 +1088,10 @@ fn analyze_stream(
                 rec_out[oi] = rec_out[oi].saturating_add(dmg);
                 rec_in[ti] = rec_in[ti].saturating_add(dmg);
                 hits_total = hits_total.saturating_add(1);
+                assist_hits
+                    .entry(ti)
+                    .or_default()
+                    .push((relative_time(h.time, started_abs), oi, dmg));
             }
             continue;
         };
@@ -1076,6 +1099,10 @@ fn analyze_stream(
             continue;
         }
         let dmg = h.damage as u64;
+        assist_hits
+            .entry(ti)
+            .or_default()
+            .push((relative_time(h.time, started_abs), ai, dmg));
         let e = matrix.entry((ai, ti)).or_insert((0, 0));
         e.0 = e.0.saturating_add(dmg);
         e.1 = e.1.saturating_add(1);
@@ -1153,6 +1180,44 @@ fn analyze_stream(
         deaths[s] = deaths[s].saturating_add(rec.deaths);
     }
 
+    // Ассисты: кто бил жертву за ARENA_ASSIST_WINDOW до смерти, кроме убийцы.
+    let name2idx: HashMap<&str, usize> = res
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.as_str(), i))
+        .collect();
+    let mut assist_totals: HashMap<String, u32> = HashMap::new();
+    for d in death_events.iter_mut() {
+        let (Some(dt), Some(&vi)) = (d.t, name2idx.get(d.victim_name.as_str())) else {
+            continue;
+        };
+        let mut agg: HashMap<usize, u64> = HashMap::new();
+        for (t, ai, dmg) in assist_hits.get(&vi).map(Vec::as_slice).unwrap_or(&[]) {
+            let Some(t) = t else { continue };
+            if *t > dt || dt - *t > ARENA_ASSIST_WINDOW || *ai == vi {
+                continue;
+            }
+            if res.records[*ai].name == d.killer_name {
+                continue;
+            }
+            *agg.entry(*ai).or_default() += *dmg;
+        }
+        let mut list: Vec<ArenaAssist> = agg
+            .into_iter()
+            .map(|(i, damage)| ArenaAssist {
+                name: res.records[i].name.clone(),
+                side: res.records[i].side,
+                damage,
+            })
+            .collect();
+        list.sort_by(|a, b| b.damage.cmp(&a.damage).then_with(|| a.name.cmp(&b.name)));
+        for a in &list {
+            *assist_totals.entry(a.name.clone()).or_default() += 1;
+        }
+        d.assists = list;
+    }
+
     let participants: Vec<ArenaPlayer> = res
         .records
         .iter()
@@ -1170,6 +1235,7 @@ fn analyze_stream(
                 clan,
                 kills: rec.kills,
                 deaths: rec.deaths,
+                assists: assist_totals.get(&rec.name).copied().unwrap_or(0),
                 rating: rec.rating,
                 wins: rec.wins,
                 games: rec.games,
@@ -1671,6 +1737,7 @@ mod tests {
             clan: String::new(),
             kills: 0,
             deaths: 0,
+            assists: 0,
             rating: 0,
             wins: 0,
             games: 0,
@@ -1707,6 +1774,7 @@ mod tests {
             clan: String::new(),
             kills: 0,
             deaths: 0,
+            assists: 0,
             rating: 2000,
             wins: 1,
             games: 2,
