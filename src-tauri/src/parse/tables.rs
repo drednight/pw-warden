@@ -115,9 +115,16 @@ fn class_skills() -> &'static HashMap<u32, String> {
     })
 }
 
+/// Минимум событий и доля победившего класса, чтобы вывод считался надёжным.
+/// Одиночное применение не переписывает класс: это может быть питомец,
+/// копия навыка или случайное совпадение WID.
+const CLASS_FIX_MIN_VOTES: usize = 3;
+const CLASS_FIX_MIN_SHARE: f64 = 0.8;
+
 /// Класс по применённым навыкам: ID -> (класс, последнее смещение).
 ///
-/// Если классовых навыков разных классов несколько, побеждает частый.
+/// Если классовых навыков разных классов несколько, побеждает частый,
+/// но только когда у него ≥3 событий и ≥80% доли.
 pub fn class_fixes(casts: &[(u32, u32, usize)]) -> BTreeMap<u32, (String, usize)> {
     // Персонаж -> класс -> (сколько применений, последнее смещение).
     let mut votes: BTreeMap<u32, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
@@ -143,10 +150,12 @@ pub fn class_fixes(casts: &[(u32, u32, usize)]) -> BTreeMap<u32, (String, usize)
     votes
         .into_iter()
         .filter_map(|(id, classes)| {
-            classes
-                .into_iter()
-                .max_by_key(|(_, (n, _))| *n)
-                .map(|(class, (_, offset))| (id, (class, offset)))
+            let total: usize = classes.values().map(|(n, _)| *n).sum();
+            let (class, (n, offset)) = classes.into_iter().max_by_key(|(_, (n, _))| *n)?;
+            if n < CLASS_FIX_MIN_VOTES || (n as f64) < total as f64 * CLASS_FIX_MIN_SHARE {
+                return None;
+            }
+            Some((id, (class, offset)))
         })
         .collect()
 }
@@ -1249,15 +1258,31 @@ mod tests {
             ],
             packet_offset: 0,
         });
-        // 1: класс исправляется по навыку, 2 добавляется один раз, 3 не классово.
+        // 1: класс исправляется по трём применениям, 2 добавляется,
+        // 3 не классово, 4 мало событий, у 5 доля класса меньше 80%.
         let changed = infer_classes_from_casts(
             &mut t,
-            &[(1, 7879, 10), (2, 3786, 20), (2, 3786, 30), (3, 100, 40)],
+            &[
+                (1, 7879, 10),
+                (1, 7879, 11),
+                (1, 7879, 12),
+                (2, 3786, 20),
+                (2, 3786, 21),
+                (2, 3786, 22),
+                (3, 100, 40),
+                (4, 7879, 50),
+                (4, 7879, 51),
+                (5, 7879, 60),
+                (5, 7879, 61),
+                (5, 7879, 62),
+                (5, 365, 63),
+                (5, 365, 64),
+            ],
         );
         assert_eq!(changed, 2);
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.rows[0].cells[2].text, "Убийца", "старый класс должен замениться");
-        assert_eq!(t.rows[0].cells[2].offset, 10);
+        assert_eq!(t.rows[0].cells[2].offset, 12);
         assert_eq!(t.rows[1].cells[0].text, "2");
         assert_eq!(t.rows[1].cells[2].text, "Убийца");
     }

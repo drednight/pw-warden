@@ -166,13 +166,33 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
         );
         out.push("");
       }
-      if (d.mass?.length) {
+      const links = (d.mass ?? []).filter((x) => x.deadly);
+      if (links.length) {
+        out.push("#### Смертельная связь");
+        out.push("");
+        out.push(
+          mdTable(
+            ["Убийца", "Класс · клан", "Навык", "Целей", "По дракону", "Секунда"],
+            links.map((x) => [
+              x.nick || `#${x.id}`,
+              [x.class, x.clan].filter(Boolean).join(" · "),
+              x.skill_name || `#${x.skill}`,
+              x.targets,
+              x.on_dragon ? "да" : "нет",
+              timeLabel(x.at),
+            ]),
+          ),
+        );
+        out.push("");
+      }
+      const mass = (d.mass ?? []).filter((x) => !x.deadly);
+      if (mass.length) {
         out.push("#### Массовые навыки");
         out.push("");
         out.push(
           mdTable(
-            ["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Связь"],
-            d.mass.map((x) => [
+            ["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда"],
+            mass.map((x) => [
               x.nick || `#${x.id}`,
               [x.class, x.clan].filter(Boolean).join(" · "),
               x.skill_name || `#${x.skill}`,
@@ -181,7 +201,6 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
               x.on_dragon ? "да" : "нет",
               x.source,
               timeLabel(x.at),
-              x.deadly ? "Смертельная связь" : "—",
             ]),
           ),
         );
@@ -377,7 +396,38 @@ function barRows(
     .join("");
 }
 
-export function buildChroniclePrintHtml(data: ChronicleData, mapPngBase64?: string): string {
+/** Разделы печатного отчёта хроники: их можно включать/выключать в PDF. */
+export type ChronicleSection =
+  | "kpi"
+  | "clans"
+  | "dragons"
+  | "players"
+  | "heal"
+  | "map"
+  | "healers"
+  | "journal"
+  | "deaths";
+
+/** Подписи разделов для выбора в выгрузку. */
+export const CHRONICLE_SECTIONS: { id: ChronicleSection; label: string }[] = [
+  { id: "kpi", label: "Ключевые показатели" },
+  { id: "clans", label: "Кланы · вклад в урон" },
+  { id: "dragons", label: "Драконы · дуэли за урон" },
+  { id: "players", label: "Игроки · топ по урону" },
+  { id: "heal", label: "Лечение и поддержка" },
+  { id: "map", label: "Карта ГВГ" },
+  { id: "healers", label: "Лекари · подробно" },
+  { id: "journal", label: "Поток навыков · журнал" },
+  { id: "deaths", label: "Лента падений" },
+];
+
+export function buildChroniclePrintHtml(
+  data: ChronicleData,
+  mapPngBase64?: string,
+  sections?: Iterable<ChronicleSection>,
+): string {
+  const chosen = sections ? new Set(sections) : null;
+  const on = (id: ChronicleSection) => !chosen || chosen.has(id);
   const kpi = chronicleKpis(data);
   const clans = chronicleClans(data);
   const dragons = chronicleDragons(data);
@@ -469,6 +519,55 @@ export function buildChroniclePrintHtml(data: ChronicleData, mapPngBase64?: stri
     ? `<img class="mapimg" alt="Карта ГВГ" src="data:image/png;base64,${mapPngBase64}">`
     : `<div class="card note">Снимок карты не передан.</div>`;
 
+  const blocks: string[] = [];
+  if (on("kpi")) {
+    blocks.push(`<div class="kpis">${kpiCards}</div>`);
+  }
+  const pair = (cards: (string | false)[], cls = "two") => {
+    const items = cards.filter((x): x is string => Boolean(x));
+    if (!items.length) return;
+    blocks.push(`<div class="section${items.length === 2 ? ` ${cls}` : ""}">${items.join("")}</div>`);
+  };
+  pair([
+    on("clans") && `<div class="card"><h2>Кланы · вклад в урон</h2>${clanBars || `<div class="note">Нет данных по кланам.</div>`}</div>`,
+    on("dragons") && `<div class="card"><h2>Драконы · дуэли за урон</h2>${dragonHtml}</div>`,
+  ]);
+  if (on("players")) {
+    blocks.push(`<div class="section">
+    <h2>Игроки · топ по урону</h2>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table><thead><tr><th class="num">#</th><th>Ник</th><th>Класс</th><th>Клан</th><th class="num">Урон</th><th class="num">Получено</th><th class="num">Лечение</th><th class="num">Убил</th><th class="num">Умер</th><th class="num">Машины, с</th></tr></thead>
+      <tbody>${playerRows || `<tr><td colspan="10">Нет данных.</td></tr>`}</tbody></table>
+    </div>
+  </div>`);
+  }
+  pair([
+    on("heal") && `<div class="card"><h2>Лечение и поддержка</h2>${healerBars || `<div class="note">Нет данных по лечению.</div>`}<div class="note">+ в правой колонке — сумма очищения, рассеивания, спасения и контроля.</div></div>`,
+    on("map") && `<div class="card"><h2>Карта ГВГ</h2>${mapBlock}<div class="note">Точек: ${data.map.points ?? 0} · треков: ${data.map.tracks?.length ?? 0} · драконов: ${data.map.dragons?.length ?? 0} · машин: ${data.map.machines?.length ?? 0}. Мини-видео карты выгружается в интерфейсе (WebM).</div></div>`,
+  ]);
+  if (on("healers")) {
+    blocks.push(`<div class="section">
+    <h2>Лекари · подробно</h2>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table><thead><tr><th>Игрок</th><th>Класс</th><th>Клан</th><th class="num">Вылечил</th><th class="num">Получено</th><th class="num">Очищ.</th><th class="num">Рассеив.</th><th class="num">Спас.</th><th class="num">Контроль</th></tr></thead>
+      <tbody>${healerRows || `<tr><td colspan="9">Нет данных.</td></tr>`}</tbody></table>
+    </div>
+  </div>`);
+  }
+  pair(
+    [
+      on("journal") && `<div class="card"><h2>Поток навыков · журнал</h2>
+      <table><thead><tr><th>Тип</th><th>Навык</th><th class="num">Игр.</th><th class="num">Цел.</th><th class="num">Удары</th><th class="num">Сумма</th><th class="num">Время</th></tr></thead>
+      <tbody>${journalRows || `<tr><td colspan="7">Нет данных журнала.</td></tr>`}</tbody></table>
+    </div>`,
+      on("deaths") && `<div class="card"><h2>Лента падений</h2>
+      <table><thead><tr><th class="num">Время</th><th>Убийца</th><th>Жертва</th><th>Клан</th></tr></thead>
+      <tbody>${deathRows || `<tr><td colspan="4">Смертей нет.</td></tr>`}</tbody></table>
+    </div>`,
+    ],
+    "cols",
+  );
+
   const html = `<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>ГВГ · Хроника — ${esc(eventHeading(ev))}</title><style>${PRINT_CSS}</style></head>
 <body><div class="page">
@@ -485,44 +584,7 @@ export function buildChroniclePrintHtml(data: ChronicleData, mapPngBase64?: stri
     </div>
   </div>
 
-  <div class="kpis">${kpiCards}</div>
-
-  <div class="section two">
-    <div class="card"><h2>Кланы · вклад в урон</h2>${clanBars || `<div class="note">Нет данных по кланам.</div>`}</div>
-    <div class="card"><h2>Драконы · дуэли за урон</h2>${dragonHtml}</div>
-  </div>
-
-  <div class="section">
-    <h2>Игроки · топ по урону</h2>
-    <div class="card" style="padding:0;overflow:hidden">
-      <table><thead><tr><th class="num">#</th><th>Ник</th><th>Класс</th><th>Клан</th><th class="num">Урон</th><th class="num">Получено</th><th class="num">Лечение</th><th class="num">Убил</th><th class="num">Умер</th><th class="num">Машины, с</th></tr></thead>
-      <tbody>${playerRows || `<tr><td colspan="10">Нет данных.</td></tr>`}</tbody></table>
-    </div>
-  </div>
-
-  <div class="section two">
-    <div class="card"><h2>Лечение и поддержка</h2>${healerBars || `<div class="note">Нет данных по лечению.</div>`}<div class="note">+ в правой колонке — сумма очищения, рассеивания, спасения и контроля.</div></div>
-    <div class="card"><h2>Карта ГВГ</h2>${mapBlock}<div class="note">Точек: ${data.map.points ?? 0} · треков: ${data.map.tracks?.length ?? 0} · драконов: ${data.map.dragons?.length ?? 0} · машин: ${data.map.machines?.length ?? 0}. Мини-видео карты выгружается в интерфейсе (WebM).</div></div>
-  </div>
-
-  <div class="section">
-    <h2>Лекари · подробно</h2>
-    <div class="card" style="padding:0;overflow:hidden">
-      <table><thead><tr><th>Игрок</th><th>Класс</th><th>Клан</th><th class="num">Вылечил</th><th class="num">Получено</th><th class="num">Очищ.</th><th class="num">Рассеив.</th><th class="num">Спас.</th><th class="num">Контроль</th></tr></thead>
-      <tbody>${healerRows || `<tr><td colspan="9">Нет данных.</td></tr>`}</tbody></table>
-    </div>
-  </div>
-
-  <div class="section cols">
-    <div class="card"><h2>Поток навыков · журнал</h2>
-      <table><thead><tr><th>Тип</th><th>Навык</th><th class="num">Игр.</th><th class="num">Цел.</th><th class="num">Удары</th><th class="num">Сумма</th><th class="num">Время</th></tr></thead>
-      <tbody>${journalRows || `<tr><td colspan="7">Нет данных журнала.</td></tr>`}</tbody></table>
-    </div>
-    <div class="card"><h2>Лента падений</h2>
-      <table><thead><tr><th class="num">Время</th><th>Убийца</th><th>Жертва</th><th>Клан</th></tr></thead>
-      <tbody>${deathRows || `<tr><td colspan="4">Смертей нет.</td></tr>`}</tbody></table>
-    </div>
-  </div>
+${blocks.join("\n")}
   <div class="note">Сформировано PW Warden · ${esc(new Date().toLocaleString("ru-RU"))}</div>
 </div></body></html>`;
   return html;

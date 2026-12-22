@@ -71,8 +71,10 @@ import type { ChronicleMapLayers } from "./gvg-chronicle-map";
 import {
   buildChronicleMarkdown,
   buildChroniclePrintHtml,
+  CHRONICLE_SECTIONS,
   renderChroniclePosterPng,
 } from "./gvg-chronicle-export";
+import type { ChronicleSection } from "./gvg-chronicle-export";
 import {
   drillMeta,
   renderDrill,
@@ -769,7 +771,18 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             </select>
           </label>
           <div class="chr-export-row">
-            <button class="chr-btn chr-btn-gold" id="chr-pdf" title="Скачать полный отчёт в PDF">PDF</button>
+            <div class="chr-pdf-wrap">
+              <button class="chr-btn chr-btn-gold" id="chr-pdf" title="Скачать отчёт в PDF">PDF</button>
+              <button class="chr-btn chr-btn-gold chr-pdf-caret" id="chr-pdf-select" title="Выбрать разделы для PDF" aria-expanded="false">▾</button>
+              <div class="chr-pdf-panel" id="chr-pdf-panel" hidden>
+                <div class="chr-pdf-panel-head">Разделы в PDF</div>
+                ${CHRONICLE_SECTIONS.map((s) => `<label class="chr-pdf-opt"><input type="checkbox" data-chr-sec="${s.id}" checked /> ${esc(s.label)}</label>`).join("")}
+                <div class="chr-pdf-panel-foot">
+                  <button class="chr-btn chr-btn-ghost" id="chr-pdf-all">все</button>
+                  <button class="chr-btn chr-btn-ghost" id="chr-pdf-none">ничего</button>
+                </div>
+              </div>
+            </div>
             <button class="chr-btn chr-btn-teal" id="chr-png" title="Скачать постер текущей хроники в PNG">PNG</button>
             <button class="chr-btn chr-btn-ghost" id="chr-md" title="Скачать полный отчёт в Markdown">Markdown</button>
             <button class="chr-btn chr-btn-ghost" id="chr-reload" title="Перечитать данные выбранного события">↻</button>
@@ -2061,6 +2074,48 @@ ${body}
           });
       });
 
+      // Выбор разделов для PDF: запоминается между запусками.
+      const PDF_SECTIONS_KEY = "pw-chronicle-pdf-sections";
+      const pdfPanel = el<HTMLElement>("#chr-pdf-panel");
+      const pdfSelect = el<HTMLButtonElement>("#chr-pdf-select");
+      const pdfChecks = Array.from(root.querySelectorAll<HTMLInputElement>("[data-chr-sec]"));
+      const pdfSections = (): ChronicleSection[] | undefined => {
+        const on = pdfChecks.filter((c) => c.checked).map((c) => c.dataset.chrSec as ChronicleSection);
+        return on.length === pdfChecks.length ? undefined : on;
+      };
+      const savePdfSections = () => {
+        try {
+          localStorage.setItem(
+            PDF_SECTIONS_KEY,
+            JSON.stringify(pdfChecks.filter((c) => c.checked).map((c) => c.dataset.chrSec)),
+          );
+        } catch {
+          /* приватный режим — не критично */
+        }
+      };
+      try {
+        const raw = localStorage.getItem(PDF_SECTIONS_KEY);
+        if (raw) {
+          const saved: string[] = JSON.parse(raw);
+          for (const c of pdfChecks) c.checked = saved.includes(c.dataset.chrSec ?? "");
+        }
+      } catch {
+        /* повреждённое значение — оставляем все разделы */
+      }
+      pdfSelect.addEventListener("click", () => {
+        pdfPanel.hidden = !pdfPanel.hidden;
+        pdfSelect.setAttribute("aria-expanded", String(!pdfPanel.hidden));
+      });
+      pdfChecks.forEach((c) => c.addEventListener("change", savePdfSections));
+      el<HTMLElement>("#chr-pdf-all").addEventListener("click", () => {
+        pdfChecks.forEach((c) => (c.checked = true));
+        savePdfSections();
+      });
+      el<HTMLElement>("#chr-pdf-none").addEventListener("click", () => {
+        pdfChecks.forEach((c) => (c.checked = false));
+        savePdfSections();
+      });
+
       // Экспорт всей хроники.
       el<HTMLElement>("#chr-md").addEventListener("click", () => {
         if (!state.data) return;
@@ -2079,8 +2134,13 @@ ${body}
       el<HTMLElement>("#chr-pdf").addEventListener("click", () => {
         if (!state.data) return;
         try {
+          const sel = pdfSections();
+          if (sel && sel.length === 0) {
+            downloadStatus(root, "выбери хотя бы один раздел для PDF", "err");
+            return;
+          }
           const mapPng = mapCanvas.toDataURL("image/png").split(",")[1] ?? "";
-          const html = buildChroniclePrintHtml(state.data, mapPng);
+          const html = buildChroniclePrintHtml(state.data, mapPng, sel);
           downloadStatus(root, "готовлю PDF…");
           void saveHtmlPdf(html, chronicleStem(state.data.event))
             .then((path) => {

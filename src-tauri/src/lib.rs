@@ -8462,7 +8462,11 @@ mod tests {
             &["смещение".into(), "источник".into(), "навык".into()],
             &[
                 vec!["10".into(), "1".into(), "7879".into()],
+                vec!["11".into(), "1".into(), "7879".into()],
+                vec!["12".into(), "1".into(), "7879".into()],
                 vec!["20".into(), "3".into(), "3786".into()],
+                vec!["21".into(), "3".into(), "3786".into()],
+                vec!["22".into(), "3".into(), "3786".into()],
             ],
         )
         .unwrap();

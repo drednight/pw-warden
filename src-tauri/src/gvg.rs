@@ -4897,13 +4897,28 @@ fn dragon_extras(
     }
     let controls = dedup;
 
+    // Свои для правила «не урон по своим»: та же гильдия/сторона.
+    let is_ally = |a: u32, b: u32| -> bool {
+        matches!(
+            (clan_map.get(&a), clan_map.get(&b)),
+            (Some(x), Some(y)) if x == y
+        )
+    };
+    // Кто бил дракона: по этому признаку «Смертельная связь» (self-бафф)
+    // считается использованной на драконе, хотя цель у неё всегда своя.
+    let dragon_attackers: BTreeSet<u32> = windowed
+        .iter()
+        .filter(|h| h.target == mob)
+        .map(|h| h.attacker)
+        .collect();
     // Массовые навыки: события урона, эффектов и применений за время дракона.
     let mut by: BTreeMap<(u32, u32), Vec<(f64, u32)>> = BTreeMap::new();
     for h in session_hits {
         if is_nonplayer(h.attacker) || !side(h.attacker) {
             continue;
         }
-        if crate::parse::effects::is_noise(h.skill) {
+        // Автоатака не бывает массовой, даже если за 2 с сменилось 3+ целей.
+        if h.skill == 0 || crate::parse::effects::is_noise(h.skill) {
             continue;
         }
         if let Some(t) = h.time.filter(|t| *t >= first && *t <= end) {
@@ -4911,7 +4926,10 @@ fn dragon_extras(
         }
     }
     for e in effects.iter().chain(casts.iter()) {
-        if e.time < first || e.time > end || e.source == 0 || e.target == 0 {
+        // «Смертельная связь» вешается в момент начала боя: пара секунд
+        // допуска, чтобы событие не потерялось на границе окна.
+        let margin = if deadly_ids.contains(&e.skill) { 2.0 } else { 0.0 };
+        if e.time < first - margin || e.time > end + margin || e.source == 0 || e.target == 0 {
             continue;
         }
         if is_nonplayer(e.source) || !side(e.source) || crate::parse::effects::is_noise(e.skill) {
@@ -4924,27 +4942,38 @@ fn dragon_extras(
     let mut mass: Vec<GvgDragonMass> = Vec::new();
     for ((src, skill), mut evs) in by {
         evs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let targets: BTreeSet<u32> = evs.iter().map(|(_, t)| *t).collect();
-        // Максимум разных целей в скользящем окне 2 секунды.
+        // Массовость считаем только по враждебным событиям: баффы своей пати,
+        // лечение и self-эффекты массовыми не являются.
+        let hostile: Vec<(f64, u32)> = evs
+            .iter()
+            .copied()
+            .filter(|(_, t)| *t != src && (*t == mob || !is_ally(src, *t)))
+            .collect();
+        let targets: BTreeSet<u32> = hostile.iter().map(|(_, t)| *t).collect();
+        // Максимум разных враждебных целей в скользящем окне 2 секунды.
         let mut burst = 0usize;
         let mut j = 0usize;
         let mut counts: HashMap<u32, usize> = HashMap::new();
-        for i in 0..evs.len() {
-            while j < evs.len() && evs[j].0 <= evs[i].0 + 2.0 {
-                *counts.entry(evs[j].1).or_default() += 1;
+        for i in 0..hostile.len() {
+            while j < hostile.len() && hostile[j].0 <= hostile[i].0 + 2.0 {
+                *counts.entry(hostile[j].1).or_default() += 1;
                 j += 1;
             }
             burst = burst.max(counts.len());
-            if let Some(n) = counts.get_mut(&evs[i].1) {
+            if let Some(n) = counts.get_mut(&hostile[i].1) {
                 *n -= 1;
                 if *n == 0 {
-                    counts.remove(&evs[i].1);
+                    counts.remove(&hostile[i].1);
                 }
             }
         }
-        let on_dragon = evs.iter().any(|(_, t)| *t == mob);
-        let deadly = deadly_ids.contains(&skill) && on_dragon;
-        let known = known_mass_skill(skill, skill_names);
+        // «Смертельная связь» вешается на себя, поэтому «на драконе» для неё
+        // означает участие в бою с драконом, а не цель-дракона.
+        let deadly_skill = deadly_ids.contains(&skill);
+        let on_dragon = evs.iter().any(|(_, t)| *t == mob)
+            || (deadly_skill && dragon_attackers.contains(&src));
+        let deadly = deadly_skill && on_dragon;
+        let known = known_mass_skill(skill, skill_names) && !hostile.is_empty();
         let data_mass = burst >= 3;
         if !data_mass && !known && !deadly {
             continue;
@@ -12011,9 +12040,21 @@ mod tests {
                  (1,11,1796577442.0,20,30,3568,'',0),
                  (1,12,1796577443.0,20,40,3568,'',0),
                  (1,13,1796577444.0,20,{mob},3568,'',0),
-                 (1,14,1796577446.0,20,{mob},33720,'',0),
+                 (1,14,1796577446.0,20,20,33720,'',0),
                  (1,15,1796577445.0,50,10,1826,'',0),
-                 (1,16,1796577447.0,10,10,3754,'',0)"
+                 (1,16,1796577447.0,10,20,3754,'',0),
+                 (1,17,1796577448.0,10,10,4061,'',0)"
+            ),
+            [],
+        )
+        .unwrap();
+        // Автоатака по трём целям за 2 с не должна попасть в массовые.
+        c.execute(
+            &format!(
+                "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
+                 (1,203,1796577448.0,20,10,0,10,0),
+                 (1,204,1796577448.5,20,30,0,10,0),
+                 (1,205,1796577449.0,20,40,0,10,0)"
             ),
             [],
         )
@@ -12060,19 +12101,25 @@ mod tests {
         assert_eq!(m.burst, 3);
         assert!(m.on_dragon);
         assert_eq!(m.source, "данные+список");
-        // «Смертельная связь» на дракона видна отдельной строкой.
+        // «Смертельная связь» видна отдельной строкой: она на себя, но игрок
+        // участвовал в бою с драконом.
         let deadly = d
             .mass
             .iter()
             .find(|x| x.id == 20 && x.skill == 33720)
             .unwrap();
         assert!(deadly.deadly);
+        assert!(deadly.on_dragon);
         assert_eq!(deadly.source, "связь");
-        // Известный массовый навык из списка, даже с одной целью.
+        // Известный массовый навык из списка по врагу.
         assert!(d
             .mass
             .iter()
             .any(|x| x.id == 10 && x.skill == 3754 && x.source == "список"));
+        // Бафф своей пати (на себя) массовым не считается.
+        assert!(!d.mass.iter().any(|x| x.skill == 4061));
+        // Автоатака массовым навыком не считается.
+        assert!(!d.mass.iter().any(|x| x.skill == 0));
         // Контроль без массовости в таблицу массовых не попадает.
         assert!(!d.mass.iter().any(|x| x.skill == 1826));
         // CSV + Markdown содержат обе новые таблицы.

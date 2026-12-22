@@ -730,8 +730,40 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         (!filter.clan || x.clan === filter.clan) &&
         (!filter.class || x.class === filter.class),
     );
-    if (mass.length || (d.mass?.length && massFilterBar)) {
-      const rows = mass.map((x) => [
+    const links = mass.filter((x) => x.deadly);
+    if (links.length) {
+      const rows = links.map((x) => [
+        playerCell(x.id, x.nick),
+        sideCell(x.clan, x.class),
+        `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
+        esc(exactNum(x.targets)),
+        esc(x.on_dragon ? "да" : "нет"),
+        esc(dragonTime(x.at)),
+      ]);
+      out.push(
+        fold(
+          `Смертельная связь · ${d.title || d.name}`,
+          "self-бафф Убийцы: «на драконе» значит, что игрок участвовал в бою с драконом",
+          links.length,
+          tbl(
+            [
+              { label: "Убийца" },
+              { label: "Класс · клан" },
+              { label: "Навык" },
+              { label: "Целей", num: true },
+              { label: "По дракону" },
+              { label: "Секунда", num: true },
+            ],
+            rows,
+            "Нет строк под фильтром.",
+          ),
+          true,
+        ),
+      );
+    }
+    const rest = mass.filter((x) => !x.deadly);
+    if (rest.length || (d.mass?.length && massFilterBar)) {
+      const rows = rest.map((x) => [
         playerCell(x.id, x.nick),
         sideCell(x.clan, x.class),
         `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
@@ -740,13 +772,12 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         esc(x.on_dragon ? "да" : "нет"),
         esc(x.source || "—"),
         esc(dragonTime(x.at)),
-        esc(x.deadly ? "Смертельная связь" : "—"),
       ]);
       out.push(
         fold(
           `Массовые навыки · ${d.title || d.name}`,
-          "«связь» видна только по имени навыка из справочника",
-          d.mass?.length ?? 0,
+          "только враждебные цели: автоатака и баффы своей пати не считаются",
+          rest.length,
           tbl(
             [
               { label: "Игрок" },
@@ -757,7 +788,6 @@ function renderDragons(ctx: ChronicleDrillContext): string {
               { label: "По дракону" },
               { label: "Источник" },
               { label: "Секунда", num: true },
-              { label: "Связь" },
             ],
             rows,
             "Нет строк под фильтром.",

@@ -454,6 +454,18 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(html).toContain("Великий дракон");
     expect(html).toContain("Герой");
   });
+
+  it("печатный HTML включает только выбранные разделы", () => {
+    const html = buildChroniclePrintHtml(data, "AAAA", ["players"]);
+    expect(html).toContain("Игроки · топ по урону");
+    expect(html).not.toContain("Кланы · вклад в урон");
+    expect(html).not.toContain("Карта ГВГ");
+    expect(html).not.toContain("Лента падений");
+    expect(html).not.toContain('src="data:image/png;base64,AAAA"');
+    // Шапка события остаётся всегда.
+    expect(html).toContain("ХРОНИКА СРАЖЕНИЯ");
+    expect(html).toContain("17.12.2026 · 20:00–22:00");
+  });
 });
 
 describe("Дракон подробно: фильтры", () => {

@@ -10,6 +10,7 @@ import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
 import { skillIconHtml } from "../skill-icons";
+import { stateIconsHtml } from "../state-icons";
 import { skillKindTag } from "./arena-logic";
 import { eventHeading } from "./gvg-chronicle-core";
 import { groupRecordingsByDay } from "./rec-groups";
@@ -2961,7 +2962,7 @@ function renderGvgEffectStatus(card: HTMLElement, events: GvgEffectEvent[], t: n
     const debuffs = [...active.values()].filter((x) => x.e.kind === "дебафф" || x.e.kind === "контроль");
     const line = (x: { e: GvgEffectEvent; since: number }) => {
       const until = x.e.duration > 0 ? ` · до ${gvgClock(x.since + x.e.duration)}` : " · до конца (длительность неизвестна)";
-      return `<div class="effect-line"><span class="skill-tag">${esc(x.e.kind)}</span> ${skillIconHtml(x.e.skill)}<b>${esc(x.e.name)}</b> <span class="muted">${x.e.source_nick ? `от ${esc(x.e.source_nick)} · ` : ""}${gvgClock(x.since)}${until}</span></div>`;
+      return `<div class="effect-line"><span class="skill-tag">${esc(x.e.kind)}</span> ${stateIconsHtml(x.e.skill) || skillIconHtml(x.e.skill)}<b>${esc(x.e.name)}</b> <span class="muted">${x.e.source_nick ? `от ${esc(x.e.source_nick)} · ` : ""}${gvgClock(x.since)}${until}</span></div>`;
     };
     const list = (items: { e: GvgEffectEvent; since: number }[]) =>
       items.slice().sort((a, b) => b.since - a.since).slice(0, 60).map(line).join("") +
@@ -2977,7 +2978,7 @@ function renderGvgEffectStatus(card: HTMLElement, events: GvgEffectEvent[], t: n
       .sort((a, b) => a.t - b.t)
       .slice(-500)
       .map(
-        (e) => `<tr><td class="num">${gvgClock(e.t)}</td><td>${skillIconHtml(e.skill)}${esc(e.name)}</td><td>${esc(e.kind)}</td><td>${esc(e.source_nick || "—")}</td><td>${e.duration > 0 ? `${e.duration.toFixed(1)} с` : "—"}</td></tr>`,
+        (e) => `<tr><td class="num">${gvgClock(e.t)}</td><td>${stateIconsHtml(e.skill) || skillIconHtml(e.skill)}${esc(e.name)}</td><td>${esc(e.kind)}</td><td>${esc(e.source_nick || "—")}</td><td>${e.duration > 0 ? `${e.duration.toFixed(1)} с` : "—"}</td></tr>`,
       )
       .join("");
     log.innerHTML = rows

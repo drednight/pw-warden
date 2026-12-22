@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.14";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.16";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -713,15 +713,23 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let death_events = deaths::extract(&s2c, &s2c_packets);
     let heal_events = heals::extract(&s2c, &s2c_packets);
     let cast_events = casts::extract(&s2c, &s2c_packets);
+    let effect_events = effects::extract(&s2c, &s2c_packets);
     // Класс по классовым навыкам: запасной источник, если пакета класса не было.
+    // Эффекты на себя тоже считаются применением: «Смертельная связь» Убийцы
+    // приходит только как self-эффект, а не как отдельное применение.
     if let Some(classes) = tables.iter_mut().find(|t| t.name == "classes") {
-        let pairs: Vec<(u32, u32, usize)> = cast_events
+        let mut pairs: Vec<(u32, u32, usize)> = cast_events
             .iter()
             .map(|c| (c.caster, c.skill, c.offset))
             .collect();
+        pairs.extend(
+            effect_events
+                .iter()
+                .filter(|e| e.source == e.target)
+                .map(|e| (e.source, e.skill, e.offset)),
+        );
         tables::infer_classes_from_casts(classes, &pairs);
     }
-    let effect_events = effects::extract(&s2c, &s2c_packets);
     let position_points = positions::extract(&s2c, &s2c_packets);
     let structure_points = structures::extract(&s2c, &s2c_packets);
     let structure_attacks = structures::extract_attacks(&s2c, &s2c_packets);
