@@ -10326,6 +10326,8 @@ pub struct GvgJournal {
     pub kinds: Vec<String>,
     pub periods: Vec<String>,
     pub note: String,
+    /// Начало записи (Unix), от которого считаны `first`/`last`/`buckets`.
+    pub started_at: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -10343,6 +10345,8 @@ struct JournalData {
     events: Vec<JournalEvent>,
     periods: BTreeSet<u32>,
     chars: HashMap<u32, (String, String, u32)>,
+    /// Начало записи (Unix): к нему привязаны относительные времена событий.
+    started: f64,
 }
 
 impl JournalData {
@@ -10393,6 +10397,7 @@ fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<Journal
             events: Vec::new(),
             periods: BTreeSet::new(),
             chars,
+            started: 0.0,
         });
     }
     let (session_maps, clan_map) = merged_clan_maps(db, &rows_src, &chars, &guilds);
@@ -10497,6 +10502,7 @@ fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<Journal
         events,
         periods,
         chars,
+        started,
     })
 }
 
@@ -10595,6 +10601,7 @@ pub fn journal_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgJou
         rows,
         kinds,
         periods: data.periods.into_iter().map(|h| format!("{h:02}:00")).collect(),
+        started_at: data.started,
         note: "Урон, лечение и эффекты сведены по одной таблице: тип, навык, число игроков/целей, срабатывания, сумма и первое/последнее время. Учитываются только Eternals/Aura и игроки (призывы с известным владельцем уже приведены к владельцу). Тип эффекта известен для очищения/рассеивания/контроля, остальные союзные эффекты помечены «бафф»/«самоэффект»: точный статус в трафике не расшифрован. Смерти — из PLAYER_DEAD. Клик по строке открывает пары «кто → кого».".to_string(),
     })
 }

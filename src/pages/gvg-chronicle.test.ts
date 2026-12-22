@@ -4,6 +4,7 @@ import {
   buildChronicleBeats,
   buildChronicleRhythm,
   chronicleClans,
+  chronicleDragonClans,
   chronicleDragonDamage,
   chronicleDragons,
   chronicleHealers,
@@ -15,7 +16,7 @@ import {
   topJournalRows,
 } from "./gvg-chronicle-core";
 import type { ChronicleData } from "./gvg-chronicle-core";
-import { buildChronicleMarkdown, buildChroniclePrintHtml } from "./gvg-chronicle-export";
+import { buildChronicleMarkdown, buildChroniclePrintHtml, buildTablePrintHtml } from "./gvg-chronicle-export";
 import { renderDrill } from "./gvg-chronicle-details";
 
 const event: GvgEventRef = {
@@ -379,6 +380,18 @@ describe("ГВГ · Хроника: ядро", () => {
     expect(rhythm.points.reduce((n, p) => n + p.deaths, 0)).toBe(1);
   });
 
+  it("приводит относительное время журнала к оси карты", () => {
+    const base = 1_700_000_000;
+    const shifted = { ...data, journal: { ...data.journal, started_at: base } };
+    const rhythm = buildChronicleRhythm(shifted, { t0: base + 1000, t1: base + 1030, duration: 30 });
+    // Корзины 1000 и 1030 от начала записи попадают в начало и конец окна,
+    // а не обе в нулевую точку.
+    expect(rhythm.points[0].damage).toBe(80000);
+    const last = rhythm.points[rhythm.points.length - 1];
+    expect(last.damage).toBe(120000);
+    expect(last.heal).toBe(130000);
+  });
+
   it("агрегирует урон по драконам и топ-5 игроков", () => {
     const dd = chronicleDragonDamage(dataWithRows);
     expect(dd).toHaveLength(2);
@@ -455,6 +468,34 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(html).toContain("Герой");
   });
 
+  it("одиночная таблица выгружается тем же шаблоном", () => {
+    const html = buildTablePrintHtml(
+      "Массовые навыки",
+      "13.12.2026 · 20:00–22:00",
+      "<table><tbody><tr><td>1</td></tr></tbody></table>",
+      "Сформировано PW Warden",
+    );
+    expect(html).toContain("PW WARDEN · ГВГ · ХРОНИКА");
+    expect(html).toContain("Массовые навыки");
+    expect(html).toContain("<table><tbody><tr><td>1</td></tr></tbody></table>");
+    expect(html).toContain("Сформировано PW Warden");
+    expect(html).toContain("@page");
+  });
+
+  it("суммирует урон по драконам среди кланов", () => {
+    const rows = chronicleDragonClans(data);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.reduce((n, r) => n + r.damage, 0)).toBeGreaterThan(0);
+    expect(rows.every((r) => r.dragons > 0 && r.share > 0)).toBe(true);
+    expect(rows.map((r) => r.damage)).toEqual([...rows.map((r) => r.damage)].sort((a, b) => b - a));
+  });
+
+  it("печатный HTML умеет добавлять инфографику урона по кланам", () => {
+    const html = buildChroniclePrintHtml(data, undefined, ["dragon_clans"]);
+    expect(html).toContain("Драконы · урон по кланам");
+    expect(html).not.toContain("Игроки · топ по урону");
+  });
+
   it("печатный HTML включает только выбранные разделы", () => {
     const html = buildChroniclePrintHtml(data, "AAAA", ["players"]);
     expect(html).toContain("Игроки · топ по урону");
@@ -475,6 +516,8 @@ describe("Дракон подробно: фильтры", () => {
     const all = renderDrill("dragons", { data, range });
     expect(all).toContain("Массовые навыки");
     expect(all).toContain("Великое рассеивание");
+    // У каждой таблицы есть выбор для общей выгрузки.
+    expect(all).toContain("data-chr-table-pick");
     const aura = renderDrill("dragons", {
       data,
       range,

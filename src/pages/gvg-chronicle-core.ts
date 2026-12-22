@@ -360,13 +360,27 @@ export function buildChronicleRhythm(
     deaths: 0,
   }));
   const rows = data.journal?.rows ?? [];
+  const startedAt = data.journal?.started_at ?? 0;
+  const journalLast =
+    rows.reduce((n, r) => Math.max(n, r.last ?? 0, ...(r.buckets ?? []).map((b) => b.t)), 0) || 1;
+  // Журнал хранит секунды от начала записи, а карта и смерти — Unix-время.
+  // Приводим журнал к оси карты; если карты нет, считаем от начала журнала.
+  const hasMap = range.duration > 1 && range.t0 > 1_000_000_000;
+  const axis0 = hasMap ? range.t0 : startedAt;
+  const axisSpan = hasMap ? range.duration : journalLast;
+  const absToU = (abs: number) => Math.min(1, Math.max(0, (abs - axis0) / axisSpan));
+  const toAbs = (t: number) => {
+    if (startedAt > 1_000_000_000) return startedAt + t;
+    // Старые записи могли хранить в журнале уже абсолютное время.
+    if (hasMap && t >= range.t0 - 3600 && t <= range.t0 + range.duration + 3600) return t;
+    return axis0 + t;
+  };
+  const toU = (t: number) => absToU(toAbs(t));
 
   for (const row of rows) {
     const group = journalKindGroup(row.kind);
     for (const b of row.buckets ?? []) {
-      // Время журнала абсолютное: раскладываем по всему диапазону боя,
-      // а не по максимуму журнала (иначе всё сжимается в правый край).
-      const u = Math.min(1, Math.max(0, (b.t - range.t0) / range.duration));
+      const u = toU(b.t);
       const idx = Math.min(n - 1, Math.max(0, Math.round(u * (n - 1))));
       const value = group === "utility" ? b.hits : b.amount || b.hits;
       if (group === "damage") points[idx].damage += value;
@@ -377,7 +391,7 @@ export function buildChronicleRhythm(
 
   const deathList = data.deaths?.deaths?.length ? data.deaths.deaths : data.map?.deaths ?? [];
   for (const d of deathList) {
-    const u = Math.min(1, Math.max(0, (d.time - range.t0) / range.duration));
+    const u = absToU(d.time);
     const idx = Math.min(n - 1, Math.max(0, Math.round(u * (n - 1))));
     points[idx].deaths += 1;
   }
@@ -440,6 +454,39 @@ export function chronicleClans(data: ChronicleData): ChronicleClan[] {
   return [...map.values()]
     .sort((a, b) => b.damage - a.damage)
     .map((c) => ({ ...c, share: total ? (100 * c.damage) / total : 0 }));
+}
+
+export interface ChronicleDragonClan {
+  name: string;
+  damage: number;
+  /** Сколько разных драконов бил клан. */
+  dragons: number;
+  share: number;
+  color: string;
+}
+
+/** Урон по драконам в разрезе кланов (сумма по всем драконам события). */
+export function chronicleDragonClans(data: ChronicleData): ChronicleDragonClan[] {
+  const map = new Map<string, { damage: number; dragons: Set<string> }>();
+  for (const d of chronicleDragons(data)) {
+    for (const c of d.clans) {
+      if (!c.name || c.damage <= 0) continue;
+      const cur = map.get(c.name) ?? { damage: 0, dragons: new Set<string>() };
+      cur.damage += c.damage;
+      cur.dragons.add(d.key);
+      map.set(c.name, cur);
+    }
+  }
+  const total = [...map.values()].reduce((n, x) => n + x.damage, 0) || 1;
+  return [...map.entries()]
+    .map(([name, x]) => ({
+      name,
+      damage: x.damage,
+      dragons: x.dragons.size,
+      share: (100 * x.damage) / total,
+      color: clanColor(name),
+    }))
+    .sort((a, b) => b.damage - a.damage);
 }
 
 export function chronicleDragons(data: ChronicleData): ChronicleDragon[] {

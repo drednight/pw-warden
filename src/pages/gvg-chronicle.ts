@@ -71,8 +71,8 @@ import type { ChronicleMapLayers } from "./gvg-chronicle-map";
 import {
   buildChronicleMarkdown,
   buildChroniclePrintHtml,
+  buildTablePrintHtml,
   CHRONICLE_SECTIONS,
-  PRINT_CSS,
   renderChroniclePosterPng,
 } from "./gvg-chronicle-export";
 import type { ChronicleSection } from "./gvg-chronicle-export";
@@ -984,7 +984,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
               <input id="chr-modal-search" class="chr-modal-search" type="search" placeholder="Фильтр по строкам…" aria-label="Фильтр по таблицам" />
               <button class="chr-btn chr-btn-ghost" id="chr-modal-csv" title="Сохранить таблицы в CSV">CSV</button>
               <button class="chr-btn chr-btn-ghost" id="chr-modal-md" title="Сохранить таблицы в Markdown">MD</button>
-              <button class="chr-btn chr-btn-ghost" id="chr-modal-pdf" title="Сохранить таблицы в PDF">PDF</button>
+              <button class="chr-btn chr-btn-ghost" id="chr-modal-pdf" title="Сохранить все таблицы раздела в PDF">PDF раздела</button>
+              <button class="chr-btn chr-btn-ghost" id="chr-modal-pdf-pick" title="Сохранить только отмеченные таблицы в PDF">PDF выбранных</button>
               <button class="chr-modal-close" data-chr-modal-close title="Закрыть (Esc)">✕</button>
             </div>
           </header>
@@ -1066,6 +1067,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const modalCsv = el<HTMLButtonElement>("#chr-modal-csv");
       const modalMd = el<HTMLButtonElement>("#chr-modal-md");
       const modalPdf = el<HTMLButtonElement>("#chr-modal-pdf");
+      const modalPdfPick = el<HTMLButtonElement>("#chr-modal-pdf-pick");
 
       const stopPlayback = () => {
         state.playing = false;
@@ -1655,24 +1657,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           });
       };
 
-      const modalPdfHtml = (body: string, title: string): string => `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
-<style>${PRINT_CSS}
-  .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; }
-  .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
-  .chr-table-title span { font-size: 10px; color: #7f92b2; }
-  .chr-empty-mini { color: #7f92b2; font-size: 10px; }
-  table { margin: 2px 0 10px; }
-  thead { display: table-header-group; }
-  tr { break-inside: avoid; }
-</style></head><body><div class="page">
-  <div class="hero">
-    <div class="kicker">PW WARDEN · ГВГ · ХРОНИКА</div>
-    <h1>${esc(title)}</h1>
-    <div class="sub">${esc(modalSub.textContent || "")}</div>
-  </div>
-${body}
-</div></body></html>`;
-
       const exportModalPdf = () => {
         if (!state.data || !state.modalKind) return;
         const title = modalTitle.textContent || "Таблица";
@@ -1689,7 +1673,10 @@ ${body}
         clone.querySelectorAll(".chr-table-tools").forEach((x) => x.remove());
         const body = clone.innerHTML.replace(/ hidden/g, ' style="display:none"');
         expandedNow.forEach((v) => v.collapse());
-        void saveHtmlPdf(modalPdfHtml(body, title), modalStem())
+        void saveHtmlPdf(
+          buildTablePrintHtml(title, modalSub.textContent || "", body, "Сформировано PW Warden"),
+          modalStem(),
+        )
           .then((path) => {
             modalPdf.textContent = path ? "PDF ✓" : "PDF";
           })
@@ -1697,6 +1684,50 @@ ${body}
             modalPdf.textContent = "PDF";
           });
       };
+
+      // PDF по нескольким отмеченным таблицам одним файлом.
+      modalPdfPick.addEventListener("click", () => {
+        if (!state.data || !state.modalKind) return;
+        const blocks = Array.from(modalBody.querySelectorAll<HTMLElement>(".chr-table-block")).filter(
+          (b) => b.querySelector<HTMLInputElement>("[data-chr-table-pick]")?.checked,
+        );
+        if (!blocks.length) {
+          modalPdfPick.textContent = "выбери таблицы";
+          window.setTimeout(() => (modalPdfPick.textContent = "PDF выбранных"), 1500);
+          return;
+        }
+        const expandedNow: VTable[] = [];
+        const parts: string[] = [];
+        blocks.forEach((block, i) => {
+          const table = block.querySelector<HTMLTableElement>("table.chr-table");
+          if (!table) return;
+          const vt = vTables.get(table);
+          if (vt && !vt.expanded) {
+            vt.expand();
+            expandedNow.push(vt);
+          }
+          const title =
+            block.closest(".chr-drill-section")?.querySelector(".chr-table-title b")?.textContent?.trim() ||
+            `Таблица ${i + 1}`;
+          parts.push(`<div class="chr-table-title"><b>${esc(title)}</b></div>${table.outerHTML}`);
+        });
+        expandedNow.forEach((v) => v.collapse());
+        void saveHtmlPdf(
+          buildTablePrintHtml(
+            modalTitle.textContent || "Таблица",
+            modalSub.textContent || "",
+            parts.join(""),
+            "Сформировано PW Warden",
+          ),
+          `${modalStem()}_выбранные`,
+        )
+          .then((path) => {
+            modalPdfPick.textContent = path ? "PDF ✓" : "PDF выбранных";
+          })
+          .catch(() => {
+            modalPdfPick.textContent = "PDF выбранных";
+          });
+      });
 
       // PDF по одной таблице: кнопка в блоке каждой таблицы.
       modalBody.addEventListener("click", (ev) => {
@@ -1708,7 +1739,15 @@ ${body}
         const vt = vTables.get(table);
         const wasExpanded = vt?.expanded;
         if (vt && !vt.expanded) vt.expand();
-        const html = modalPdfHtml(table.outerHTML, modalTitle.textContent || "Таблица");
+        // Подпись — заголовок раздела, а если таблиц несколько, то с номером.
+        const section = block.closest(".chr-drill-section");
+        const sectionTitle = section?.querySelector(".chr-table-title b")?.textContent?.trim() || "";
+        const inSection: Element[] = section ? Array.from(section.querySelectorAll(".chr-table-block")) : [];
+        const n = inSection.indexOf(block as HTMLElement) + 1;
+        const title = sectionTitle
+          ? `${sectionTitle}${inSection.length > 1 ? ` · таблица ${n}` : ""}`
+          : modalTitle.textContent || "Таблица";
+        const html = buildTablePrintHtml(title, modalSub.textContent || "", table.outerHTML, "Сформировано PW Warden");
         if (vt && !wasExpanded) vt.collapse();
         const idx = Array.from(modalBody.querySelectorAll(".chr-table-block")).indexOf(block as HTMLElement) + 1;
         void saveHtmlPdf(html, `${modalStem()}_таблица_${idx}`);
@@ -1721,7 +1760,8 @@ ${body}
         modalSearch.value = "";
         modalCsv.textContent = "CSV";
         modalMd.textContent = "MD";
-        modalPdf.textContent = "PDF";
+        modalPdf.textContent = "PDF раздела";
+        modalPdfPick.textContent = "PDF выбранных";
         modalRoot.hidden = false;
         document.body.classList.add("chr-modal-open");
         if (kind === "structures") {

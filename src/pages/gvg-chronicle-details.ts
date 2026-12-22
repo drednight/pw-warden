@@ -9,6 +9,7 @@ import { skillIconHtml } from "../skill-icons";
 import {
   chronicleClans,
   chronicleDragonDamage,
+  chronicleDragonClans,
   chronicleDragons,
   chronicleKpis,
   chronicleTopPlayers,
@@ -84,7 +85,7 @@ function tbl(headers: HeadCell[], rows: string[][], empty = "Нет данных
           .join("")}</tr>`,
     )
     .join("");
-  return `<div class="chr-table-block"><div class="chr-table-tools"><button class="chr-btn chr-btn-ghost" data-chr-table-pdf title="Сохранить эту таблицу в PDF">PDF</button></div><div class="chr-table-wrap"><table class="chr-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
+  return `<div class="chr-table-block"><div class="chr-table-tools"><label class="chr-table-pick" title="Включить таблицу в общую выгрузку"><input type="checkbox" data-chr-table-pick /> выбрать</label><button class="chr-btn chr-btn-ghost" data-chr-table-pdf title="Сохранить эту таблицу в PDF">PDF</button></div><div class="chr-table-wrap"><table class="chr-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
 }
 
 function section(title: string, body: string, hint = ""): string {
@@ -820,6 +821,24 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         mainRows,
       ),
     ),
+    (() => {
+      const summary = chronicleDragonClans(ctx.data);
+      return summary.length
+        ? section(
+            "Драконы · урон по кланам",
+            tbl(
+              [{ label: "Клан" }, { label: "Урон", num: true }, { label: "Драконов", num: true }, { label: "Доля", num: true }],
+              summary.map((c) => [
+                `<span class="chr-clan-dot" style="--c:${c.color}"></span>${esc(c.name)}`,
+                esc(exactNum(c.damage)),
+                esc(String(c.dragons)),
+                esc(pct(c.share)),
+              ]),
+              "Нет урона по драконам.",
+            ),
+          )
+        : "";
+    })(),
     section(
       "Кланы по драконам",
       tbl(

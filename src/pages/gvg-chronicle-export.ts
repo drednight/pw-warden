@@ -2,6 +2,7 @@
 import { esc } from "../util";
 import {
   chronicleClans,
+  chronicleDragonClans,
   chronicleDragons,
   chronicleHealers,
   chronicleKpis,
@@ -401,6 +402,7 @@ export type ChronicleSection =
   | "kpi"
   | "clans"
   | "dragons"
+  | "dragon_clans"
   | "players"
   | "heal"
   | "map"
@@ -413,6 +415,7 @@ export const CHRONICLE_SECTIONS: { id: ChronicleSection; label: string }[] = [
   { id: "kpi", label: "Ключевые показатели" },
   { id: "clans", label: "Кланы · вклад в урон" },
   { id: "dragons", label: "Драконы · дуэли за урон" },
+  { id: "dragon_clans", label: "Драконы · урон по кланам" },
   { id: "players", label: "Игроки · топ по урону" },
   { id: "heal", label: "Лечение и поддержка" },
   { id: "map", label: "Карта ГВГ" },
@@ -431,6 +434,7 @@ export function buildChroniclePrintHtml(
   const kpi = chronicleKpis(data);
   const clans = chronicleClans(data);
   const dragons = chronicleDragons(data);
+  const dragonClans = chronicleDragonClans(data);
   const healers = chronicleHealers(data);
   const players = (data.players?.players ?? []).slice().sort((a, b) => b.damage_out - a.damage_out);
   const topPlayers = players.slice(0, 15);
@@ -532,6 +536,19 @@ export function buildChroniclePrintHtml(
     on("clans") && `<div class="card"><h2>Кланы · вклад в урон</h2>${clanBars || `<div class="note">Нет данных по кланам.</div>`}</div>`,
     on("dragons") && `<div class="card"><h2>Драконы · дуэли за урон</h2>${dragonHtml}</div>`,
   ]);
+  if (on("dragon_clans")) {
+    const max = Math.max(1, ...dragonClans.map((c) => c.damage));
+    const rows = dragonClans.slice(0, 10).map((c) => ({
+      name: c.name,
+      value: c.damage,
+      max,
+      color: c.color,
+      note: `${c.dragons} др. · ${c.share.toFixed(1)}%`,
+    }));
+    blocks.push(`<div class="section"><h2>Драконы · урон по кланам</h2><div class="card">${
+      rows.length ? barRows(rows) : `<div class="note">Нет данных по драконам.</div>`
+    }</div></div>`);
+  }
   if (on("players")) {
     blocks.push(`<div class="section">
     <h2>Игроки · топ по урону</h2>
@@ -588,6 +605,30 @@ ${blocks.join("\n")}
   <div class="note">Сформировано PW Warden · ${esc(new Date().toLocaleString("ru-RU"))}</div>
 </div></body></html>`;
   return html;
+}
+
+/** Печатный HTML одной или нескольких таблиц в едином стиле хроники. */
+export function buildTablePrintHtml(title: string, sub: string, body: string, foot = ""): string {
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
+<style>${PRINT_CSS}
+  .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; }
+  .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
+  .chr-table-title span { font-size: 10px; color: #7f92b2; }
+  .chr-empty-mini { color: #7f92b2; font-size: 10px; }
+  table { margin: 2px 0 10px; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  .page-foot { margin-top: 10px; padding-top: 6px; border-top: 1px solid #2a3d63; color: #7f92b2;
+               font-size: 9px; letter-spacing: .06em; text-transform: uppercase; }
+</style></head><body><div class="page">
+  <div class="hero">
+    <div class="kicker">PW WARDEN · ГВГ · ХРОНИКА</div>
+    <h1>${esc(title)}</h1>
+    <div class="sub">${esc(sub)}</div>
+  </div>
+${body}
+  ${foot ? `<div class="page-foot">${esc(foot)}</div>` : ""}
+</div></body></html>`;
 }
 
 function posterRoundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {

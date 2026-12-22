@@ -326,6 +326,8 @@ export interface GvgJournal {
   kinds: string[];
   periods: string[];
   note: string;
+  /** Начало записи (Unix), от которого считаны first/last/buckets. */
+  started_at?: number;
 }
 
 /** Кандидат при поиске персонажа для ассиста. */export interface GvgAssistCandidate {
