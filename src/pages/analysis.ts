@@ -303,6 +303,8 @@ interface State {
   mapDeaths?: boolean;
   mapDeathsHide?: boolean;
   mapKillers?: boolean;
+  /** Ключевые таргеты (ники) для подсветки на карте. */
+  mapWatch?: string[];
   mapNickSize?: number;
   mapTime?: number;
   mapTimer?: number;
@@ -653,6 +655,14 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         mapDeathsHide: prefGet("pwmap:deathhide") !== "0",
         mapDeaths: prefGet("pwmap:deaths") !== "0",
         mapKillers: prefGet("pwmap:killers") !== "0",
+        mapWatch: (() => {
+          try {
+            const v: unknown = JSON.parse(prefGet("pwmap:watch") || "[]");
+            return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+          } catch {
+            return [];
+          }
+        })(),
         recFilter: initialRecFilter,
         recQuery: share ? undefined : (prefGet("pwan:recquery") || undefined),
         recWeek: initialRecWeek,
@@ -5076,6 +5086,14 @@ async function drawMap(
         )
         .join("")}
       <input id="map-search" placeholder="ник + Enter" value="${esc(s.mapQuery ?? "")}" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px;width:130px" />
+      <span class="muted" style="font-size:11px">Цели:</span>
+      <input id="map-watch" placeholder="ник + Enter" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px;width:120px" />
+      ${(s.mapWatch ?? [])
+        .map(
+          (n) =>
+            `<button class="btn sm" data-map-watch-remove="${esc(n)}" title="Убрать из ключевых целей" style="border-color:#ffd24a66;color:#ffd24a">★ ${esc(n)} ×</button>`,
+        )
+        .join("")}
       <button class="btn sm ${classFilter.size === 0 ? "pri" : ""}" data-map-class-all="1">Все классы</button>
       ${classOptions
         .map(
@@ -5284,6 +5302,7 @@ async function drawMap(
       standSec: s.mapStandSec ?? 60,
       showDeaths,
       showKillers,
+      watch: new Set((s.mapWatch ?? []).map((n) => n.toLowerCase())),
       structures: s.mapStructures,
       showHp: s.mapHp,
       showTowers,
@@ -5525,6 +5544,29 @@ async function drawMap(
     prefSet("pwmap:killers", s.mapKillers === false ? "0" : "1");
     void s.redraw?.();
   };
+  const watchInput = pane.querySelector<HTMLInputElement>("#map-watch");
+  if (watchInput) {
+    watchInput.onkeydown = (e) => {
+      if (e.key !== "Enter") return;
+      const v = watchInput.value.trim();
+      if (!v) return;
+      const list = s.mapWatch ?? [];
+      if (!list.some((n) => n.toLowerCase() === v.toLowerCase())) {
+        s.mapWatch = [...list, v];
+      }
+      prefSet("pwmap:watch", JSON.stringify(s.mapWatch ?? []));
+      watchInput.value = "";
+      void s.redraw?.();
+    };
+  }
+  pane.querySelectorAll<HTMLElement>("[data-map-watch-remove]").forEach((btn) => {
+    btn.onclick = () => {
+      const n = (btn.dataset.mapWatchRemove ?? "").toLowerCase();
+      s.mapWatch = (s.mapWatch ?? []).filter((x) => x.toLowerCase() !== n);
+      prefSet("pwmap:watch", JSON.stringify(s.mapWatch));
+      void s.redraw?.();
+    };
+  });
   const deathClose = pane.querySelector<HTMLElement>("#map-death-close");
   if (deathClose) {
     deathClose.onclick = () => {
@@ -6368,6 +6410,8 @@ interface MapDrawOpts {
   deathHitboxes?: { x: number; y: number; key: string }[];
   /** Показывать последнюю точку убийц после недавних смертей. */
   showKillers?: boolean;
+  /** Ники (в нижнем регистре) ключевых целей для подсветки. */
+  watch?: Set<string>;
   /** Размер подписей игроков и смертей, px. */
   labelFont?: number;
   /** Прятать черепок смерти, когда игрок снова появился. */
@@ -6544,20 +6588,21 @@ function drawMapCanvas(
   for (const t of [...m.tracks].sort((a, b) => b.points.length - a.points.length)) {
     if (selected && t.id === selected.id) continue;
     if (machineOwners.has(t.id)) continue;
+    const watched = opts.watch?.has(t.nick.toLowerCase()) ?? false;
     const prep = prepareTrack(t.points);
     const dead = deadStates.get(t.id);
     const still = cutoff == null || dead ? 0 : stillSeconds(prep, cutoff);
-    if (!dead && cutoff != null && still >= standSec) continue;
+    if (!watched && !dead && cutoff != null && still >= standSec) continue;
     const limit = dead ? dead.death.time : cutoff;
     const pts = upto(prep.points, limit);
     if (!pts.length) continue;
     const cur = cutoff == null || dead ? undefined : pointAt(prep.points, cutoff);
     if (cur) pts.push([cutoff!, cur.x, cur.z]);
     if (trailSec === 0 && pts.length > 1) pts.splice(0, pts.length - 1);
-    const grey = !dead && still >= 15;
-    const color = grey ? "#8a93a0" : guildColor(t.guild);
-    ctx.strokeStyle = color + (dead ? "66" : "55");
-    ctx.lineWidth = Math.min(3, 0.8 + zoom * 0.35);
+    const grey = !watched && !dead && still >= 15;
+    const color = watched ? "#ffd24a" : grey ? "#8a93a0" : guildColor(t.guild);
+    ctx.strokeStyle = color + (dead ? "66" : watched ? "cc" : "55");
+    ctx.lineWidth = watched ? Math.min(5, 2 + zoom * 0.5) : Math.min(3, 0.8 + zoom * 0.35);
     strokeTrack(pts);
     if (dead) continue;
     const last = pts[pts.length - 1];
@@ -6665,6 +6710,8 @@ function drawMapCanvas(
     for (const t of order) {
       if (selected && t.id === selected.id) continue;
       if (machineOwners.has(t.id)) continue;
+      // У ключевых целей своя подпись со звездой ниже.
+      if (opts.watch?.has(t.nick.toLowerCase())) continue;
       const dead = deadStates.get(t.id);
       if (dead) continue;
       const prep = prepareTrack(t.points);
@@ -6927,6 +6974,38 @@ function drawMapCanvas(
       ctx.fillRect(x + 7, z - deathFont - 1, tw + 8, deathFont + 5);
       ctx.fillStyle = "#ffb0b0";
       ctx.fillText(label, x + 11, z);
+    }
+  }
+  // Ключевые цели: звезда у последней точки и подпись с возрастом.
+  if (opts.watch?.size && cutoff != null && !deathsOnly) {
+    for (const t of opts.allTracks ?? m.tracks) {
+      if (!opts.watch.has(t.nick.toLowerCase())) continue;
+      const pt = pointAt(prepareTrack(t.points).points, cutoff);
+      if (!pt) continue;
+      const x = px(pt.x);
+      const z = pz(pt.z);
+      if (x < -20 || x > W + 20 || z < -20 || z > H + 20) continue;
+      ctx.save();
+      ctx.font = "14px Segoe UI Symbol, Segoe UI";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.strokeStyle = "rgba(10,12,16,.9)";
+      ctx.lineWidth = 3;
+      ctx.strokeText("★", x, z);
+      ctx.fillStyle = "#ffd24a";
+      ctx.fillText("★", x, z);
+      ctx.restore();
+      const age = Math.max(0, cutoff - pt.time);
+      const label = `★ ${t.nick} · ${Math.round(age)} с`;
+      const fs = opts.labelFont ?? 11;
+      ctx.font = `${fs}px Segoe UI`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(8,10,14,.82)";
+      ctx.fillRect(x + 9, z - fs - 1, tw + 8, fs + 5);
+      ctx.fillStyle = "#ffd24a";
+      ctx.fillText(label, x + 13, z);
     }
   }
   ctx.fillStyle = "rgba(214,219,226,.65)";
