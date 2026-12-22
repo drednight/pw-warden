@@ -341,7 +341,7 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
   return out.join("\n");
 }
 
-const PRINT_CSS = `
+export const PRINT_CSS = `
   @page { size: A4; margin: 10mm; }
   * { box-sizing: border-box; }
   body { margin: 0; background: #07101f; color: #e7edf8; font-family: 'Segoe UI', Arial, sans-serif; -webkit-print-color-adjust: exact; print-color-adjust: exact; }

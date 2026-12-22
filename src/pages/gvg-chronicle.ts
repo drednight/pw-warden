@@ -72,6 +72,7 @@ import {
   buildChronicleMarkdown,
   buildChroniclePrintHtml,
   CHRONICLE_SECTIONS,
+  PRINT_CSS,
   renderChroniclePosterPng,
 } from "./gvg-chronicle-export";
 import type { ChronicleSection } from "./gvg-chronicle-export";
@@ -1654,6 +1655,24 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           });
       };
 
+      const modalPdfHtml = (body: string, title: string): string => `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
+<style>${PRINT_CSS}
+  .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; }
+  .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
+  .chr-table-title span { font-size: 10px; color: #7f92b2; }
+  .chr-empty-mini { color: #7f92b2; font-size: 10px; }
+  table { margin: 2px 0 10px; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+</style></head><body><div class="page">
+  <div class="hero">
+    <div class="kicker">PW WARDEN · ГВГ · ХРОНИКА</div>
+    <h1>${esc(title)}</h1>
+    <div class="sub">${esc(modalSub.textContent || "")}</div>
+  </div>
+${body}
+</div></body></html>`;
+
       const exportModalPdf = () => {
         if (!state.data || !state.modalKind) return;
         const title = modalTitle.textContent || "Таблица";
@@ -1665,23 +1684,12 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             expandedNow.push(v);
           }
         });
-        const body = modalBody.innerHTML.replace(/ hidden/g, ' style="display:none"');
+        // Кнопки «PDF» у таблиц в отчёт не попадают.
+        const clone = modalBody.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll(".chr-table-tools").forEach((x) => x.remove());
+        const body = clone.innerHTML.replace(/ hidden/g, ' style="display:none"');
         expandedNow.forEach((v) => v.collapse());
-        const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
-<style>
-  @page { size: A4; margin: 10mm; }
-  body { font-family: "Segoe UI", Arial, sans-serif; color: #1b1b1b; font-size: 11px; }
-  h1 { font-size: 18px; margin: 0 0 4px; } .sub { color: #666; margin-bottom: 10px; }
-  h2 { font-size: 13px; margin: 12px 0 4px; }
-  table { border-collapse: collapse; width: 100%; margin: 4px 0 10px; }
-  th, td { border: 1px solid #cfcfcf; padding: 3px 5px; text-align: right; }
-  th { background: #efefef; }
-  td:first-child, th:first-child { text-align: left; }
-</style></head><body>
-<h1>${esc(title)}</h1><div class="sub">${esc(modalSub.textContent || "")}</div>
-${body}
-</body></html>`;
-        void saveHtmlPdf(html, modalStem())
+        void saveHtmlPdf(modalPdfHtml(body, title), modalStem())
           .then((path) => {
             modalPdf.textContent = path ? "PDF ✓" : "PDF";
           })
@@ -1689,6 +1697,22 @@ ${body}
             modalPdf.textContent = "PDF";
           });
       };
+
+      // PDF по одной таблице: кнопка в блоке каждой таблицы.
+      modalBody.addEventListener("click", (ev) => {
+        const btn = (ev.target as HTMLElement).closest<HTMLElement>("[data-chr-table-pdf]");
+        if (!btn) return;
+        const block = btn.closest(".chr-table-block");
+        const table = block?.querySelector<HTMLTableElement>("table.chr-table");
+        if (!block || !table) return;
+        const vt = vTables.get(table);
+        const wasExpanded = vt?.expanded;
+        if (vt && !vt.expanded) vt.expand();
+        const html = modalPdfHtml(table.outerHTML, modalTitle.textContent || "Таблица");
+        if (vt && !wasExpanded) vt.collapse();
+        const idx = Array.from(modalBody.querySelectorAll(".chr-table-block")).indexOf(block as HTMLElement) + 1;
+        void saveHtmlPdf(html, `${modalStem()}_таблица_${idx}`);
+      });
 
       const openModal = (kind: ChronicleDrillKind) => {
         if (!state.data) return;

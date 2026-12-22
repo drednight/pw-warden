@@ -1045,6 +1045,9 @@ body.chr-modal-open { overflow: hidden; }
 .chr-table-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
 .chr-table-title span { font-size: 10px; color: var(--chr-faint); }
+.chr-table-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.chr-table-tools { display: flex; justify-content: flex-end; }
+.chr-table-tools .chr-btn { padding: 2px 8px; font-size: 10px; }
 .chr-table-wrap {
   overflow: auto; max-height: 52vh; border-radius: 12px;
   border: 1px solid rgba(126, 160, 224, .16); background: rgba(5, 11, 24, .52);

@@ -84,7 +84,7 @@ function tbl(headers: HeadCell[], rows: string[][], empty = "Нет данных
           .join("")}</tr>`,
     )
     .join("");
-  return `<div class="chr-table-wrap"><table class="chr-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+  return `<div class="chr-table-block"><div class="chr-table-tools"><button class="chr-btn chr-btn-ghost" data-chr-table-pdf title="Сохранить эту таблицу в PDF">PDF</button></div><div class="chr-table-wrap"><table class="chr-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
 }
 
 function section(title: string, body: string, hint = ""): string {
