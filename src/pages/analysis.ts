@@ -5,7 +5,7 @@ import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
 import { mountGrid } from "../components/grid";
 import { virtualizeTable } from "../components/vtable";
-import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import { deathStateAt, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
@@ -300,6 +300,9 @@ interface State {
   mapGuild?: string;
   mapDragon?: number;
   mapMachines?: boolean;
+  /** Машины атакующих (Aura) и защитников (Eternals) на карте. */
+  mapMachineAttack?: boolean;
+  mapMachineDefend?: boolean;
   mapDeaths?: boolean;
   mapDeathsHide?: boolean;
   mapKillers?: boolean;
@@ -654,6 +657,8 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         mapNickSize: Number(prefGet("pwmap:nick") ?? 11) || 11,
         mapTrail: prefGet("pwmap:trail") ?? "",
         mapSpeed: Number(prefGet("pwmap:speed") ?? 8) || 8,
+        mapMachineAttack: prefGet("pwmap:machineatk") !== "0",
+        mapMachineDefend: prefGet("pwmap:machinedef") !== "0",
         mapDeathsHide: prefGet("pwmap:deathhide") !== "0",
         mapDeaths: prefGet("pwmap:deaths") !== "0",
         mapKillers: prefGet("pwmap:killers") !== "0",
@@ -5006,7 +5011,14 @@ async function drawMap(
   const view: GvgMap = {
     ...m,
     tracks: visible,
-    machines: deathsOnly || s.mapMachines === false ? [] : m.machines,
+    machines: deathsOnly
+      ? []
+      : m.machines.filter((t) => {
+          if (s.mapMachines === false) return false;
+          if (t.guild === "Aura") return s.mapMachineAttack !== false;
+          if (t.guild === "Eternals") return s.mapMachineDefend !== false;
+          return true;
+        }),
     dragons: deathsOnly ? [] : m.dragons,
     self_tracks: [],
     deaths: relevantDeaths,
@@ -5092,7 +5104,7 @@ async function drawMap(
     <div class="card" style="margin:0 0 10px">
       <div class="hd"><span class="t">Как читать карту</span></div>
       <div class="bd" style="font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:3px">
-        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, пунктир цветом стороны с золотой иконкой танка — осадная машина. Рядом — остаток времени жизни; при увядании (после смерти/без водителя) ХП тает в 3 раза быстрее, подпись краснеет и появляется ⚠.</div>
+        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, пунктир цветом стороны с золотой иконкой танка — осадная машина. Рядом подписана сторона (АТК — атакующие, ЗАЩ — защитники) и водитель, если известен.</div>
         <div><b>Тепло</b> — где чаще стояли и проходили: чем ярче участок, тем больше там времени.</div>
         <div><b>Выбери игрока</b> — останется только его трек: цвет участка покажет скорость (белый → красный = быстрее), а под картой появится график расстояния до дракона.</div>
         <div><b>Ползунок</b> — срез карты на выбранную секунду; кнопка ▶ проигрывает бой, рядом выбирается скорость. Время считается от входа в зону ГВГ (00:00), время МСК — в подсказках.</div>
@@ -5160,6 +5172,8 @@ async function drawMap(
             `<button class="btn sm ${classFilter.has(c) ? "pri" : ""}" data-map-class="${esc(c)}">${esc(c)}</button>`,
         )
         .join("")}
+      <button class="btn sm ${s.mapMachineAttack !== false ? "pri" : ""}" data-map-machine-atk="1" title="Машины атакующих (Aura)">Машины АТК: ${s.mapMachineAttack !== false ? "вкл" : "выкл"}</button>
+      <button class="btn sm ${s.mapMachineDefend !== false ? "pri" : ""}" data-map-machine-def="1" title="Машины защитников (Eternals)">Машины ЗАЩ: ${s.mapMachineDefend !== false ? "вкл" : "выкл"}</button>
       <button class="btn sm ${s.mapMachines !== false ? "pri" : ""}" data-map-machines="1" title="Показывать треки осадных машин">Машины: ${s.mapMachines !== false ? "вкл" : "выкл"}</button>
       <button class="btn sm ${showDeaths ? "pri" : ""}" id="map-deaths" title="Показывать черепки смертей игроков">☠ Смерти: ${showDeaths ? "вкл" : "выкл"}</button>
       <button class="btn sm ${hideRevived ? "pri" : ""}" id="map-deaths-live" title="Прятать черепок, когда игрок снова появился в зоне">☠ до появления: ${hideRevived ? "вкл" : "выкл"}</button>
@@ -5264,7 +5278,7 @@ async function drawMap(
       <span><b style="color:#f05a60">━</b> Aura</span>
       <span><b style="color:#8a93a0">━</b> другие</span>
       <span><b style="color:#f0ba62">━</b> дракон</span>
-      <span><b style="color:#ffd24a">▰</b> осадная машина · остаток жизни · ⚠ увядание</span>
+      <span><b style="color:#f05a60">▰</b> машина атакующих (Aura) · <b style="color:#6aa0f0">▰</b> защитников (Eternals)</span>
       <span><b>☠</b> смерть игрока (${visibleDeaths.length})</span>
       ${showKillers ? `<span><b style="color:#ff8a8a">◆</b> убийца · последняя точка · возраст</span>` : ""}
       <span>${esc(m.note)}</span>
@@ -5581,6 +5595,16 @@ async function drawMap(
   };
   pane.querySelector<HTMLElement>("[data-map-machines]")!.onclick = () => {
     s.mapMachines = s.mapMachines === false;
+    void s.redraw?.();
+  };
+  pane.querySelector<HTMLElement>("[data-map-machine-atk]")!.onclick = () => {
+    s.mapMachineAttack = s.mapMachineAttack === false;
+    prefSet("pwmap:machineatk", s.mapMachineAttack === false ? "0" : "1");
+    void s.redraw?.();
+  };
+  pane.querySelector<HTMLElement>("[data-map-machine-def]")!.onclick = () => {
+    s.mapMachineDefend = s.mapMachineDefend === false;
+    prefSet("pwmap:machinedef", s.mapMachineDefend === false ? "0" : "1");
     void s.redraw?.();
   };
   pane.querySelector<HTMLElement>("#map-deaths")!.onclick = () => {
@@ -6872,19 +6896,19 @@ function drawMapCanvas(
       ctx.setLineDash([7, 4]);
       ctx.strokeStyle = sideColor;
       ctx.lineWidth = 2.6;
-      ctx.shadowColor = status.withering ? "rgba(255,90,70,.6)" : "rgba(255,196,40,.55)";
+      ctx.shadowColor = sideColor;
       ctx.shadowBlur = 6;
       strokeTrack(pts);
       ctx.restore();
       const tankSize = Math.max(7, Math.min(11, 7 * Math.sqrt(zoom)));
       ctx.save();
-      ctx.fillStyle = status.withering ? "rgba(255,90,70,.28)" : "rgba(255,210,74,.20)";
+      ctx.fillStyle = `${sideColor}33`;
       ctx.beginPath();
       ctx.arc(x, z, Math.max(11, dot + 8), 0, Math.PI * 2);
       ctx.fill();
-      ctx.shadowColor = status.withering ? "rgba(255,90,70,.95)" : "rgba(255,196,40,.95)";
+      ctx.shadowColor = sideColor;
       ctx.shadowBlur = 10;
-      drawTankIcon(ctx, x, z, tankSize, status.withering ? "#ff9b5c" : gold);
+      drawTankIcon(ctx, x, z, tankSize, gold);
       ctx.restore();
       ctx.save();
       ctx.strokeStyle = sideColor;
@@ -6894,23 +6918,19 @@ function drawMapCanvas(
       ctx.stroke();
       ctx.restore();
       const nick = status.driver ? playerNicks.get(status.driver) ?? t.nick : t.nick;
-      const remain = status.remaining != null ? fmtRemain(status.remaining) : "";
-      const warn = status.withering ? " ⚠" : "";
+      // Машина не имеет HP: показываем сторону и водителя, а не «остаток жизни».
+      const sideTag = t.guild === "Aura" ? "АТК" : t.guild === "Eternals" ? "ЗАЩ" : "?";
       const shownOwner = !!status.driver && ownerShown.has(status.driver);
-      const text = shownOwner
-        ? remain
-          ? `${remain}${warn}`
-          : ""
-        : `${nick}${remain ? ` · ${remain}` : ""}${warn}`;
+      const text = shownOwner ? sideTag : `${sideTag} · ${nick}`;
       if (text) {
         const fs = opts.labelFont ?? 11;
-        const color = status.withering ? "#ff8a6f" : gold;
+        const color = gold;
         ctx.save();
         ctx.font = `bold ${fs}px Segoe UI`;
         const tw = ctx.measureText(text).width;
         ctx.fillStyle = "rgba(12,10,6,.82)";
         ctx.fillRect(x + 11, z - fs - 1, tw + 8, fs + 5);
-        ctx.strokeStyle = status.withering ? "rgba(255,90,70,.65)" : "rgba(255,210,74,.45)";
+        ctx.strokeStyle = `${sideColor}88`;
         ctx.lineWidth = 1;
         ctx.strokeRect(x + 11, z - fs - 1, tw + 8, fs + 5);
         ctx.fillStyle = color;
