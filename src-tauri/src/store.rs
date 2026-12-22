@@ -358,7 +358,22 @@ fn msk_epoch(p: (i64, u32, u32, u32, u32, u32)) -> i64 {
 
 /// Точное начало записи: файл старта, иначе имя папки.
 /// Если у имени нет секунд, пробуем точное имя из базы PWtool.
+/// Точное время старта из общего манифеста записи (`clock.true`).
+fn manifest_started_at(dir: &Path) -> Option<i64> {
+    let text = std::fs::read_to_string(dir.join("манифест.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let t = v
+        .get("clock")
+        .and_then(|c| c.get("true"))
+        .and_then(|x| x.as_f64())?;
+    (t > 0.0).then(|| t.round() as i64)
+}
+
 pub(crate) fn recording_started_at(dir: &Path, name: &str) -> i64 {
+    // Манифест важнее: в нём время сверено с NTP.
+    if let Some(t) = manifest_started_at(dir) {
+        return t;
+    }
     if let Ok(text) = std::fs::read_to_string(dir.join("session_start.txt")) {
         if let Ok(v) = text.trim().parse::<i64>() {
             if v > 0 {
@@ -4417,6 +4432,23 @@ mod tests {
         assert_eq!(db.guilds().unwrap().len(), 2);
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_clock_overrides_session_start() {
+        let dir = std::env::temp_dir().join(format!("pw-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session_start.txt"), "1000").unwrap();
+        std::fs::write(
+            dir.join("манифест.json"),
+            r#"{"schema":1,"started_at":1000,"clock":{"system":1000.4,"true":1002.9,"offset":2.5}}"#,
+        )
+        .unwrap();
+        assert_eq!(recording_started_at(&dir, "x"), 1003);
+        std::fs::remove_file(dir.join("манифест.json")).unwrap();
+        assert_eq!(recording_started_at(&dir, "x"), 1000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

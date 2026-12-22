@@ -2,6 +2,7 @@
 //! Без Npcap/WinPcap и без внешних crates: только стандартная библиотека.
 
 pub mod capture;
+pub mod clock;
 pub mod crypto;
 pub mod engine;
 pub mod keys;

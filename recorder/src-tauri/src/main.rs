@@ -287,6 +287,16 @@ fn start_capture(
     std::fs::write(folder.join("session_start.txt"), started_epoch.to_string())
         .map_err(|e| e.to_string())?;
     std::fs::write(folder.join("ник.txt"), &nick).map_err(|e| e.to_string())?;
+    // Точный якорь времени (SNTP) в общем манифесте записи; без сети
+    // остаются системные часы.
+    pwcap::clock::write_manifest(
+        &folder,
+        "recorder",
+        env!("CARGO_PKG_VERSION"),
+        &nick,
+        started_epoch,
+    )
+    .map_err(|e| e.to_string())?;
 
     let pcap = folder.join("запись.pcap");
     let writer = pwcap::pcapio::PcapWriter::create(&pcap.display().to_string(), 101)

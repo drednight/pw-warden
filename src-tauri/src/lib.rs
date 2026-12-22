@@ -2508,6 +2508,16 @@ fn start_capture(
         .unwrap_or(0);
     std::fs::write(dir.join("session_start.txt"), started_epoch.to_string())
         .map_err(|e| e.to_string())?;
+    // Точный якорь времени (SNTP) в общем манифесте записи; без сети
+    // остаются системные часы.
+    pwcap::clock::write_manifest(
+        &dir,
+        "pw-warden",
+        env!("CARGO_PKG_VERSION"),
+        "",
+        started_epoch,
+    )
+    .map_err(|e| e.to_string())?;
     let pcap = dir.join("запись.pcap");
     // linktype RAW (101): raw-сокет отдаёт IP-пакеты без Ethernet-заголовка.
     let writer = pwcap::pcapio::PcapWriter::create(&pcap.display().to_string(), 101)
