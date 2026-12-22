@@ -302,6 +302,7 @@ interface State {
   mapMachines?: boolean;
   mapDeaths?: boolean;
   mapDeathsHide?: boolean;
+  mapKillers?: boolean;
   mapNickSize?: number;
   mapTime?: number;
   mapTimer?: number;
@@ -651,6 +652,7 @@ export async function renderAnalysis(opts?: { gvgOnly?: boolean }): Promise<Page
         mapSpeed: Number(prefGet("pwmap:speed") ?? 8) || 8,
         mapDeathsHide: prefGet("pwmap:deathhide") !== "0",
         mapDeaths: prefGet("pwmap:deaths") !== "0",
+        mapKillers: prefGet("pwmap:killers") !== "0",
         recFilter: initialRecFilter,
         recQuery: share ? undefined : (prefGet("pwan:recquery") || undefined),
         recWeek: initialRecWeek,
@@ -4892,6 +4894,7 @@ async function drawMap(
   const visible = guildTracks.filter((t) => !hidden.has(t.id));
   const selected = visible.find((t) => t.id === s.mapPlayer);
   const showDeaths = s.mapDeaths !== false;
+  const showKillers = s.mapKillers !== false;
   // Черепки не прячутся вместе с треком: «Никого» + смерти = только смерти.
   const relevantDeaths = (m.deaths ?? []).filter((d) => {
     if (!guildMatch(d.victim_clan)) return false;
@@ -5084,6 +5087,7 @@ async function drawMap(
       <button class="btn sm ${showDeaths ? "pri" : ""}" id="map-deaths" title="Показывать черепки смертей игроков">☠ Смерти: ${showDeaths ? "вкл" : "выкл"}</button>
       <button class="btn sm ${hideRevived ? "pri" : ""}" id="map-deaths-live" title="Прятать черепок, когда игрок снова появился в зоне">☠ до появления: ${hideRevived ? "вкл" : "выкл"}</button>
       <button class="btn sm ${deathsOnly ? "pri" : ""}" id="map-only-deaths" title="Скрыть игроков и показать только черепки смертей с учётом фильтров">☠ Карта смертей: ${deathsOnly ? "вкл" : "выкл"}</button>
+      <button class="btn sm ${showKillers ? "pri" : ""}" id="map-killers" title="Последняя известная точка убийц после недавних смертей (30 с)">⚔ Убийцы: ${showKillers ? "вкл" : "выкл"}</button>
       <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-hp" ${s.mapHp ? "checked" : ""}/> HP строений</label>
       <label class="muted" style="font-size:11px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="map-towers" ${showTowers ? "checked" : ""}/> Башни</label>
       <select id="map-trail" title="Длина следа за игроком" style="background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:5px 8px;font-size:12px">
@@ -5185,6 +5189,7 @@ async function drawMap(
       <span><b style="color:#f0ba62">━</b> дракон</span>
       <span><b style="color:#ffd24a">▰</b> осадная машина · остаток жизни · ⚠ увядание</span>
       <span><b>☠</b> смерть игрока (${visibleDeaths.length})</span>
+      ${showKillers ? `<span><b style="color:#ff8a8a">◆</b> убийца · последняя точка · возраст</span>` : ""}
       <span>${esc(m.note)}</span>
     </div>
     ${
@@ -5278,6 +5283,7 @@ async function drawMap(
       labels: true,
       standSec: s.mapStandSec ?? 60,
       showDeaths,
+      showKillers,
       structures: s.mapStructures,
       showHp: s.mapHp,
       showTowers,
@@ -5512,6 +5518,11 @@ async function drawMap(
   pane.querySelector<HTMLElement>("#map-only-deaths")!.onclick = () => {
     s.mapOnlyDeaths = !s.mapOnlyDeaths;
     prefSet("pwmap:deathsonly", s.mapOnlyDeaths ? "1" : "0");
+    void s.redraw?.();
+  };
+  pane.querySelector<HTMLElement>("#map-killers")!.onclick = () => {
+    s.mapKillers = s.mapKillers === false;
+    prefSet("pwmap:killers", s.mapKillers === false ? "0" : "1");
     void s.redraw?.();
   };
   const deathClose = pane.querySelector<HTMLElement>("#map-death-close");
@@ -6355,6 +6366,8 @@ interface MapDrawOpts {
   allTracks?: GvgMapTrack[];
   selectedDeathKey?: string;
   deathHitboxes?: { x: number; y: number; key: string }[];
+  /** Показывать последнюю точку убийц после недавних смертей. */
+  showKillers?: boolean;
   /** Размер подписей игроков и смертей, px. */
   labelFont?: number;
   /** Прятать черепок смерти, когда игрок снова появился. */
@@ -6875,6 +6888,45 @@ function drawMapCanvas(
       ctx.fillRect(x + 9, z - boxH + 1, tw + 8, boxH);
       ctx.fillStyle = currentDead ? "#f2d0d0" : "#f0b4b4";
       ctx.fillText(label, x + 12, z + 1);
+    }
+  }
+  // Убийцы: последняя известная точка после недавней смерти, с возрастом.
+  if (opts.showKillers && cutoff != null) {
+    const KILLER_WINDOW = 30;
+    const seen = new Set<number>();
+    const recent = deathList
+      .filter((d) => d.time <= cutoff && cutoff - d.time <= KILLER_WINDOW && d.killer && d.killer !== d.victim)
+      .sort((a, b) => b.time - a.time);
+    for (const d of recent) {
+      if (seen.has(d.killer)) continue;
+      seen.add(d.killer);
+      const tr = trackById.get(d.killer);
+      if (!tr) continue;
+      const pt = pointAt(prepareTrack(tr.points).points, cutoff);
+      if (!pt) continue;
+      const age = Math.max(0, cutoff - pt.time);
+      if (age > KILLER_WINDOW) continue;
+      const x = px(pt.x);
+      const z = pz(pt.z);
+      if (x < -20 || x > W + 20 || z < -20 || z > H + 20) continue;
+      ctx.save();
+      ctx.translate(x, z);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = "rgba(255,110,110,.95)";
+      ctx.fillRect(-4, -4, 8, 8);
+      ctx.strokeStyle = "rgba(10,12,16,.9)";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(-4, -4, 8, 8);
+      ctx.restore();
+      const label = `⚔ ${tr.nick || `#${d.killer}`} · ${Math.round(age)} с`;
+      ctx.font = `${deathFont}px Segoe UI`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(8,10,14,.78)";
+      ctx.fillRect(x + 7, z - deathFont - 1, tw + 8, deathFont + 5);
+      ctx.fillStyle = "#ffb0b0";
+      ctx.fillText(label, x + 11, z);
     }
   }
   ctx.fillStyle = "rgba(214,219,226,.65)";
