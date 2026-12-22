@@ -5,7 +5,7 @@ import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
 import { mountGrid } from "../components/grid";
 import { virtualizeTable } from "../components/vtable";
-import { deathStateAt, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
@@ -5104,7 +5104,7 @@ async function drawMap(
     <div class="card" style="margin:0 0 10px">
       <div class="hd"><span class="t">Как читать карту</span></div>
       <div class="bd" style="font-size:12px;line-height:1.55;display:flex;flex-direction:column;gap:3px">
-        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, пунктир цветом стороны с золотой иконкой танка — осадная машина. Рядом подписана сторона (АТК — атакующие, ЗАЩ — защитники) и водитель, если известен.</div>
+        <div><b>Линии</b> — следы игроков: <b style="color:#6aa0f0">●</b> Eternals, <b style="color:#f05a60">●</b> Aura, <b style="color:#8a93a0">●</b> другие. <b style="color:#f0ba62">━</b> дракон, пунктир цветом стороны с золотой иконкой танка — осадная машина. Рядом подписана сторона (АТК — атакующие, ЗАЩ — защитники), водитель и остаток жизни машины (от 10:00 до 00:00).</div>
         <div><b>Тепло</b> — где чаще стояли и проходили: чем ярче участок, тем больше там времени.</div>
         <div><b>Выбери игрока</b> — останется только его трек: цвет участка покажет скорость (белый → красный = быстрее), а под картой появится график расстояния до дракона.</div>
         <div><b>Ползунок</b> — срез карты на выбранную секунду; кнопка ▶ проигрывает бой, рядом выбирается скорость. Время считается от входа в зону ГВГ (00:00), время МСК — в подсказках.</div>
@@ -5278,7 +5278,7 @@ async function drawMap(
       <span><b style="color:#f05a60">━</b> Aura</span>
       <span><b style="color:#8a93a0">━</b> другие</span>
       <span><b style="color:#f0ba62">━</b> дракон</span>
-      <span><b style="color:#f05a60">▰</b> машина атакующих (Aura) · <b style="color:#6aa0f0">▰</b> защитников (Eternals)</span>
+      <span><b style="color:#f05a60">▰</b> машина атакующих (Aura) · <b style="color:#6aa0f0">▰</b> защитников (Eternals) · отсчёт 10:00 → 00:00</span>
       <span><b>☠</b> смерть игрока (${visibleDeaths.length})</span>
       ${showKillers ? `<span><b style="color:#ff8a8a">◆</b> убийца · последняя точка · возраст</span>` : ""}
       <span>${esc(m.note)}</span>
@@ -6918,10 +6918,23 @@ function drawMapCanvas(
       ctx.stroke();
       ctx.restore();
       const nick = status.driver ? playerNicks.get(status.driver) ?? t.nick : t.nick;
-      // Машина не имеет HP: показываем сторону и водителя, а не «остаток жизни».
+      // Счётчик машины убывает на 12 500 в секунду: это остаток жизни
+      // 10:00 → 00:00 (7 500 000 = 10 минут). У каждой машины свой отсчёт.
+      const hpPts = t.hp ?? [];
+      let remain = "";
+      if (hpPts.length && cutoff != null) {
+        let hp = hpPts[0][1];
+        for (const [pt, v] of hpPts) {
+          if (pt <= cutoff) hp = v;
+          else break;
+        }
+        remain = fmtRemain(Math.min(600, Math.max(0, hp) / 12_500));
+      }
       const sideTag = t.guild === "Aura" ? "АТК" : t.guild === "Eternals" ? "ЗАЩ" : "?";
       const shownOwner = !!status.driver && ownerShown.has(status.driver);
-      const text = shownOwner ? sideTag : `${sideTag} · ${nick}`;
+      const text = shownOwner
+        ? `${sideTag}${remain ? ` · ${remain}` : ""}`
+        : `${sideTag} · ${nick}${remain ? ` · ${remain}` : ""}`;
       if (text) {
         const fs = opts.labelFont ?? 11;
         const color = gold;
