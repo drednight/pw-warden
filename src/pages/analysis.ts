@@ -7107,9 +7107,11 @@ function drawMapCanvas(
   ctx.fillText(`X ${m.max_x.toFixed(0)}`, W - pad - 60, H - 8);
   ctx.fillText(`Z ${m.max_z.toFixed(0)}`, 4, pad + 10);
   ctx.fillText(`Z ${m.min_z.toFixed(0)}`, 4, H - pad);
+  let panelBottom = pad + 8;
   if (opts.showHp && opts.structures) {
-    drawHpPanel(ctx, opts.structures, now, pad, W);
+    panelBottom = drawHpPanel(ctx, opts.structures, now, pad, W);
   }
+  drawMachinePanel(ctx, machineViews.map((mv) => mv.t), now, pad, W, panelBottom + 8);
 }
 
 /** Полосы HP строений обеих сторон поверх карты. */
@@ -7119,7 +7121,7 @@ function drawHpPanel(
   cutoff: number,
   pad: number,
   W: number,
-): void {
+): number {
   const defs: [number, string, string][] = [
     [0x1955f, "Красные · строения", "#f05a60"],
     [0x1955b, "Красные · кристалл", "#f0ba62"],
@@ -7131,7 +7133,7 @@ function drawHpPanel(
     const s = r.series.find((x) => x.key === key);
     if (s) rows.push({ s, label, color });
   }
-  if (!rows.length) return;
+  if (!rows.length) return pad + 8;
   const x = pad + 8;
   const y = pad + 8;
   const w = Math.min(300, W * 0.38);
@@ -7153,6 +7155,76 @@ function drawHpPanel(
     ctx.fillStyle = "rgba(255,255,255,.12)";
     ctx.fillRect(x + 6, yy + 14, w - 12, 3);
     ctx.fillStyle = color;
+    ctx.fillRect(x + 6, yy + 14, (w - 12) * pct, 3);
+    yy += lh;
+  }
+  ctx.restore();
+  return y + rows.length * lh + 8;
+}
+
+/// Счётчик жизни машины: 12 500 единиц в секунду, максимум 10 минут.
+const MACHINE_LIFE_RATE = 12_500;
+const MACHINE_LIFE_MAX = 600;
+
+/// Остаток жизни машины на момент `cutoff`, секунды (0..600).
+function machineLifeAt(t: GvgMapTrack, cutoff: number): number | undefined {
+  const hp = t.hp ?? [];
+  if (!hp.length) return undefined;
+  let value = hp[0][1];
+  for (const [pt, v] of hp) {
+    if (pt <= cutoff) value = v;
+    else break;
+  }
+  return Math.min(MACHINE_LIFE_MAX, Math.max(0, value) / MACHINE_LIFE_RATE);
+}
+
+/// Плашка машин двух сторон, как панель HP строений: число и суммарный
+/// остаток жизни у атакующих и защитников.
+function drawMachinePanel(
+  ctx: CanvasRenderingContext2D,
+  machines: GvgMapTrack[],
+  cutoff: number,
+  pad: number,
+  W: number,
+  top: number,
+): void {
+  if (!machines.length) return;
+  const sides = [
+    { label: "АТК · Aura", color: "#f05a60", match: (g: string) => g === "Aura" },
+    { label: "ЗАЩ · Eternals", color: "#6aa0f0", match: (g: string) => g === "Eternals" },
+    { label: "машины без стороны", color: "#8a93a0", match: (g: string) => g !== "Aura" && g !== "Eternals" },
+  ];
+  const rows = sides
+    .map((sd) => {
+      const list = machines.filter((t) => sd.match(t.guild));
+      const times = list.map((t) => machineLifeAt(t, cutoff)).filter((x): x is number => x != null);
+      return {
+        ...sd,
+        count: list.length,
+        total: times.reduce((n, x) => n + x, 0),
+      };
+    })
+    .filter((r) => r.count > 0);
+  if (!rows.length) return;
+  const x = pad + 8;
+  const y = top;
+  const w = Math.min(300, W * 0.38);
+  const lh = 22;
+  ctx.save();
+  ctx.fillStyle = "rgba(10,12,16,.74)";
+  ctx.fillRect(x, y, w, rows.length * lh + 8);
+  ctx.strokeStyle = "rgba(255,255,255,.18)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x, y, w, rows.length * lh + 8);
+  ctx.font = "11px Segoe UI";
+  let yy = y + 4;
+  for (const r of rows) {
+    const pct = Math.max(0, Math.min(1, r.total / Math.max(1, r.count * MACHINE_LIFE_MAX)));
+    ctx.fillStyle = r.color;
+    ctx.fillText(`${r.label}  ${r.count} · ${fmtRemain(r.total)}`, x + 6, yy + 11);
+    ctx.fillStyle = "rgba(255,255,255,.12)";
+    ctx.fillRect(x + 6, yy + 14, w - 12, 3);
+    ctx.fillStyle = r.color;
     ctx.fillRect(x + 6, yy + 14, (w - 12) * pct, 3);
     yy += lh;
   }
