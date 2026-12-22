@@ -8440,6 +8440,67 @@ mod tests {
     }
 
     #[test]
+    fn ingest_live_deltas_seq_ack() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = ingest::IngestState::default();
+        let dir = std::env::temp_dir().join(format!(
+            "pw-live-{}-{}",
+            std::process::id(),
+            now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.block_on(async {
+            async fn post(port: u16, body: &str) -> String {
+                use std::io::{Read, Write};
+                let body = body.to_string();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let req = format!(
+                        "POST /live HTTP/1.1\r\nHost: localhost\r\nx-token: s3cret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(req.as_bytes()).unwrap();
+                    let mut resp = String::new();
+                    let _ = sock.read_to_string(&mut resp);
+                    let _ = tx.send(resp);
+                });
+                tokio::task::spawn_blocking(move || rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            ingest::start_in(&state, port, "s3cret".into(), dir.clone())
+                .await
+                .unwrap();
+            let d1 = r#"{"source":"Тест","run":"r1","seq":1,"positions":[]}"#;
+            assert!(post(port, d1).await.contains(r#""ack":1"#));
+            // Повтор не пишется второй раз.
+            assert!(post(port, d1).await.contains("duplicate"));
+            // Пропуск номера: сервер просит дослать с ack+1.
+            let gap = post(port, r#"{"source":"Тест","run":"r1","seq":3}"#).await;
+            assert!(gap.contains("409") && gap.contains("gap"), "{gap}");
+            assert!(post(port, r#"{"source":"Тест","run":"r1","seq":2}"#)
+                .await
+                .contains(r#""ack":2"#));
+        });
+        let text = std::fs::read_to_string(dir.join("Тест").join("r1.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains(r#""seq":1"#));
+        assert!(ingest::stop(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn merged_classes_follow_class_skills() {
         let dir = std::env::temp_dir().join(format!(
             "pw-class-fix-{}-{}",
