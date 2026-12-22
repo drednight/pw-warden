@@ -3528,6 +3528,16 @@ fn merge_parses(
         5.0,
     )?;
 
+    // Возрождения: одно событие из нескольких потоков не удваиваем.
+    report.revivals = merge_event_csv(
+        dst,
+        reports,
+        "возрождения.csv",
+        &["игрок"],
+        &shifts_by_stream,
+        2.5,
+    )?;
+
     // Позиции: точки всех потоков, часы выровнены, повторы убраны.
     report.positions = merge_event_csv(
         dst,

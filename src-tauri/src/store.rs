@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 5;
@@ -303,6 +303,11 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
             ensure_column(conn, table, column, ddl)?;
         }
         version = 20;
+    }
+    if version < 21 {
+        // Таблица revivals (возрождения из команды 29) создаётся идемпотентно
+        // в основной схеме; здесь только поднимаем версию.
+        version = 21;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -689,6 +694,20 @@ impl Db {
                     stream INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS deaths_session ON deaths(session_id, time);
+                 CREATE TABLE IF NOT EXISTS revivals (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    offset INTEGER NOT NULL DEFAULT 0,
+                    time REAL,
+                    player INTEGER NOT NULL DEFAULT 0,
+                    kind INTEGER NOT NULL DEFAULT 0,
+                    x REAL,
+                    y REAL,
+                    z REAL,
+                    stream INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS revivals_session ON revivals(session_id, time);
+                 CREATE INDEX IF NOT EXISTS revivals_player ON revivals(player, time);
                  CREATE INDEX IF NOT EXISTS damage_session ON damage_hits(session_id, time);
                  CREATE INDEX IF NOT EXISTS damage_cap ON damage_hits(session_id, target, time) WHERE damage=100000;
                  CREATE TABLE IF NOT EXISTS heal_events (
@@ -1021,6 +1040,7 @@ impl Db {
                  DELETE FROM skill_casts;
                  DELETE FROM effect_events;
                  DELETE FROM deaths;
+                 DELETE FROM revivals;
                  DELETE FROM positions;
                  DELETE FROM structures;
                  DELETE FROM structure_attacks;
@@ -1844,6 +1864,27 @@ impl Db {
                         text(r, col(&h, "время")).parse::<f64>().ok(),
                         text(r, col(&h, "убийца")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "жертва")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some((h, rows)) = read_table(&dir.join("возрождения.csv")) {
+            for r in &rows {
+                tx.execute(
+                    "INSERT INTO revivals(session_id,offset,time,player,kind,x,y,z,stream)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        sid,
+                        text(r, col(&h, "смещение")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "время")).parse::<f64>().ok(),
+                        text(r, col(&h, "игрок")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "тип")).parse::<i64>().unwrap_or(0),
+                        text(r, col(&h, "X")).parse::<f64>().ok(),
+                        text(r, col(&h, "Y")).parse::<f64>().ok(),
+                        text(r, col(&h, "Z")).parse::<f64>().ok(),
                         text(r, col(&h, "поток")).parse::<i64>().unwrap_or(0)
                     ],
                 )

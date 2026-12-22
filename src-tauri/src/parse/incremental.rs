@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::frame::{self, Pkt};
 use super::{chat, damage, deaths, effects, heals, observer_context, positions, spawns, structures, tables};
-use super::{coverage_of, write_casts, write_chat, write_coverage, write_damage, write_deaths, write_effects, write_heals, write_machine_binds, write_machine_controls, write_positions, write_report, write_structure_attacks, write_structure_hp, write_structure_targets, write_structures, ParseReport, PARSER_VERSION};
+use super::{coverage_of, write_casts, write_chat, write_coverage, write_damage, write_deaths, write_effects, write_heals, write_machine_binds, write_machine_controls, write_positions, write_report, write_revivals, write_structure_attacks, write_structure_hp, write_structure_targets, write_structures, ParseReport, PARSER_VERSION};
 
 /// Имя файла контрольной точки в папке записи.
 pub(crate) const FILE: &str = "разбор_чекпоинт.json";
@@ -327,6 +327,7 @@ fn build_report(
         casts: csv_rows(&session_dir.join("skill_casts.csv")),
         effects: csv_rows(&session_dir.join("effect_events.csv")),
         deaths: csv_rows(&session_dir.join("deaths.csv")),
+        revivals: csv_rows(&session_dir.join("возрождения.csv")),
         positions: csv_rows(&session_dir.join("positions.csv")),
         structures: csv_rows(&session_dir.join("structures.csv")),
         structure_attacks: csv_rows(&session_dir.join("structure_attacks.csv")),
@@ -453,6 +454,9 @@ pub(super) fn run(
     })?;
     append_written_after(&session_dir.join("deaths.csv"), &tmp, |p| {
         write_deaths(p, &deaths::extract(s2c, &new_s2c))
+    })?;
+    append_written_after(&session_dir.join("возрождения.csv"), &tmp, |p| {
+        write_revivals(p, &deaths::extract_revivals(s2c, &new_s2c))
     })?;
 
     // Эти извлекатели сканируют весь буфер маркеров, а не список пакетов:

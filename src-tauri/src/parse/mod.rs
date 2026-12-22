@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.16";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.17";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -55,6 +55,7 @@ pub struct ParseReport {
     pub casts: usize,
     pub effects: usize,
     pub deaths: usize,
+    pub revivals: usize,
     pub positions: usize,
     pub structures: usize,
     pub structure_attacks: usize,
@@ -412,6 +413,35 @@ fn write_deaths(path: &Path, deaths: &[deaths::Death]) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn write_revivals(path: &Path, revivals: &[deaths::Revival]) -> Result<(), String> {
+    if revivals.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let mut text = String::from("\u{feff}");
+    text.push_str("смещение;время;игрок;тип;X;Y;Z\n");
+    for r in revivals {
+        let cells = vec![
+            r.offset.to_string(),
+            r.time.map(|t| format!("{t:.3}")).unwrap_or_default(),
+            r.player.to_string(),
+            r.kind.to_string(),
+            format!("{:.3}", r.x),
+            format!("{:.3}", r.y),
+            format!("{:.3}", r.z),
+        ];
+        text.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn write_positions(path: &Path, positions: &[positions::Position]) -> Result<(), String> {
     if positions.is_empty() {
         let _ = std::fs::remove_file(path);
@@ -711,6 +741,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         }
     }
     let death_events = deaths::extract(&s2c, &s2c_packets);
+    let revival_events = deaths::extract_revivals(&s2c, &s2c_packets);
     let heal_events = heals::extract(&s2c, &s2c_packets);
     let cast_events = casts::extract(&s2c, &s2c_packets);
     let effect_events = effects::extract(&s2c, &s2c_packets);
@@ -752,6 +783,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         casts: cast_events.len(),
         effects: effect_events.len(),
         deaths: death_events.len(),
+        revivals: revival_events.len(),
         positions: position_points.len(),
         structures: structure_points.len(),
         structure_attacks: structure_attacks.len(),
@@ -785,6 +817,7 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     write_casts(&session_dir.join("skill_casts.csv"), &cast_events, &spawn_owners)?;
     write_effects(&session_dir.join("effect_events.csv"), &effect_events, &spawn_owners)?;
     write_deaths(&session_dir.join("deaths.csv"), &death_events)?;
+    write_revivals(&session_dir.join("возрождения.csv"), &revival_events)?;
     write_positions(&session_dir.join("positions.csv"), &position_points)?;
     write_structures(&session_dir.join("structures.csv"), &structure_points)?;
     write_structure_attacks(&session_dir.join("structure_attacks.csv"), &structure_attacks)?;

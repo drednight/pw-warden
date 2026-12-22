@@ -564,6 +564,31 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
     for d in &kept {
         victims_by_sid.entry(d.sid).or_default().insert(d.victim);
     }
+    // Возрождения жертв (команда 29): точное закрытие интервала смерти.
+    let mut revivals: HashMap<(i64, u32), Vec<f64>> = HashMap::new();
+    for (sid, victims) in &victims_by_sid {
+        let marks = vec!["?"; victims.len()].join(",");
+        let sql = format!(
+            "SELECT player,time FROM revivals
+             WHERE session_id=? AND time IS NOT NULL AND player IN ({marks}) ORDER BY time"
+        );
+        let mut vals: Vec<i64> = Vec::with_capacity(victims.len() + 1);
+        vals.push(*sid);
+        vals.extend(victims.iter().map(|v| *v as i64));
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(it) = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok((r.get::<_, i64>(0)? as u32, r.get::<_, f64>(1)?))
+            }) {
+                for (player, time) in it.flatten() {
+                    let list = revivals.entry((*sid, player)).or_default();
+                    // Одно возрождение видно нескольким потокам объединённой записи.
+                    if !list.iter().any(|x| (*x - time).abs() <= 2.5) {
+                        list.push(time);
+                    }
+                }
+            }
+        }
+    }
     let mut positions: HashMap<(i64, u32), Vec<(f64, f32, f32)>> = HashMap::new();
     for (sid, victims) in &victims_by_sid {
         let mut stmt = conn
@@ -689,8 +714,9 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
         } else {
             (None, None, None)
         };
-        // Возрождение видно по первому движению жертвы дальше 30 units от точки смерти.
-        let revived_at = match (x, z, positions.get(&(d.sid, d.victim))) {
+        // Возрождение: точная команда 29, иначе первое движение жертвы
+        // дальше 30 units от точки смерти.
+        let revived_by_pos = match (x, z, positions.get(&(d.sid, d.victim))) {
             (Some(dx), Some(dz), Some(list)) => {
                 let idx = list.partition_point(|(t, _, _)| *t <= d.time);
                 list[idx..]
@@ -700,6 +726,10 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             }
             _ => None,
         };
+        let revived_at = revivals
+            .get(&(d.sid, d.victim))
+            .and_then(|times| times.iter().copied().find(|t| *t >= d.time))
+            .or(revived_by_pos);
         let dead_seconds = revived_at.map(|t| (t - d.time).max(0.0));
         if let Some(base) = period_base(d.time) {
             periods.insert(base);
@@ -12332,10 +12362,16 @@ mod tests {
             [],
         )
         .unwrap();
+        // Точная команда возрождения важнее оценки по позициям (там было бы 12 с).
+        c.execute(
+            "INSERT INTO revivals(session_id,\"offset\",time,player,kind,stream) VALUES(1,0,1796577445.0,10,2,0)",
+            [],
+        )
+        .unwrap();
         let d = deaths(&db, &["/rec".to_string()], "").unwrap();
         assert_eq!(d.deaths.len(), 1);
-        assert_eq!(d.deaths[0].dead_seconds, Some(12.0));
-        assert_eq!(d.deaths[0].revived_at, Some(1796577452.0));
+        assert_eq!(d.deaths[0].dead_seconds, Some(5.0));
+        assert_eq!(d.deaths[0].revived_at, Some(1796577445.0));
         let asx = &d.deaths[0].assists;
         assert_eq!(asx.len(), 2, "{asx:?}");
         assert_eq!(asx[0].attacker, 30);
