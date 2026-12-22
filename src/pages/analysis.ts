@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, cancelDecodeJob, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
+import { captureStatus, chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, cancelDecodeJob, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
@@ -324,6 +324,8 @@ interface State {
   mapStructPos?: Record<string, [number, number]>;
   mapOnlyDeaths?: boolean;
   mapDeathKey?: string;
+  /** Таймер живого обновления карты во время записи. */
+  mapLiveTimer?: number;
   liveScope?: "all" | "one";
   liveViews?: ViewId[];
   mapStructures?: StructuresReport;
@@ -4881,6 +4883,35 @@ async function drawMap(
     insp.innerHTML = `<h3>Карта ГВГ</h3><div class="muted" style="font-size:12px">${esc(rec.name)}</div>`;
     return;
   }
+  // Живое обновление, пока идёт запись (как на Арене): перечитываем только
+  // данные карты, не сбрасывая фильтры, время и приближение.
+  if (s.mapLiveTimer) window.clearInterval(s.mapLiveTimer);
+  let liveWasRunning = false;
+  let liveBusy = false;
+  s.mapLiveTimer = window.setInterval(async () => {
+    if (!pane.isConnected) {
+      if (s.mapLiveTimer) window.clearInterval(s.mapLiveTimer);
+      s.mapLiveTimer = undefined;
+      return;
+    }
+    if (liveBusy) return;
+    liveBusy = true;
+    try {
+      const st = await captureStatus();
+      if (st.running || liveWasRunning) {
+        s.mapData =
+          picked.length > 1
+            ? await gvgMapMany(picked, period || undefined, date)
+            : await gvgMap(rec.path, period || undefined, date);
+        void s.redraw?.();
+      }
+      liveWasRunning = st.running;
+    } catch {
+      // Автообновление не должно мешать работе страницы.
+    } finally {
+      liveBusy = false;
+    }
+  }, 5000);
   const guildFilter = s.mapGuild ?? "all";
   const guildMatch = (guild: string): boolean => {
     const g = guild.trim().toLowerCase();
