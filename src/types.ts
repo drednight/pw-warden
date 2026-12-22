@@ -943,6 +943,10 @@ export interface GvgDeath {
   damage_total?: number;
   /** Ассистенты за 10 секунд до смерти, по убыванию урона. */
   assists?: DeathAssist[];
+  /** Первое движение после смерти (Unix): примерное возрождение. */
+  revived_at?: number | null;
+  /** Сколько секунд был мёртв, если возрождение видно. */
+  dead_seconds?: number | null;
 }
 
 export interface GvgDeathPlayer {
@@ -954,6 +958,8 @@ export interface GvgDeathPlayer {
   deaths: number;
   kills: number;
   assists: number;
+  /** Суммарное время мёртвым, секунды. */
+  dead_seconds?: number;
   kd: number;
 }
 
@@ -1104,6 +1110,8 @@ export interface GvgEffects {
   base: number;
   span: number;
   events: GvgEffectEvent[];
+  /** Времена смертей персонажа от начала (секунды): снимают эффекты. */
+  deaths?: number[];
   note: string;
 }
 

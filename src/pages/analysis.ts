@@ -2957,13 +2957,18 @@ function gvgEffectCardHtml(title: string, effects: GvgEffects, ownerKey: string)
   </div>`;
 }
 
-function renderGvgEffectStatus(card: HTMLElement, events: GvgEffectEvent[], t: number): void {
+function renderGvgEffectStatus(
+  card: HTMLElement,
+  events: GvgEffectEvent[],
+  t: number,
+  deaths: number[] = [],
+): void {
   const status = card.querySelector<HTMLElement>("[data-gvg-effect-status]");
   const log = card.querySelector<HTMLElement>("[data-gvg-effect-log]");
   const clock = card.querySelector<HTMLElement>("[data-gvg-effect-clock]");
   if (clock) clock.textContent = gvgClock(t);
   const upTo = events.filter((e) => e.t <= t + 0.001);
-  const active = activeEffectsAt(events, t);
+  const active = activeEffectsAt(events, t, deaths);
   if (status) {
     const buffs = active.filter((x) => x.e.kind === "бафф" || x.e.kind === "спасение");
     const debuffs = active.filter((x) => x.e.kind === "дебафф" || x.e.kind === "контроль");
@@ -3000,7 +3005,8 @@ function bindGvgEffectCards(root: HTMLElement, data: Record<string, GvgEffects |
     const effects = data[key];
     const slider = card.querySelector<HTMLInputElement>("[data-gvg-effect-slider]");
     if (!effects || !slider) return;
-    const apply = () => renderGvgEffectStatus(card, effects.events ?? [], Number(slider.value) || 0);
+    const apply = () =>
+      renderGvgEffectStatus(card, effects.events ?? [], Number(slider.value) || 0, effects.deaths ?? []);
     slider.oninput = apply;
     apply();
   });
@@ -4335,6 +4341,9 @@ async function drawGvgDeaths(
   );
   const victims = new Set(rows.map((x) => x.victim)).size;
   const killers = new Set(rows.filter((x) => x.killer && x.killer_nick !== "моб/не игрок").map((x) => x.killer)).size;
+  // Суммарное время мёртвыми по возрождениям (когда видно первое движение после смерти).
+  const deadTotal = rows.reduce((n, x) => n + (x.dead_seconds ?? 0), 0);
+  const deadText = `${Math.floor(deadTotal / 60)} мин ${Math.round(deadTotal % 60)} с`;
   const opt = (vals: string[], cur: string, allLabel: string) =>
     `<option value="">${allLabel}</option>` +
     vals.map((v) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(v)}</option>`).join("");
@@ -4379,6 +4388,7 @@ async function drawGvgDeaths(
              <div class="tile w"><div class="k">Смертей</div><div class="v">${rows.length}</div><div class="s">${esc(period || "всё ГВГ")}</div></div>
              <div class="tile"><div class="k">Погибло игроков</div><div class="v">${victims}</div><div class="s">уникальных жертв</div></div>
              <div class="tile"><div class="k">Убийц</div><div class="v">${killers}</div><div class="s">без мобов/NPC</div></div>
+             <div class="tile"><div class="k">Мёртвыми</div><div class="v">${esc(deadText)}</div><div class="s">по возрождениям</div></div>
              <div class="tile"><div class="k">Первый / последний</div><div class="v" style="font-size:15px">${esc(rows[0]?.time_text ?? "—")} – ${esc(rows[rows.length - 1]?.time_text ?? "—")}</div><div class="s">по МСК</div></div>
            </div>
            ${gvgDeathsTablesHtml(d)}
@@ -6389,6 +6399,7 @@ function deathInfoHtml(d: GvgDeath | undefined): string {
     <div class="hd"><span class="t">☠ ${esc(d.victim_nick || `#${d.victim}`)}${d.victim_clan ? ` · ${esc(d.victim_clan)}` : ""}</span><span class="right"><span class="chip">${esc(d.time_text)}</span><button class="btn sm" id="map-death-close" title="Скрыть окно">×</button></span></div>
     <div class="bd" style="font-size:12px">
       <div style="margin-bottom:6px">Убил: <b>${esc(d.killer_nick || "неизвестно")}</b>${d.killer_class ? ` <span class="muted">(${esc(d.killer_class)})</span>` : ""}${d.killer_clan ? ` · ${esc(d.killer_clan)}` : ""}</div>
+      ${d.dead_seconds != null ? `<div style="margin-bottom:6px">Был мёртв: <b>${d.dead_seconds.toFixed(1)} с</b>${d.revived_at ? ` · возродился ${new Date((d.revived_at + 3 * 3600) * 1000).toISOString().slice(11, 19)} МСК` : ""}</div>` : ""}
       ${(d.assists ?? []).length ? `<div style="margin-bottom:6px">Ассисты: ${(d.assists ?? []).map((a) => `<b>${esc(a.nick)}</b>${a.class ? ` <span class="muted">(${esc(a.class)})</span>` : ""} <span class="muted">${num(a.damage)} · ${a.last.toFixed(1)} с до</span>`).join(", ")}</div>` : ""}
       <div class="muted" style="font-size:11px;margin-bottom:4px">Урон по жертве за 30 секунд до смерти:</div>
       ${rows || `<div class="muted" style="font-size:12px">Ударов по жертве за 30 с до смерти в записи нет.</div>`}

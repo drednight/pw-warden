@@ -378,6 +378,10 @@ pub struct GvgDeath {
     /// Ассистенты: урон по жертве за окно ASSIST_WINDOW до смерти,
     /// кроме убийцы и самой жертвы, по убыванию урона.
     pub assists: Vec<DeathAssist>,
+    /// Первое движение жертвы после смерти (Unix): примерное возрождение.
+    pub revived_at: Option<f64>,
+    /// Сколько секунд жертва была мёртвой, если возрождение видно.
+    pub dead_seconds: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -390,6 +394,8 @@ pub struct GvgDeathPlayer {
     pub deaths: usize,
     pub kills: usize,
     pub assists: usize,
+    /// Суммарное время мёртвым по смертям с известным возрождением, секунды.
+    pub dead_seconds: f64,
     pub kd: f64,
 }
 
@@ -683,6 +689,18 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
         } else {
             (None, None, None)
         };
+        // Возрождение видно по первому движению жертвы дальше 30 units от точки смерти.
+        let revived_at = match (x, z, positions.get(&(d.sid, d.victim))) {
+            (Some(dx), Some(dz), Some(list)) => {
+                let idx = list.partition_point(|(t, _, _)| *t <= d.time);
+                list[idx..]
+                    .iter()
+                    .find(|(_, px, pz)| ((px - dx).powi(2) + (pz - dz).powi(2)).sqrt() > 30.0)
+                    .map(|(t, _, _)| *t)
+            }
+            _ => None,
+        };
+        let dead_seconds = revived_at.map(|t| (t - d.time).max(0.0));
         if let Some(base) = period_base(d.time) {
             periods.insert(base);
         }
@@ -706,6 +724,7 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             ..Default::default()
         });
         vp.deaths += 1;
+        vp.dead_seconds += dead_seconds.unwrap_or(0.0);
         if !is_nonplayer(d.killer) && d.killer != 0 {
             let kp = players.entry(d.killer).or_insert_with(|| GvgDeathPlayer {
                 id: d.killer,
@@ -833,6 +852,8 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
             damage,
             damage_total,
             assists: assists.clone(),
+            revived_at,
+            dead_seconds,
         });
         for a in &assists {
             let ap = players.entry(a.attacker).or_insert_with(|| GvgDeathPlayer {
@@ -9517,6 +9538,8 @@ pub struct GvgEffects {
     /// Максимальное время событий от начала, секунды.
     pub span: f64,
     pub events: Vec<GvgEffectEvent>,
+    /// Времена смертей персонажа от начала (секунды): снимают наложенные эффекты.
+    pub deaths: Vec<f64>,
     pub note: String,
 }
 
@@ -9600,6 +9623,7 @@ pub fn effects(
         base: 0.0,
         span: 0.0,
         events: Vec::new(),
+        deaths: Vec::new(),
         note: "События эффектов — из команды 139 (применение эффекта на цель). Активного списка статусов сервер не присылает; длительность взята из описания навыка, при неизвестной длительности эффект остаётся в последнем состоянии. Очищение/рассеивание/лечение показаны событиями и не считаются длящимися баффами.".into(),
     };
     let rows = resolve_gvg_sessions(db, sessions)?;
@@ -9641,6 +9665,29 @@ pub fn effects(
         base = 0.0;
     }
     out.base = base;
+    // Смерти персонажа обрывают наложенные эффекты (таймлайн в интерфейсе).
+    let conn = db.connection();
+    let mut death_times: Vec<f64> = Vec::new();
+    for row in &rows {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT time FROM deaths WHERE session_id=?1 AND victim=?2 AND time IS NOT NULL",
+        ) {
+            if let Ok(it) = stmt.query_map(params![row.sid, id as i64], |r| r.get::<_, f64>(0)) {
+                for time in it.flatten() {
+                    if !in_period(time, period) {
+                        continue;
+                    }
+                    let t = (time - base).max(0.0);
+                    // Одна смерть видна нескольким потокам объединённой записи.
+                    if !death_times.iter().any(|x| (x - t).abs() <= 2.5) {
+                        death_times.push(t);
+                    }
+                }
+            }
+        }
+    }
+    death_times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out.deaths = death_times;
     for e in merged {
         let Some(time) = e.time else { continue };
         if !in_period(time, period) {
@@ -12277,8 +12324,18 @@ mod tests {
             [],
         )
         .unwrap();
+        // Жертва стояла в точке смерти, а через 12 с оказалась далеко: возрождение.
+        c.execute(
+            "INSERT INTO positions(session_id,character_id,x,y,z,time,packet_offset,stream) VALUES
+             (1,10,0,0,0,1796577438,0,0),
+             (1,10,120,0,0,1796577452,0,0)",
+            [],
+        )
+        .unwrap();
         let d = deaths(&db, &["/rec".to_string()], "").unwrap();
         assert_eq!(d.deaths.len(), 1);
+        assert_eq!(d.deaths[0].dead_seconds, Some(12.0));
+        assert_eq!(d.deaths[0].revived_at, Some(1796577452.0));
         let asx = &d.deaths[0].assists;
         assert_eq!(asx.len(), 2, "{asx:?}");
         assert_eq!(asx[0].attacker, 30);

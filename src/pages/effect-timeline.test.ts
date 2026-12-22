@@ -39,4 +39,12 @@ describe("effect-timeline: активные статусы", () => {
   it("неизвестная длительность держится до конца", () => {
     expect(activeEffectsAt([ev(10, "дебафф", 1)], 5000)).toHaveLength(1);
   });
+
+  it("смерть снимает все эффекты, наложенные до неё", () => {
+    const events = [ev(10, "бафф", 1, 100), ev(20, "дебафф", 2, 100), ev(40, "бафф", 3, 100)];
+    // Смерть в 30 с: эффекты 1 и 2 сняты, 3 наложен позже и остался.
+    expect(activeEffectsAt(events, 50, [30]).map((x) => x.e.skill).sort()).toEqual([3]);
+    // До смерти оба ещё висят.
+    expect(activeEffectsAt(events, 25, [30]).map((x) => x.e.skill).sort()).toEqual([1, 2]);
+  });
 });
