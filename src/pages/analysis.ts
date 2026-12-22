@@ -3873,6 +3873,19 @@ async function drawStructures(
     <div style="margin-top:4px;max-height:160px;overflow:auto">
       ${lossRows(r, clan)}
     </div>`;
+  const attacks = r.attacks ?? [];
+  const attackTotal = attacks.reduce((n, a) => n + a.hits, 0);
+  // Время по МСК, как в остальных отчётах.
+  const stClock = (t: number) => new Date((t + 3 * 3600) * 1000).toISOString().slice(11, 19);
+  const attackHtml = attacks.length
+    ? `<table class="gvg-table"><thead><tr><th>Атакующий</th><th>Клан</th><th>Строение</th><th>Ударов</th><th>Первый</th><th>Последний</th></tr></thead><tbody>${attacks
+        .slice(0, 300)
+        .map(
+          (a) =>
+            `<tr><td>${esc(a.nick) || "id " + a.attacker}</td><td>${esc(a.guild || "—")}</td><td class="num">0x${(a.structure >>> 0).toString(16)}</td><td class="num">${a.hits}</td><td class="num">${stClock(a.first)}</td><td class="num">${stClock(a.last)}</td></tr>`,
+        )
+        .join("")}</tbody></table>`
+    : `<div class="muted" style="font-size:12px">Ударов по строениям в записи нет.</div>`;
   insp.innerHTML = `
     <h3>Строения ГВГ</h3>
     <div class="kv">
@@ -3881,6 +3894,7 @@ async function drawStructures(
       <span class="k">Игроков в машинах</span><span class="v">${r.machine_totals.length}</span>
       <span class="k">Машин уничтожено</span><span class="v">${r.losses.reduce((n, l) => n + l.count, 0)}</span>
       <span class="k">Использований чертежа</span><span class="v">${r.controls.length}</span>
+      <span class="k">Ударов по строениям</span><span class="v">${attackTotal}</span>
     </div>
     <div style="margin-top:10px">
       ${r.series
@@ -3894,6 +3908,10 @@ async function drawStructures(
                   </div>`;
         })
         .join("")}
+    </div>
+    <div style="margin-top:14px;font-size:12px;color:var(--muted)">Удары по строениям:</div>
+    <div style="margin-top:4px;max-height:240px;overflow:auto">
+      ${attackHtml}
     </div>
     <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(r.note)}</div>`;
   const canvas = pane.querySelector<HTMLCanvasElement>("#st-chart")!;

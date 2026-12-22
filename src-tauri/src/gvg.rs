@@ -1766,6 +1766,18 @@ pub struct MachineTotal {
     pub kind: String,
 }
 
+/// Удары по строениям: кто, сколько раз и когда.
+#[derive(Clone, Debug, Serialize)]
+pub struct StructureAttackView {
+    pub attacker: u32,
+    pub nick: String,
+    pub guild: String,
+    pub structure: u32,
+    pub hits: u32,
+    pub first: f64,
+    pub last: f64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StructuresReport {
     pub series: Vec<StructureSeries>,
@@ -1781,6 +1793,8 @@ pub struct StructuresReport {
     pub intervals: Vec<MapInterval>,
     /// Итоги владения машинами по игрокам.
     pub machine_totals: Vec<MachineTotal>,
+    /// Удары по строениям (маркер 22 0b 0a f4), сгруппированные по атакующему и строению.
+    pub attacks: Vec<StructureAttackView>,
     pub note: String,
 }
 
@@ -1888,6 +1902,57 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         .collect::<Vec<_>>();
 
     let (chars, _guilds_map, clan_map) = load_session_identity(db, sid);
+    // Удары по строениям: агрегируем по «атакующий + строение».
+    let mut attacks: Vec<StructureAttackView> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT attacker,structure,time FROM structure_attacks
+                 WHERE session_id=?1 AND time IS NOT NULL ORDER BY time",
+            )
+            .map_err(|e| e.to_string())?;
+        let it = stmt
+            .query_map(params![sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u32,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (attacker, structure, time) in it.flatten() {
+            if attacker == 0
+                || attacker == u32::MAX
+                || is_nonplayer(attacker)
+                || !in_period(time, period)
+            {
+                continue;
+            }
+            if let Some(e) = attacks
+                .iter_mut()
+                .find(|e| e.attacker == attacker && e.structure == structure)
+            {
+                e.hits += 1;
+                e.first = e.first.min(time);
+                e.last = e.last.max(time);
+                continue;
+            }
+            let nick = chars
+                .get(&attacker)
+                .map(|(n, _, _)| n.clone())
+                .unwrap_or_else(|| format!("id {attacker}"));
+            attacks.push(StructureAttackView {
+                attacker,
+                nick,
+                guild: clan_map.get(&attacker).cloned().unwrap_or_default(),
+                structure,
+                hits: 1,
+                first: time,
+                last: time,
+            });
+        }
+    }
+    attacks.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.nick.cmp(&b.nick)));
     let mut dragon_ids: HashSet<u32> = HashSet::new();
     {
         let mut stmt = conn
@@ -2219,7 +2284,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         note: if series.is_empty() {
             "в записи нет обновлений HP строений".to_string()
         } else {
-            "HP строений по 0x195xx; машины — по маркеру 22 0b 0a f4 00. Удары машин по строениям в отчёт не входят."
+            "HP строений по 0x195xx; машины и удары по строениям — по маркеру 22 0b 0a f4 00."
                 .to_string()
         },
         series,
@@ -2231,6 +2296,7 @@ pub fn structures(db: &Db, session_path: &str, period: &str) -> Result<Structure
         periods,
         intervals,
         machine_totals,
+        attacks,
     })
 }
 
@@ -2497,6 +2563,7 @@ pub fn structures_many(
             periods: Vec::new(),
             intervals: Vec::new(),
             machine_totals: Vec::new(),
+            attacks: Vec::new(),
             note: "в выбранных записях нет данных по строениям".into(),
         });
     }
@@ -2507,6 +2574,7 @@ pub fn structures_many(
     let mut machine_spans: Vec<MachineOwner> = Vec::new();
     let mut controls: Vec<MachineControlView> = Vec::new();
     let mut losses: BTreeMap<String, MachineLoss> = BTreeMap::new();
+    let mut attacks: Vec<StructureAttackView> = Vec::new();
     for r in reports {
         periods.extend(r.periods);
         for s in r.series {
@@ -2560,6 +2628,19 @@ pub fn structures_many(
             let e = losses.entry(key).or_insert(l.clone());
             e.count = e.count.max(l.count);
         }
+        for a in r.attacks {
+            if let Some(e) = attacks
+                .iter_mut()
+                .find(|e| e.attacker == a.attacker && e.structure == a.structure)
+            {
+                // Одни и те же удары из разных записей не складываем.
+                e.hits = e.hits.max(a.hits);
+                e.first = e.first.min(a.first);
+                e.last = e.last.max(a.last);
+            } else {
+                attacks.push(a);
+            }
+        }
     }
     let series = series
         .into_iter()
@@ -2599,6 +2680,7 @@ pub fn structures_many(
         periods: periods.into_iter().collect(),
         intervals: intervals.into_values().collect(),
         machine_totals,
+        attacks,
         note: format!("объединено записей: {}", sessions.len()),
     })
 }

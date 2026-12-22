@@ -900,7 +900,19 @@ export interface StructuresReport {
   periods: string[];
   intervals: GvgMapInterval[];
   machine_totals: MachineTotal[];
+  /** Удары по строениям, сгруппированные по атакующему и строению. */
+  attacks?: StructureAttackView[];
   note: string;
+}
+
+export interface StructureAttackView {
+  attacker: number;
+  nick: string;
+  guild: string;
+  structure: number;
+  hits: number;
+  first: number;
+  last: number;
 }
 
 export interface DeathDamage {
