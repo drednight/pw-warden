@@ -11,6 +11,7 @@ import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
 import { skillIconHtml } from "../skill-icons";
 import { stateIconsHtml } from "../state-icons";
+import { activeEffectsAt } from "./effect-timeline";
 import { skillKindTag } from "./arena-logic";
 import { eventHeading } from "./gvg-chronicle-core";
 import { groupRecordingsByDay } from "./rec-groups";
@@ -2948,18 +2949,10 @@ function renderGvgEffectStatus(card: HTMLElement, events: GvgEffectEvent[], t: n
   const clock = card.querySelector<HTMLElement>("[data-gvg-effect-clock]");
   if (clock) clock.textContent = gvgClock(t);
   const upTo = events.filter((e) => e.t <= t + 0.001);
-  const persistentKinds = new Set(["бафф", "дебафф", "контроль", "спасение"]);
-  const active = new Map<string, { e: GvgEffectEvent; since: number }>();
-  for (const e of upTo) {
-    if (!persistentKinds.has(e.kind)) continue;
-    if (e.duration > 0 && t > e.t + e.duration) continue;
-    const key = `${e.source_nick}\u0001${e.skill}`;
-    const prev = active.get(key);
-    if (!prev || e.t >= prev.since) active.set(key, { e, since: e.t });
-  }
+  const active = activeEffectsAt(events, t);
   if (status) {
-    const buffs = [...active.values()].filter((x) => x.e.kind === "бафф" || x.e.kind === "спасение");
-    const debuffs = [...active.values()].filter((x) => x.e.kind === "дебафф" || x.e.kind === "контроль");
+    const buffs = active.filter((x) => x.e.kind === "бафф" || x.e.kind === "спасение");
+    const debuffs = active.filter((x) => x.e.kind === "дебафф" || x.e.kind === "контроль");
     const line = (x: { e: GvgEffectEvent; since: number }) => {
       const until = x.e.duration > 0 ? ` · до ${gvgClock(x.since + x.e.duration)}` : " · до конца (длительность неизвестна)";
       return `<div class="effect-line"><span class="skill-tag">${esc(x.e.kind)}</span> ${stateIconsHtml(x.e.skill) || skillIconHtml(x.e.skill)}<b>${esc(x.e.name)}</b> <span class="muted">${x.e.source_nick ? `от ${esc(x.e.source_nick)} · ` : ""}${gvgClock(x.since)}${until}</span></div>`;
@@ -2967,7 +2960,7 @@ function renderGvgEffectStatus(card: HTMLElement, events: GvgEffectEvent[], t: n
     const list = (items: { e: GvgEffectEvent; since: number }[]) =>
       items.slice().sort((a, b) => b.since - a.since).slice(0, 60).map(line).join("") +
       (items.length > 60 ? `<div class="muted">… ещё ${items.length - 60}</div>` : "");
-    status.innerHTML = active.size
+    status.innerHTML = active.length
       ? `<div class="effect-group"><div class="effect-group-title">Баффы / спасение · ${buffs.length}</div>${list(buffs) || `<div class="muted">нет</div>`}</div>
          <div class="effect-group"><div class="effect-group-title">Дебаффы / контроль · ${debuffs.length}</div>${list(debuffs) || `<div class="muted">нет</div>`}</div>`
       : `<div class="muted">На это время активных бафов/дебафов нет.</div>`;
