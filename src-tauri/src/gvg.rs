@@ -1178,6 +1178,35 @@ fn dragon_intervals(db: &Db, sid: i64, period: &str) -> Vec<MapInterval> {
     out
 }
 
+/// Один ли это объект машины под двумя WID: пересекаются по времени
+/// и стоят почти в одной точке (медиана ближайших точек < 40).
+fn same_machine_track(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    if b[0][0] > a[a.len() - 1][0] + 30.0 || a[0][0] > b[b.len() - 1][0] + 30.0 {
+        return false;
+    }
+    let mut dists: Vec<f64> = Vec::new();
+    for p in b.iter().take(80) {
+        let idx = a.partition_point(|q| q[0] <= p[0]);
+        let mut best = f64::INFINITY;
+        for k in [idx.saturating_sub(1), idx.min(a.len() - 1)] {
+            if (a[k][0] - p[0]).abs() <= 3.0 {
+                best = best.min(((a[k][1] - p[1]).powi(2) + (a[k][2] - p[2]).powi(2)).sqrt());
+            }
+        }
+        if best.is_finite() {
+            dists.push(best);
+        }
+    }
+    if dists.len() < 3 {
+        return false;
+    }
+    dists.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    dists[dists.len() / 2] < 40.0
+}
+
 pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> {
     let conn = db.connection();
     let sid: i64 = conn
@@ -1257,8 +1286,13 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
             }
         }
     }
-    let machine_label = |machine: u32| -> (String, String, u32) {
-        machine_votes
+    // Обычная функция, а не замыкание: ниже `machine_votes` ещё сливается
+    // при склейке машин-двойников, и замыкание держало бы заимствование.
+    fn machine_label(
+        votes: &HashMap<u32, HashMap<u32, (String, String, usize)>>,
+        machine: u32,
+    ) -> (String, String, u32) {
+        votes
             .get(&machine)
             .and_then(|v| v.iter().max_by_key(|(_, x)| x.2))
             .map(|(player, x)| {
@@ -1270,7 +1304,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
                 (nick, x.1.clone(), *player)
             })
             .unwrap_or_else(|| (format!("машина {machine:#x}"), String::new(), 0))
-    };
+    }
     let mut machine_pts: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
     let (aliases, class_fallback, _guild_fallback) = load_identity_fallbacks(db);
     // Драконы определяют место боя: их позиции и позиции машин есть только
@@ -1428,6 +1462,75 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
         pts.retain(in_view);
     }
     machine_pts.retain(|_, pts| !pts.is_empty());
+    // Один и тот же объект машины иногда приходит под двумя WID (например,
+    // корпус и башня танка). Склеиваем такие ID, иначе машина и её водитель
+    // задваиваются на карте.
+    {
+        let ids: Vec<u32> = machine_pts.keys().copied().collect();
+        let mut parent: HashMap<u32, u32> = ids.iter().map(|id| (*id, *id)).collect();
+        fn root(parent: &mut HashMap<u32, u32>, id: u32) -> u32 {
+            let p = parent[&id];
+            if p == id {
+                return id;
+            }
+            let r = root(parent, p);
+            parent.insert(id, r);
+            r
+        }
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let (a, b) = (ids[i], ids[j]);
+                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                if ra == rb || !same_machine_track(&machine_pts[&ra], &machine_pts[&rb]) {
+                    continue;
+                }
+                // Оставляем ID с большим числом точек.
+                let (keep, drop) = if machine_pts[&ra].len() >= machine_pts[&rb].len() {
+                    (ra, rb)
+                } else {
+                    (rb, ra)
+                };
+                parent.insert(drop, keep);
+            }
+        }
+        let pairs: Vec<(u32, u32)> = ids
+            .iter()
+            .filter_map(|id| {
+                let r = root(&mut parent, *id);
+                (r != *id).then_some((*id, r))
+            })
+            .collect();
+        for (drop, keep) in pairs {
+            if let Some(mut pts) = machine_pts.remove(&drop) {
+                let dst = machine_pts.get_mut(&keep).unwrap();
+                dst.append(&mut pts);
+                dst.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+                dst.dedup_by(|a, b| {
+                    (a[0] - b[0]).abs() <= 1.0
+                        && ((a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt() <= 40.0
+                });
+            }
+            if let Some(mut hp) = machine_hp_series.remove(&drop) {
+                let dst = machine_hp_series.entry(keep).or_default();
+                dst.append(&mut hp);
+                dst.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+                dst.dedup_by(|a, b| (a[0] - b[0]).abs() <= 1.0 && a[1] == b[1]);
+            }
+            if let Some(mut binds) = machine_bind_series.remove(&drop) {
+                let dst = machine_bind_series.entry(keep).or_default();
+                dst.append(&mut binds);
+                dst.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                dst.dedup_by(|a, b| (a.0 - b.0).abs() <= 1.0 && a.1 == b.1);
+            }
+            if let Some(votes) = machine_votes.remove(&drop) {
+                let dst = machine_votes.entry(keep).or_default();
+                for (player, v) in votes {
+                    let e = dst.entry(player).or_insert(v.clone());
+                    e.2 += v.2;
+                }
+            }
+        }
+    }
     // Свои треки наблюдателей тоже только в зоне ГВГ.
     for pts in stream_pts.values_mut() {
         pts.retain(in_view);
@@ -1566,7 +1669,7 @@ pub fn map(db: &Db, session_path: &str, period: &str) -> Result<GvgMap, String> 
     let machines = machine_pts
         .into_iter()
         .map(|(id, pts)| {
-            let (nick, guild, owner) = machine_label(id);
+            let (nick, guild, owner) = machine_label(&machine_votes, id);
             MapTrack {
                 id,
                 nick,
@@ -12466,6 +12569,38 @@ mod tests {
         assert_eq!((p30.assists, p30.kills, p30.deaths), (1, 0, 0));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_machine_track_detects_wid_duplicates() {
+        let a = [
+            [100.0, 0.0, 0.0],
+            [110.0, 10.0, 10.0],
+            [120.0, 20.0, 20.0],
+            [130.0, 30.0, 30.0],
+        ];
+        // Тот же объект под другим WID: чуть другие времена и точки рядом.
+        let b = [
+            [101.0, 2.0, 1.0],
+            [111.0, 12.0, 11.0],
+            [121.0, 22.0, 21.0],
+            [131.0, 32.0, 31.0],
+        ];
+        assert!(same_machine_track(&a, &b));
+        // Далеко по карте.
+        let far = [
+            [101.0, 900.0, 900.0],
+            [111.0, 910.0, 910.0],
+            [121.0, 920.0, 920.0],
+        ];
+        assert!(!same_machine_track(&a, &far));
+        // Другое время.
+        let later = [
+            [500.0, 0.0, 0.0],
+            [510.0, 1.0, 1.0],
+            [520.0, 2.0, 2.0],
+        ];
+        assert!(!same_machine_track(&a, &later));
     }
 
 }

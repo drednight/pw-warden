@@ -132,6 +132,27 @@ describe("map-track: осадная машина", () => {
     // HP кончилось примерно на 40-й секунде: дальше машины нет.
     expect(machineStatus(m, 45).alive).toBe(false);
   });
+
+  it("не держит машину дольше 10 минут и сбрасывает отсчёт на новой машине", () => {
+    // Без HP: живёт ровно 10 минут от появления.
+    const noHp = machine([]);
+    expect(machineStatus(noHp, 60).alive).toBe(true);
+    expect(machineStatus(noHp, 603).alive).toBe(false);
+    // HP закончилось давно, но последняя точка высокая: кэп по 10 минутам.
+    const stale = machine([
+      [0, 7_500_000],
+      [10, 7_375_000],
+    ]);
+    expect(machineStatus(stale, 605).alive).toBe(false);
+    // Счётчик вырос заново: это уже новая машина, отсчёт с момента скачка.
+    const reused = machine([
+      [0, 7_500_000],
+      [300, 3_750_000],
+      [400, 7_500_000],
+      [410, 7_375_000],
+    ]);
+    expect(machineStatus(reused, 500).alive).toBe(true);
+  });
 });
 
 describe("map-track: смерти", () => {

@@ -132,6 +132,10 @@ export interface MachineStatus {
   driver: number;
 }
 
+/** Отсчёт жизни осадной машины: 12 500 единиц счётчика в секунду, 10 минут. */
+export const MACHINE_LIFE_RATE = 12_500;
+export const MACHINE_LIFE_MAX = 600;
+
 /** Состояние осадной машины на выбранное время: HP, скорость увядания и водитель. */
 export function machineStatus(track: GvgMapTrack, cutoff: number): MachineStatus {
   let driver = 0;
@@ -145,13 +149,29 @@ export function machineStatus(track: GvgMapTrack, cutoff: number): MachineStatus
   }
   if (driver && cutoff - lastBind > 10) driver = 0;
   const hpPts = track.hp ?? [];
-  if (!hpPts.length) return { alive: true, rate: 12500, withering: false, driver };
+  // Жизнь машины не дольше 10 минут от появления; скачок счётчика вверх
+  // означает новую машину с тем же WID, и отсчёт начинается заново.
+  let lifeStart = Math.min(
+    track.points?.[0]?.[0] ?? Infinity,
+    hpPts[0]?.[0] ?? Infinity,
+    track.binds?.[0]?.[0] ?? Infinity,
+  );
+  let prevHp = 0;
+  for (const [t, v] of hpPts) {
+    if (t > cutoff) break;
+    if (v > prevHp + 100_000) lifeStart = t;
+    prevHp = v;
+  }
+  if (Number.isFinite(lifeStart) && cutoff > lifeStart + MACHINE_LIFE_MAX + 2) {
+    return { alive: false, rate: MACHINE_LIFE_RATE, withering: false, driver: 0 };
+  }
+  if (!hpPts.length) return { alive: true, rate: MACHINE_LIFE_RATE, withering: false, driver };
   let idx = -1;
   for (let i = 0; i < hpPts.length; i++) {
     if (hpPts[i][0] <= cutoff) idx = i;
     else break;
   }
-  if (idx < 0) return { alive: true, rate: 12500, withering: false, driver };
+  if (idx < 0) return { alive: true, rate: MACHINE_LIFE_RATE, withering: false, driver };
   let hp = hpPts[idx][1];
   let lo = idx;
   while (lo > 0 && hpPts[idx][0] - hpPts[lo - 1][0] <= 12) lo--;
@@ -161,19 +181,19 @@ export function machineStatus(track: GvgMapTrack, cutoff: number): MachineStatus
     const dh = hpPts[lo][1] - hpPts[idx][1];
     if (dt > 1 && dh > 0) rate = dh / dt;
   }
-  if (!(rate > 1000)) rate = 12500;
+  if (!(rate > 1000)) rate = MACHINE_LIFE_RATE;
   const last = hpPts[hpPts.length - 1];
   let alive = hp > 0;
   if (cutoff > last[0]) {
     let l = hpPts.length - 1;
     while (l > 0 && last[0] - hpPts[l - 1][0] <= 12) l--;
-    let endRate = 12500;
+    let endRate = MACHINE_LIFE_RATE;
     if (l < hpPts.length - 1) {
       const dt = last[0] - hpPts[l][0];
       const dh = hpPts[l][1] - last[1];
       if (dt > 1 && dh > 0) endRate = dh / dt;
     }
-    if (!(endRate > 1000)) endRate = 12500;
+    if (!(endRate > 1000)) endRate = MACHINE_LIFE_RATE;
     rate = endRate;
     hp = Math.max(0, last[1] - endRate * (cutoff - last[0]));
     alive = cutoff <= last[0] + Math.max(0, last[1]) / endRate + 1.5;

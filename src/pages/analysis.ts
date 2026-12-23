@@ -5,7 +5,7 @@ import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
 import { mountGrid } from "../components/grid";
 import { virtualizeTable } from "../components/vtable";
-import { deathStateAt, fmtRemain, isGap, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
+import { deathStateAt, fmtRemain, isGap, MACHINE_LIFE_MAX, MACHINE_LIFE_RATE, machineStatus, pointAt, prepareTrack, stillSeconds } from "./map-track";
 import type { MachineStatus } from "./map-track";
 import type { DeadState } from "./map-track";
 import { bytes, esc, mskTime, num, weekLabel, weekStartOf } from "../util";
@@ -6928,7 +6928,7 @@ function drawMapCanvas(
           if (pt <= cutoff) hp = v;
           else break;
         }
-        remain = fmtRemain(Math.min(600, Math.max(0, hp) / 12_500));
+        remain = fmtRemain(Math.min(MACHINE_LIFE_MAX, Math.max(0, hp) / MACHINE_LIFE_RATE));
       }
       const sideTag = t.guild === "Aura" ? "АТК" : t.guild === "Eternals" ? "ЗАЩ" : "?";
       const shownOwner = !!status.driver && ownerShown.has(status.driver);
@@ -7161,10 +7161,6 @@ function drawHpPanel(
   ctx.restore();
   return y + rows.length * lh + 8;
 }
-
-/// Счётчик жизни машины: 12 500 единиц в секунду, максимум 10 минут.
-const MACHINE_LIFE_RATE = 12_500;
-const MACHINE_LIFE_MAX = 600;
 
 /// Остаток жизни машины на момент `cutoff`, секунды (0..600).
 function machineLifeAt(t: GvgMapTrack, cutoff: number): number | undefined {
