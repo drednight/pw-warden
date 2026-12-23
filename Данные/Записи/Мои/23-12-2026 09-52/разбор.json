@@ -1,0 +1,34 @@
+{
+  "parser_version": "pw-warden-parse 1.14",
+  "tables": {},
+  "chat": 0,
+  "damage": 0,
+  "casts": 0,
+  "effects": 0,
+  "deaths": 0,
+  "positions": 0,
+  "structures": 0,
+  "structure_attacks": 0,
+  "structure_hp": 0,
+  "structure_targets": 0,
+  "machine_binds": 0,
+  "machine_controls": 0,
+  "s2c": {
+    "total": 9471,
+    "covered": 9409,
+    "lost": 62,
+    "known": 19,
+    "unknown": 9390,
+    "packets": 20
+  },
+  "c2s": {
+    "total": 0,
+    "covered": 0,
+    "lost": 0,
+    "known": 0,
+    "unknown": 0,
+    "packets": 0
+  },
+  "gaps": 14,
+  "error": ""
+}
