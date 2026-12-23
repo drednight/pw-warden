@@ -5235,6 +5235,7 @@ async function drawMap(
     <div class="muted" style="font-size:11px;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">${intervalLabels}</div>
     <div style="position:relative;background:#11141a;border:1px solid var(--border);border-radius:10px;overflow:hidden">
       <canvas id="gvg-map" width="1200" height="900" style="display:block;width:100%;height:auto"></canvas>
+      <div class="map-alert" id="map-alert" hidden></div>
       <div class="muted" style="position:absolute;left:10px;bottom:8px;font-size:11px;background:rgba(0,0,0,.45);padding:2px 6px;border-radius:6px">колесо — приблизить · перетащить — сдвинуть · двойной клик — сброс</div>
     </div>
     <div id="map-death-info" style="margin-top:8px">${deathInfoHtml(pickedDeath)}</div>
@@ -5366,7 +5367,33 @@ async function drawMap(
   };
   const hitboxes: { x: number; y: number; id: number; nick: string }[] = [];
   const deathHitboxes: { x: number; y: number; key: string }[] = [];
+  // Уведомление по ключевым таргетам: звёздный баннер, когда отмеченный
+  // игрок появляется в новом отрезке времени.
+  let alertTimer: number | undefined;
+  const showMapAlert = (text: string) => {
+    const el = pane.querySelector<HTMLElement>("#map-alert");
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = false;
+    if (alertTimer) window.clearTimeout(alertTimer);
+    alertTimer = window.setTimeout(() => {
+      el.hidden = true;
+    }, 4000);
+  };
+  const alertTargets = (from: number, to: number) => {
+    const watch = new Set((s.mapWatch ?? []).map((n) => n.toLowerCase()));
+    if (!watch.size) return;
+    const seen: string[] = [];
+    for (const t of m.tracks) {
+      if (!watch.has(t.nick.toLowerCase())) continue;
+      const p = t.points.find((q) => q[0] > from && q[0] <= to);
+      if (p) seen.push(`${t.nick} · ${gvgTime(p[0])}`);
+    }
+    if (seen.length) showMapAlert(`★ ${seen.join(" · ")}`);
+  };
+
   const drawAt = (v = s.mapTime ?? cutoff) => {
+    const prev = s.mapTime;
     s.mapTime = v;
     timeInput.value = String(Math.floor(v));
     timeLabel.textContent = gvgTime(v);
@@ -5397,6 +5424,7 @@ async function drawMap(
       deathHideAt,
       hitboxes,
     });
+    if (prev != null && v > prev) alertTargets(prev, v);
   };
   const publishView = () => {
     (window as Window & { __PW_MAP_VIEW__?: unknown }).__PW_MAP_VIEW__ = {

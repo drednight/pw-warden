@@ -1124,3 +1124,9 @@ body.chr-modal-open { overflow: hidden; }
 }
 .drop-zone b { color: var(--text); font-size: 13px; }
 .drop-zone.over { border-color: var(--accent); background: rgba(122, 162, 247, .12); }
+.map-alert {
+  position: absolute; right: 10px; top: 10px; max-width: 60%;
+  background: rgba(10, 12, 16, .9); border: 1px solid rgba(255, 210, 74, .55);
+  color: #ffe9a8; border-radius: 8px; padding: 6px 10px; font-size: 12px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, .4);
+}
