@@ -1,5 +1,5 @@
 /** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы, урон и разбивка. */
-import { arenaPdf, arenaReport, captureStatus, saveTextFile } from "../api";
+import { arenaPdf, arenaReport, captureStatus, saveHtmlPdf, saveTextFile } from "../api";
 import type { CaptureStatus } from "../api";
 import type { ArenaDeath, ArenaEffectEvent, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaSummonDamage, ArenaObserverDamage, PageResult } from "../types";
 import { esc, mskTime, num } from "../util";
@@ -622,7 +622,9 @@ function selectedDamagePanel(m: ArenaMatch, idx: number): string {
     ? `<div class="muted arena-matrix-note">Для наблюдателя — детализация из команд 142/144; итоговый урон в верхней таблице из пакета 446 и может немного отличаться (часть автоатак в 142/144 не входит). Нажмите на строку цели/атакующего, чтобы раскрыть время ударов. Бафф/дебафф в таблицах поддержки определяется по стороне цели (союзник или сам — бафф, противник — дебафф), точный статус в трафике не расшифрован.</div>`
     : `<div class="muted arena-matrix-note">Нажмите на строку цели/атакующего, чтобы раскрыть время ударов. Бафф/дебафф в таблицах поддержки определяется по стороне цели (союзник или сам — бафф, противник — дебафф), точный статус в трафике не расшифрован.</div>`;
   return `<div class="arena-obs" data-arena-player="${idx}">
-    <div class="arena-obs-title">Урон выбранного персонажа: <b>${esc(p.name)}</b>${timeline}</div>
+    <div class="arena-obs-title">Урон выбранного персонажа: <b>${esc(p.name)}</b>${timeline}
+      <button class="btn sm no-share" data-arena-detail-pdf title="Выгрузить детализацию в PDF">⇩ PDF</button>
+    </div>
     <div class="arena-parts">
       ${damageTable(`${p.name} бил по целям`, out, "out")}
       ${damageTable(`По ${p.name} били`, inc, "in")}
@@ -642,6 +644,32 @@ function selectedDamagePanel(m: ArenaMatch, idx: number): string {
       : ""}
     ${effectTimelineHtml(m, idx)}
   </div>`;
+}
+
+/** PDF детализации выбранного игрока Арены. */
+function exportArenaPanelPdf(m: ArenaMatch, idx: number, panel: HTMLElement): Promise<string | null> {
+  const p = m.participants[idx];
+  const clone = panel.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll("[data-arena-detail-pdf]").forEach((x) => x.remove());
+  const title = `Арена · ${m.teams[0] || "Команда 1"} vs ${m.teams[1] || "Команда 2"}`;
+  const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)} · ${esc(p?.name ?? "")}</title>
+<style>
+  @page { size: A4; margin: 10mm; }
+  body { font-family: 'Segoe UI', Arial, sans-serif; color: #1b1b1b; font-size: 11px; }
+  h1 { font-size: 18px; margin: 0 0 2px; } .sub { color: #666; margin-bottom: 10px; }
+  .arena-obs-title { font-size: 13px; margin: 12px 0 6px; }
+  .arena-parts { margin-bottom: 8px; }
+  table { border-collapse: collapse; width: 100%; margin: 4px 0 10px; }
+  th, td { border: 1px solid #cfcfcf; padding: 3px 5px; text-align: left; }
+  th { background: #efefef; }
+  td.num, th.num { text-align: right; }
+  .muted { color: #777; }
+</style></head><body>
+<h1>${esc(title)}</h1>
+<div class="sub">${esc(p?.name ?? "")}${m.started_at ? ` · ${esc(mskTime(m.started_at))} МСК` : ""} · бой ${fmtClock(m.duration)}</div>
+${clone.innerHTML}
+</body></html>`;
+  return saveHtmlPdf(html, `Арена · ${p?.name ?? "игрок"}`);
 }
 
 function summonTotal(m: ArenaMatch, side: number): number {
@@ -1003,6 +1031,25 @@ function bindArenaClicks(container: HTMLElement, matches: ArenaMatch[]): void {
       tr.innerHTML = `<td colspan="4">${hitTableHtml(row?.events ?? [])}</td>`;
       pairTr.after(tr);
       pairTr.classList.add("arena-pair-open");
+      return;
+    }
+    const pdfBtn = target.closest<HTMLElement>("[data-arena-detail-pdf]");
+    if (pdfBtn) {
+      const panel = pdfBtn.closest<HTMLElement>("[data-arena-player]");
+      const card = pdfBtn.closest<HTMLElement>(".arena-match");
+      if (!panel || !card) return;
+      const pi = Number(card.dataset.arenaMatch);
+      const pidx = Number(panel.dataset.arenaPlayer);
+      const mm = matches[pi];
+      if (!mm) return;
+      pdfBtn.textContent = "…";
+      exportArenaPanelPdf(mm, pidx, panel)
+        .then((path) => {
+          pdfBtn.textContent = path ? "PDF ✓" : "PDF";
+        })
+        .catch(() => {
+          pdfBtn.textContent = "PDF";
+        });
       return;
     }
     const tr = target.closest<HTMLElement>("[data-arena-pick]");
