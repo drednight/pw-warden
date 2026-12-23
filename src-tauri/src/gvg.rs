@@ -10555,6 +10555,10 @@ pub struct GvgJournalRow {
     /// Секунды от начала записи.
     pub first: f64,
     pub last: f64,
+    /// Смещение пакета первого/последнего события и поток первого.
+    pub first_offset: i64,
+    pub last_offset: i64,
+    pub stream: i64,
     pub buckets: Vec<GvgJournalBucket>,
 }
 
@@ -10601,6 +10605,9 @@ struct JournalEvent {
     /// Секунды от начала записи.
     t: f64,
     amount: u64,
+    /// Смещение пакета в потоке и номер соединения (вкладка «Источник»).
+    offset: i64,
+    stream: i64,
 }
 
 struct JournalData {
@@ -10617,13 +10624,13 @@ impl JournalData {
     }
 }
 
-fn load_merged_deaths(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<(u32, u32, f64)>, String> {
+fn load_merged_deaths(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<(u32, u32, f64, i64, i64)>, String> {
     let conn = db.connection();
     let mut seen: HashMap<(u32, u32), Vec<f64>> = HashMap::new();
     let mut out = Vec::new();
     for row in rows {
         let mut stmt = conn
-            .prepare("SELECT killer,victim,time FROM deaths WHERE session_id=?1 AND time IS NOT NULL ORDER BY time")
+            .prepare("SELECT killer,victim,time,\"offset\",stream FROM deaths WHERE session_id=?1 AND time IS NOT NULL ORDER BY time")
             .map_err(|e| e.to_string())?;
         let it = stmt
             .query_map(params![row.sid], |r| {
@@ -10631,10 +10638,12 @@ fn load_merged_deaths(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<(u32, u32, 
                     r.get::<_, i64>(0)? as u32,
                     r.get::<_, i64>(1)? as u32,
                     r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4).unwrap_or(0),
                 ))
             })
             .map_err(|e| e.to_string())?;
-        for (killer, victim, t) in it.flatten() {
+        for (killer, victim, t, offset, stream) in it.flatten() {
             // BE_KILLED пишется без ID жертвы: в журнал без записей не идёт.
             if killer == 0 || victim == 0 {
                 continue;
@@ -10645,7 +10654,7 @@ fn load_merged_deaths(db: &Db, rows: &[GvgSessionRow]) -> Result<Vec<(u32, u32, 
                 continue;
             }
             times.push(t);
-            out.push((killer, victim, t));
+            out.push((killer, victim, t, offset, stream));
         }
     }
     Ok(out)
@@ -10696,6 +10705,8 @@ fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<Journal
             target: h.target,
             t: time - started,
             amount: h.damage,
+            offset: h.offset,
+            stream: h.stream,
         });
     }
     for h in merged_heals {
@@ -10710,6 +10721,8 @@ fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<Journal
             target: h.target,
             t: time - started,
             amount: h.amount,
+            offset: h.offset,
+            stream: h.stream,
         });
     }
     for e in merged_effects {
@@ -10740,9 +10753,11 @@ fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<Journal
             target: e.target,
             t: time - started,
             amount: 0,
+            offset: e.offset,
+            stream: e.stream,
         });
     }
-    for (killer, victim, time) in merged_deaths {
+    for (killer, victim, time, offset, stream) in merged_deaths {
         if !in_period(time, period)
             || !in_sides(killer)
             || !in_sides(victim)
@@ -10758,6 +10773,8 @@ fn collect_journal(db: &Db, sessions: &[String], period: &str) -> Result<Journal
             target: victim,
             t: time - started,
             amount: 0,
+            offset,
+            stream,
         });
     }
     Ok(JournalData {
@@ -10774,6 +10791,10 @@ struct JournalAgg {
     amount: u64,
     first: f64,
     last: f64,
+    /// Смещение пакета первого/последнего события и поток первого.
+    first_offset: i64,
+    last_offset: i64,
+    stream: i64,
     actors: HashSet<u32>,
     targets: HashSet<u32>,
     buckets: BTreeMap<i64, (u64, u64)>,
@@ -10783,12 +10804,22 @@ fn journal_add(agg: &mut HashMap<(u32, &'static str), JournalAgg>, e: &JournalEv
     let x = agg.entry((e.skill, e.kind)).or_insert_with(|| JournalAgg {
         first: e.t,
         last: e.t,
+        first_offset: e.offset,
+        last_offset: e.offset,
+        stream: e.stream,
         ..Default::default()
     });
     x.hits += 1;
     x.amount += e.amount;
-    x.first = x.first.min(e.t);
-    x.last = x.last.max(e.t);
+    if e.t < x.first {
+        x.first = e.t;
+        x.first_offset = e.offset;
+        x.stream = e.stream;
+    }
+    if e.t > x.last {
+        x.last = e.t;
+        x.last_offset = e.offset;
+    }
     x.actors.insert(e.actor);
     x.targets.insert(e.target);
     let b = (e.t / 30.0).floor() as i64;
@@ -10838,6 +10869,9 @@ pub fn journal_many(db: &Db, sessions: &[String], period: &str) -> Result<GvgJou
             amount: a.amount,
             first: a.first,
             last: a.last,
+            first_offset: a.first_offset,
+            last_offset: a.last_offset,
+            stream: a.stream,
             buckets: a
                 .buckets
                 .into_iter()

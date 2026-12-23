@@ -3558,8 +3558,10 @@ function journalSourceHtml(r: GvgJournalRow, sessions: string[], period: string)
     <span class="k">Таблица</span><span>${esc(table)}</span>
     <span class="k">Навык</span><span>${esc(r.skill_name)} <span class="muted">#${r.skill}</span></span>
     <span class="k">Время</span><span>${clockSec(r.first)} – ${clockSec(r.last)}</span>
+    <span class="k">Поток</span><span>${r.stream ?? "—"}</span>
+    <span class="k">Смещение пакета</span><span>${r.first_offset != null ? `${r.first_offset} – ${r.last_offset ?? r.first_offset}` : "—"}</span>
   </div>
-  <div class="muted" style="font-size:11px;margin-top:6px">Точные смещения пакетов хранятся в CSV записи и таблицах базы; здесь показан источник и сводка по строке.</div>`;
+  <div class="muted" style="font-size:11px;margin-top:6px">Смещение — позиция пакета в расшифрованном потоке записи (${r.stream != null ? `поток ${r.stream}` : "поток неизвестен"}); по нему можно найти место в s2c-файле.</div>`;
 }
 
 function journalPairsHtml(x: GvgJournalPairs): string {  if (!x.pairs.length) return `<div class="muted" style="font-size:12px">Пар нет.</div>`;

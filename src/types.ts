@@ -296,6 +296,10 @@ export interface GvgJournalRow {
   /** Секунды от начала записи. */
   first: number;
   last: number;
+  /** Смещение пакета первого/последнего события и поток первого. */
+  first_offset?: number;
+  last_offset?: number;
+  stream?: number;
   buckets: GvgJournalBucket[];
 }
 
