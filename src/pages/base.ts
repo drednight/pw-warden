@@ -1,7 +1,7 @@
 /** «База»: персонажи, гильдии и мой клан; карточка объекта с вкладками. */
 import { characters, deleteCharacter, deleteGuild, deleteHiddenEntity, guilds, hiddenEntities, myClan, playerLines, recordings, restoreEntity, saveCharacter, saveGuild, saveMyClan } from "../api";
 import { mountGrid } from "../components/grid";
-import type { Character, Guild, PageResult, TableData } from "../types";
+import type { Character, CharacterStats, Guild, PageResult, TableData } from "../types";
 import { esc, mskTime } from "../util";
 
 const CARD_TABS = ["Личность", "Снаряжение", "Предметы", "Чат", "Характеристики"] as const;
@@ -15,7 +15,7 @@ const CLASS_COLOR: Record<string, string> = {
 };
 
 interface State {
-  tab: "chars" | "guilds" | "mine" | "hidden";
+  tab: "chars" | "stats" | "guilds" | "mine" | "hidden";
   sel: number;
   card: number;
   focus: boolean;
@@ -28,6 +28,8 @@ export async function renderBase(): Promise<PageResult> {
   const icons = await loadGuildIcons();
   const classIcons = await loadJson<Record<string, string>>("/class_icons.json", {});
   const byId = new Map(chars.map((c) => [c.id, c]));
+  // Только персонажи, у которых открывали карточку с характеристиками (cmd 273).
+  const statsChars = chars.filter((c) => c.stats);
   const analyzed = recs.filter((r) => r.in_db && !r.excluded);
   const latest = (analyzed.length ? analyzed : recs)
     .slice()
@@ -37,7 +39,7 @@ export async function renderBase(): Promise<PageResult> {
   return {
     html: `
       <div class="title-row"><h1>База</h1><span class="sub">накопленные данные и происхождение значений · последняя запись разбора: ${esc(latestLabel)}${latest?.name && latestLabel !== latest.name ? ` · ${esc(latest.name)}` : ""}</span><span style="flex:1"></span><button data-focus title="Скрыть карточку">⇔ во всю ширину</button></div>
-      <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button><button data-btab="hidden">Скрытые</button></div>
+      <div class="tabs"><button data-btab="chars" class="on">Персонажи · ${chars.length}</button><button data-btab="stats">Характеристики · ${statsChars.length}</button><button data-btab="guilds">Гильдии · ${guildList.length}</button><button data-btab="mine">Мой клан</button><button data-btab="hidden">Скрытые</button></div>
       <div class="ws">
         <div class="pane" id="b-pane" style="flex:1;min-width:0"></div>
         <aside class="inspector" id="b-insp"></aside>
@@ -53,6 +55,16 @@ export async function renderBase(): Promise<PageResult> {
           if (!c) { el.innerHTML = ""; return; }
           if (state.card === 2 && !chats.has(c.id)) chats.set(c.id, await playerLines(c.nick));
           el.innerHTML = cardHtml(c, state.card, chats.get(c.id), classIcons, icons);
+        } else if (state.tab === "stats") {
+          const c = statsChars[state.sel];
+          if (!c) {
+            el.innerHTML = "";
+            return;
+          }
+          el.innerHTML = `<h3>Характеристики</h3>
+            <div class="insp-hd"><div><div class="nm">${esc(c.nick)}</div>
+              <div class="sub">${esc(c.cls || "класс неизвестен")}${c.guild ? ` · ${esc(c.guild)}` : ""} · ID ${c.id}</div></div></div>
+            ${statsPanelHtml(c.stats)}`;
         } else if (state.tab === "guilds") {
           const g = guildList[state.sel];
           el.innerHTML = g ? guildCard(g, icons, byId) : "";
@@ -131,6 +143,19 @@ export async function renderBase(): Promise<PageResult> {
                 state.sel = Math.max(0, Math.min(state.sel, chars.length - 1));
                 await draw();
               },
+            });
+        } else if (state.tab === "stats") {
+          pane.innerHTML = `<div data-gridbox="base-stats"></div>`;
+          mountGrid(pane, "base-stats",
+            ["Ник", "Класс", "Клан", "Уровень", "HP", "MP", "Пок. атаки", "Пок. защиты", "Крит %", "Физ. атака", "Маг. атака", "Физ. защита", "Меткость", "Уклонение", "Боевой дух", "Физ. пробивание", "Маг. пробивание", "Запись"],
+            statsChars.map((c) => {
+              const st = c.stats!;
+              const pair = (a: number, b: number) => (a === b ? String(a) : `${a}–${b}`);
+              return [c.nick, c.cls, c.guild, String(st.level), String(st.hp), String(st.mp), String(st.attack_level), String(st.defense_level), String(st.crit), pair(st.atk_min, st.atk_max), pair(st.matk_min, st.matk_max), String(st.phys_def), String(st.accuracy), String(st.dodge), String(st.combat_spirit), String(st.phys_pen), String(st.magic_pen), st.session.split("\\").slice(-2).join("\\")];
+            }),
+            {
+              selected: state.sel,
+              onSelect: (i) => { state.sel = i; void drawInspector(); },
             });
         } else if (state.tab === "guilds") {
           pane.innerHTML = `<div data-gridbox="base-guilds"></div>`;
@@ -282,6 +307,41 @@ function clanLine(c: Character, icons: Record<string, string[]>): string {
   return `${guildIcon(c.guild_id, icons)} ${esc(c.guild || "неизвестно")} <span class="muted">(${c.guild_id || "ID ?"})</span>`;
 }
 
+/** Блок характеристик из карточки игрока (cmd 273). */
+function statsPanelHtml(s: CharacterStats | undefined): string {
+  if (!s) {
+    return `<div class="empty" style="padding:18px"><b>Характеристик нет</b><span class="muted" style="font-size:12px">Карточка игрока (cmd 273) в записях не открывалась.</span></div>`;
+  }
+  const when = s.time
+    ? new Date((s.time + 3 * 3600) * 1000).toISOString().slice(0, 16).replace("T", " ")
+    : "—";
+  const rows: [string, string][] = [
+    ["Уровень", String(s.level)],
+    ["Здоровье", String(s.hp)],
+    ["Мана", String(s.mp)],
+    ["Показатель атаки", String(s.attack_level)],
+    ["Показатель защиты", String(s.defense_level)],
+    ["Шанс крита", `${s.crit}%`],
+    ["Физ. атака", `${s.atk_min}–${s.atk_max}`],
+    ["Маг. атака", `${s.matk_min}–${s.matk_max}`],
+    ["Физ. защита", String(s.phys_def)],
+    ["Защита: металл", String(s.def_metal)],
+    ["Защита: дерево", String(s.def_wood)],
+    ["Защита: вода", String(s.def_water)],
+    ["Защита: огонь", String(s.def_fire)],
+    ["Защита: земля", String(s.def_earth)],
+    ["Меткость", String(s.accuracy)],
+    ["Уклонение", String(s.dodge)],
+    ["Боевой дух", String(s.combat_spirit)],
+    ["Физ. пробивание", String(s.phys_pen)],
+    ["Маг. пробивание", String(s.magic_pen)],
+  ];
+  return `<div class="kv">
+      ${rows.map(([k, v]) => `<span class="k">${esc(k)}</span><span class="v">${esc(v)}</span>`).join("")}
+    </div>
+    <div class="muted" style="font-size:11px;margin-top:6px">Из карточки игрока (cmd 273) · ${esc(when)} МСК · ${esc(s.session)}</div>`;
+}
+
 function cardHtml(
   c: Character,
   tab: number,
@@ -339,40 +399,7 @@ function cardHtml(
     chat && chat.rows.length
       ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[7] ?? r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
       : `<div class="muted" style="font-size:12px">Реплик этого игрока в записях нет.</div>`,
-    (() => {
-      const s = c.stats;
-      if (!s) {
-        return `<div class="empty" style="padding:18px"><b>Характеристик нет</b><span class="muted" style="font-size:12px">Карточка игрока (cmd 273) в записях не открывалась.</span></div>`;
-      }
-      const when = s.time
-        ? new Date((s.time + 3 * 3600) * 1000).toISOString().slice(0, 16).replace("T", " ")
-        : "—";
-      const rows: [string, string][] = [
-        ["Уровень", String(s.level)],
-        ["Здоровье", String(s.hp)],
-        ["Мана", String(s.mp)],
-        ["Показатель атаки", String(s.attack_level)],
-        ["Показатель защиты", String(s.defense_level)],
-        ["Шанс крита", `${s.crit}%`],
-        ["Физ. атака", `${s.atk_min}–${s.atk_max}`],
-        ["Маг. атака", `${s.matk_min}–${s.matk_max}`],
-        ["Физ. защита", String(s.phys_def)],
-        ["Защита: металл", String(s.def_metal)],
-        ["Защита: дерево", String(s.def_wood)],
-        ["Защита: вода", String(s.def_water)],
-        ["Защита: огонь", String(s.def_fire)],
-        ["Защита: земля", String(s.def_earth)],
-        ["Меткость", String(s.accuracy)],
-        ["Уклонение", String(s.dodge)],
-        ["Боевой дух", String(s.combat_spirit)],
-        ["Физ. пробивание", String(s.phys_pen)],
-        ["Маг. пробивание", String(s.magic_pen)],
-      ];
-      return `<div class="kv">
-          ${rows.map(([k, v]) => `<span class="k">${esc(k)}</span><span class="v">${esc(v)}</span>`).join("")}
-        </div>
-        <div class="muted" style="font-size:11px;margin-top:6px">Из карточки игрока (cmd 273) · ${esc(when)} МСК · ${esc(s.session)}</div>`;
-    })(),
+    statsPanelHtml(c.stats),
   ];
   return `
     <h3>Карточка персонажа</h3>
