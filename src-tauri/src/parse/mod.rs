@@ -5,6 +5,7 @@
 
 pub mod casts;
 pub mod chat;
+pub mod containers;
 pub mod damage;
 pub mod deaths;
 pub mod effects;
@@ -25,7 +26,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.18";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.19";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -722,6 +723,8 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let self_stats = self_stats::extract(&s2c, &s2c_packets);
     let target_stats = self_stats::extract_targets(&s2c, &s2c_packets);
     let mut tables = tables::extract(&s2c_packets, &s2c);
+    // Инвентарь, экипировка, банк, склад ресурсов и карты из команды 43.
+    tables.extend(containers::tables(&s2c, &s2c_packets));
     // Характеристики: своя карточка (cmd 50) и карточки других игроков (cmd 273).
     // Это обычные таблицы записи: видны в «Разборах → Таблицы» и объединяются
     // между записями, в базу персонажей не импортируются.

@@ -401,6 +401,7 @@ pub(super) fn run(
     std::fs::create_dir_all(&tables_dir).map_err(|e| e.to_string())?;
     super::clear_old_tables(&tables_dir);
     let mut fresh_tables = tables::extract(s2c_packets, s2c);
+    fresh_tables.extend(super::containers::tables(s2c, s2c_packets));
     fresh_tables.sort_by(|a, b| a.name.cmp(b.name));
     for table in &mut fresh_tables {
         if table.is_empty() {
