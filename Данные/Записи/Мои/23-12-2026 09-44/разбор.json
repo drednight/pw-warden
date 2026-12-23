@@ -1,20 +1,23 @@
 {
-  "parser_version": "pw-warden-parse 1.14",
+  "parser_version": "pw-warden-parse 1.18",
   "tables": {
     "appearance_guilds": 51,
     "clan": 190,
-    "classes": 12,
+    "classes": 11,
     "diplomacy": 52,
     "entities": 87,
     "guilds": 29,
     "role_clan": 1,
-    "role_faction": 1
+    "role_faction": 1,
+    "мои_характеристики": 12,
+    "характеристики_цели": 3
   },
   "chat": 15,
   "damage": 0,
   "casts": 3,
   "effects": 17,
   "deaths": 0,
+  "revivals": 0,
   "positions": 274,
   "structures": 0,
   "structure_attacks": 0,

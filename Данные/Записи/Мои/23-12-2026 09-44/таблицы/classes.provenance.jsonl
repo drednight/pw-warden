@@ -9,4 +9,3 @@
 {"cells":[{"field":"id","length":4,"offset":270092,"value":"2071666672"},{"field":"Никнейм","length":20,"offset":270098,"value":"SoraAmi"},{"field":"Класс","length":1,"offset":270096,"value":"Лучник"}],"packet":270077,"row":8}
 {"cells":[{"field":"id","length":4,"offset":270213,"value":"2075231649"},{"field":"Никнейм","length":22,"offset":270219,"value":"violеnсе"},{"field":"Класс","length":1,"offset":270217,"value":"Жнец"}],"packet":270198,"row":9}
 {"cells":[{"field":"id","length":4,"offset":270906,"value":"117534786"},{"field":"Никнейм","length":20,"offset":270912,"value":"Warning"},{"field":"Класс","length":1,"offset":270910,"value":"Воин"}],"packet":270891,"row":10}
-{"cells":[{"field":"id","length":0,"offset":0,"value":"895585"},{"field":"Никнейм","length":0,"offset":0,"value":""},{"field":"Класс","length":0,"offset":235217,"value":"Маг"}],"packet":235217,"row":11}

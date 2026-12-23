@@ -13,6 +13,7 @@ pub mod frame;
 pub mod incremental;
 pub mod meta;
 pub mod positions;
+pub mod self_stats;
 pub mod spawns;
 pub mod structures;
 pub mod tables;
@@ -24,7 +25,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.17";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.18";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -192,6 +193,8 @@ fn clear_old_tables(tables_dir: &Path) {
         "cards.csv",
         "card_items.csv",
         "appearance_guilds.csv",
+        "мои_характеристики.csv",
+        "характеристики_цели.csv",
     ] {
         let _ = std::fs::remove_file(tables_dir.join(name));
         let _ = std::fs::remove_file(tables_dir.join(name.replace(".csv", ".provenance.jsonl")));
@@ -716,7 +719,96 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         }
     }
 
+    let self_stats = self_stats::extract(&s2c, &s2c_packets);
+    let target_stats = self_stats::extract_targets(&s2c, &s2c_packets);
     let mut tables = tables::extract(&s2c_packets, &s2c);
+    // Характеристики: своя карточка (cmd 50) и карточки других игроков (cmd 273).
+    // Это обычные таблицы записи: видны в «Разборах → Таблицы» и объединяются
+    // между записями, в базу персонажей не импортируются.
+    {
+        let stamp = |time: Option<f64>, offset: usize| {
+            vec![
+                tables::Cell {
+                    text: time.map(|t| format!("{t:.3}")).unwrap_or_default(),
+                    num: time,
+                    offset,
+                    length: 0,
+                },
+                tables::Cell {
+                    text: time.map(crate::msk_datetime_ms).unwrap_or_default(),
+                    num: None,
+                    offset,
+                    length: 0,
+                },
+            ]
+        };
+        let num = |v: u32, offset: usize| tables::Cell {
+            text: v.to_string(),
+            num: Some(v as f64),
+            offset,
+            length: 0,
+        };
+
+        let mut st = tables::Table::new(
+            "мои_характеристики",
+            &[
+                "время", "Время МСК", "уровень", "HP", "MP", "пок. атаки", "пок. защиты",
+                "крит %", "физ. атака мин", "физ. атака макс", "маг. атака мин",
+                "маг. атака макс", "физ. защита", "меткость", "уклонение", "боевой дух",
+                "сила духа", "физ. пробивание", "маг. пробивание", "выносливость",
+                "интеллект", "сила", "ловкость", "урон по монстрам",
+                "защита от монстров", "бонус уровня",
+            ],
+        );
+        for e in &self_stats {
+            let mut cells = stamp(e.time, e.offset);
+            for v in [
+                e.level, e.hp, e.mp, e.attack_level, e.defense_level, e.crit, e.atk_min,
+                e.atk_max, e.matk_min, e.matk_max, e.phys_def, e.accuracy, e.dodge,
+                e.combat_spirit, e.spirit_power, e.phys_pen, e.magic_pen, e.stamina,
+                e.intellect, e.strength, e.agility, e.monster_damage, e.monster_defense,
+                e.level_bonus,
+            ] {
+                cells.push(num(v, e.offset));
+            }
+            st.rows.push(tables::Row {
+                cells,
+                packet_offset: e.offset,
+            });
+        }
+        if !st.is_empty() {
+            tables.push(st);
+        }
+
+        let mut tg = tables::Table::new(
+            "характеристики_цели",
+            &[
+                "время", "Время МСК", "WID", "уровень", "HP", "MP", "пок. атаки",
+                "пок. защиты", "крит %", "физ. атака мин", "физ. атака макс",
+                "маг. атака мин", "маг. атака макс", "физ. защита", "меткость",
+                "уклонение", "боевой дух", "физ. пробивание", "маг. пробивание",
+                "защ. металл", "защ. дерево", "защ. вода", "защ. огонь", "защ. земля",
+            ],
+        );
+        for e in &target_stats {
+            let mut cells = stamp(e.time, e.offset);
+            for v in [
+                e.target, e.level, e.hp, e.mp, e.attack_level, e.defense_level, e.crit,
+                e.atk_min, e.atk_max, e.matk_min, e.matk_max, e.phys_def, e.accuracy,
+                e.dodge, e.combat_spirit, e.phys_pen, e.magic_pen, e.def_metal,
+                e.def_wood, e.def_water, e.def_fire, e.def_earth,
+            ] {
+                cells.push(num(v, e.offset));
+            }
+            tg.rows.push(tables::Row {
+                cells,
+                packet_offset: e.offset,
+            });
+        }
+        if !tg.is_empty() {
+            tables.push(tg);
+        }
+    }
     let chat_lines = chat::extract(&s2c, &s2c_packets);
     let (is_arena, observer_id) = observer_context(&s2c, &s2c_packets);
     let mut damage_hits = damage::extract_all(&s2c, &s2c_packets);
