@@ -1092,6 +1092,12 @@ export async function liveStop(): Promise<string> {
 }
 
 /** Адрес запущенной живой ссылки, если она есть. */
+/** Разослать ключевые таргеты всем зрителям живой ссылки. */
+export async function liveTargets(list: string[]): Promise<void> {
+  if (!inTauri()) return;
+  return invoke("live_targets", { list });
+}
+
 export async function liveStatus(): Promise<string | null> {
   if (!inTauri()) return null;
   return invoke<string | null>("live_status");

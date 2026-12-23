@@ -51,6 +51,9 @@ struct Shared {
     time: f64,
     annotations: Vec<Annotation>,
     next_id: u64,
+    /// Ключевые таргеты, общие для всех зрителей (в файл не пишутся).
+    #[serde(default)]
+    targets: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +72,9 @@ enum ClientMsg {
     Clear {
         id: Option<u64>,
     },
+    Targets {
+        list: Vec<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -77,7 +83,11 @@ enum ServerMsg<'a> {
     Init {
         time: f64,
         annotations: &'a [Annotation],
+        targets: &'a [String],
         viewers: usize,
+    },
+    Targets {
+        list: &'a [String],
     },
     Time {
         time: f64,
@@ -122,6 +132,7 @@ struct Auth {
 pub struct LiveHandle {
     pub url: String,
     shutdown: Option<oneshot::Sender<()>>,
+    ctx: Arc<Ctx>,
 }
 
 impl LiveHandle {
@@ -129,6 +140,17 @@ impl LiveHandle {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
+    }
+
+    /// Разослать всем зрителям список ключевых таргетов.
+    pub fn set_targets(&self, list: Vec<String>) -> Result<(), String> {
+        let msg = {
+            let mut sh = self.ctx.shared.lock().map_err(|e| e.to_string())?;
+            sh.targets = list.clone();
+            json(&ServerMsg::Targets { list: &list })
+        };
+        let _ = self.ctx.tx.send(msg);
+        Ok(())
     }
 }
 
@@ -216,6 +238,7 @@ pub async fn start(
         persist,
         rpc,
     });
+    let handle_ctx = ctx.clone();
     let app = Router::new()
         .route("/", get(index))
         .route("/manifest.webmanifest", get(manifest))
@@ -235,6 +258,7 @@ pub async fn start(
     Ok(LiveHandle {
         url: format!("http://{ip}:{port}/?t={token}"),
         shutdown: Some(shutdown_tx),
+        ctx: handle_ctx,
     })
 }
 
@@ -316,6 +340,7 @@ async fn handle(mut socket: WebSocket, ctx: Arc<Ctx>) {
         json(&ServerMsg::Init {
             time: sh.time,
             annotations: &sh.annotations,
+            targets: &sh.targets,
             viewers,
         })
     };
@@ -396,6 +421,10 @@ fn apply(ctx: &Ctx, msg: ClientMsg) -> Option<String> {
                 annotation: &annotation,
             }))
         }
+        ClientMsg::Targets { list } => {
+            ctx.shared.lock().unwrap().targets = list.clone();
+            Some(json(&ServerMsg::Targets { list: &list }))
+        }
         ClientMsg::Clear { id } => {
             {
                 let mut sh = ctx.shared.lock().unwrap();
@@ -425,6 +454,24 @@ mod tests {
             persist: None,
             rpc: None,
         })
+    }
+
+    #[test]
+    fn targets_are_shared_with_viewers() {
+        let ctx = ctx();
+        let out = apply(
+            &ctx,
+            ClientMsg::Targets {
+                list: vec!["Тимка".into(), "Враг".into()],
+            },
+        )
+        .unwrap();
+        assert!(out.contains(r#""type":"targets""#), "{out}");
+        assert!(out.contains("Тимка"), "{out}");
+        assert_eq!(
+            ctx.shared.lock().unwrap().targets,
+            vec!["Тимка".to_string(), "Враг".to_string()]
+        );
     }
 
     #[test]

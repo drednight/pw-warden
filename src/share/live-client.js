@@ -167,6 +167,9 @@
         else sendTime(readSlider() || 0);
         updateStatus();
         redraw();
+        dispatchTargets(m.targets);
+      } else if (m.type === "targets") {
+        dispatchTargets(m.list);
       } else if (m.type === "time") {
         applyRemoteTime(m.time);
       } else if (m.type === "player") {
@@ -184,6 +187,11 @@
     };
   }
   connect();
+
+  // Ключевые таргеты: страница слушает событие и обновляет свой список.
+  function dispatchTargets(list) {
+    window.dispatchEvent(new CustomEvent("pwmap:targets", { detail: Array.isArray(list) ? list : [] }));
+  }
 
   // ── синхронизация времени ─────────────────────────────────────────────
   function readSlider() {

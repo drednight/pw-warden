@@ -1,5 +1,5 @@
 /** «Разборы»: у каждой страницы свой список слева, содержимое и карточка справа. */
-import { captureStatus, chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, cancelDecodeJob, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
+import { captureStatus, chat, chatMany, character as dbCharacter, dbAnomalies, dbCompare, dbCompareNew, dbDamage, dbDiplomacy, dbEvents, dbGuildEvents, deleteRecording, exportRecordingBundle, pickFolder, gvgAssist, gvgDeaths, gvgExport, gvgExportMany, gvgCoverage, gvgEvents, invalidateGvgEvents, gvgMarks, gvgMark, gvgEffects, gvgHeal, gvgHistoryMany, gvgHistoryPdf, gvgMap, gvgMapMany, gvgPeriodPdf, gvgStructures, gvgStructuresMany, saveMapPng, saveTextFile, saveMedia, saveHtmlPdf, gvgPdf, gvgPdfCheck, gvgReport, gvgFocus, gvgFocusExport, gvgPlayers, gvgPlayersMany, gvgDuel, gvgReportMany, gvgReportManyPeriod, liveStart, liveStop, liveStatus, liveTargets, newInfo, newInfoExport, openFolder, recordings, recordingCheck, decodePending, reparseStale, reparseAll, cancelDecode, cancelDecodeJob, decodeProgress, inTauri, onDecodeDone, onIncomingChanged, onDecodeProgress, reparseRecording, saveChat, saveTable, searchDb, setRecordingExcluded, settingsGet, shareData, shareMode, table, tableMany, zoneExport, zoneReport, pickFiles, importIncomingZip, gvgJournal, gvgJournalPairs } from "../api";
 import liveClient from "../share/live-client.js?raw";
 import type { DecodeProgress, MapBgCal, SharePayload } from "../api";
 import type { PageResult, Recording, TableData, FocusDuel, FocusPoint, FocusPeer, FocusSkill, GvgAssist, GvgDeath, GvgDeaths, GvgDragon, GvgEffectEvent, GvgEffects, GvgEvent, GvgEventRef, GvgFocus, GvgHealPair, GvgHealReport, GvgHistory, GvgMap, GvgMapCell, GvgMapTrack, GvgReport, GvgSupportSkill, GvgSummary, GvgSummaryClan, GvgCoverageUnion, MachineTotal, NewInfo, PlayersReport, StructuresReport, Zone, ZoneReport, FocusSupportEvent, FocusSupportSkill, GvgJournal, GvgJournalPairs, GvgJournalRow } from "../types";
@@ -329,6 +329,8 @@ interface State {
   mapDeathKey?: string;
   /** Таймер живого обновления карты во время записи. */
   mapLiveTimer?: number;
+  /** Слушатель таргетов из живой ссылки (снимается при перерисовке). */
+  mapTargetsListener?: (e: Event) => void;
   liveScope?: "all" | "one";
   liveViews?: ViewId[];
   mapStructures?: StructuresReport;
@@ -5392,6 +5394,17 @@ async function drawMap(
     if (seen.length) showMapAlert(`★ ${seen.join(" · ")}`);
   };
 
+  // Таргеты от аналитика (живая ссылка): обновляем список целей на карте.
+  if (s.mapTargetsListener) window.removeEventListener("pwmap:targets", s.mapTargetsListener);
+  const onTargets = (e: Event) => {
+    const list = (e as CustomEvent).detail;
+    if (!Array.isArray(list)) return;
+    s.mapWatch = list.filter((x): x is string => typeof x === "string");
+    void s.redraw?.();
+  };
+  s.mapTargetsListener = onTargets;
+  window.addEventListener("pwmap:targets", onTargets);
+
   const drawAt = (v = s.mapTime ?? cutoff) => {
     const prev = s.mapTime;
     s.mapTime = v;
@@ -5672,6 +5685,8 @@ async function drawMap(
         s.mapWatch = [...list, v];
       }
       prefSet("pwmap:watch", JSON.stringify(s.mapWatch ?? []));
+      // Если открыта живая ссылка, список целей уходит и зрителям.
+      void liveTargets(s.mapWatch ?? []);
       watchInput.value = "";
       void s.redraw?.();
     };
@@ -5681,6 +5696,7 @@ async function drawMap(
       const n = (btn.dataset.mapWatchRemove ?? "").toLowerCase();
       s.mapWatch = (s.mapWatch ?? []).filter((x) => x.toLowerCase() !== n);
       prefSet("pwmap:watch", JSON.stringify(s.mapWatch));
+      void liveTargets(s.mapWatch);
       void s.redraw?.();
     };
   });
