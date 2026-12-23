@@ -633,6 +633,7 @@ function deathsHtml(data: ChronicleData, range: ChronicleRange): string {
             <span class="chr-death-arrow">→</span>
             <span class="chr-death-victim">${esc(d.victim_nick || `#${d.victim}`)}</span>
             <span class="chr-death-clan">${esc(d.victim_clan || "")}</span>
+            ${(d.assists?.length ?? 0) > 0 ? `<span class="chr-death-assist" title="${esc((d.assists ?? []).map((a) => a.nick).join(", "))}">+${d.assists!.length}</span>` : ""}
           </div>`,
         )
         .join("")

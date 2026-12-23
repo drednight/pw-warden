@@ -308,12 +308,13 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
     out.push("");
     out.push(
       mdTable(
-        ["Время", "Убийца", "Жертва", "Клан жертвы"],
+        ["Время", "Убийца", "Жертва", "Клан жертвы", "Ассисты"],
         deaths.slice(0, 60).map((d) => [
           fmtClock(d.time - range.t0),
           d.killer_nick || `#${d.killer}`,
           d.victim_nick || `#${d.victim}`,
           d.victim_clan || "—",
+          (d.assists ?? []).map((a) => a.nick).join(", ") || "—",
         ]),
       ),
     );
@@ -514,9 +515,13 @@ export function buildChroniclePrintHtml(
     .join("");
 
   const deathRows = deaths
-    .map(
-      (d) => `<tr><td class="num">${esc(fmtClock(d.time - range.t0))}</td><td>${esc(d.killer_nick || `#${d.killer}`)}</td><td>${esc(d.victim_nick || `#${d.victim}`)}</td><td>${esc(d.victim_clan || "—")}</td></tr>`,
-    )
+    .map((d) => {
+      const assists = d.assists ?? [];
+      const assistText = assists.length
+        ? `${assists.length}: ${assists.slice(0, 3).map((a) => a.nick).join(", ")}${assists.length > 3 ? "…" : ""}`
+        : "—";
+      return `<tr><td class="num">${esc(fmtClock(d.time - range.t0))}</td><td>${esc(d.killer_nick || `#${d.killer}`)}</td><td>${esc(d.victim_nick || `#${d.victim}`)}</td><td>${esc(d.victim_clan || "—")}</td><td>${esc(assistText)}</td></tr>`;
+    })
     .join("");
 
   const mapBlock = mapPngBase64
@@ -578,8 +583,8 @@ export function buildChroniclePrintHtml(
       <tbody>${journalRows || `<tr><td colspan="7">Нет данных журнала.</td></tr>`}</tbody></table>
     </div>`,
       on("deaths") && `<div class="card"><h2>Лента падений</h2>
-      <table><thead><tr><th class="num">Время</th><th>Убийца</th><th>Жертва</th><th>Клан</th></tr></thead>
-      <tbody>${deathRows || `<tr><td colspan="4">Смертей нет.</td></tr>`}</tbody></table>
+      <table><thead><tr><th class="num">Время</th><th>Убийца</th><th>Жертва</th><th>Клан</th><th>Ассисты</th></tr></thead>
+      <tbody>${deathRows || `<tr><td colspan="5">Смертей нет.</td></tr>`}</tbody></table>
     </div>`,
     ],
     "cols",
