@@ -2,7 +2,7 @@
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, feature/gvg-mockup, feature/live-share]
   pull_request:
 
 jobs:
