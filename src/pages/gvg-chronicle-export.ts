@@ -6,6 +6,7 @@ import {
   chronicleDragons,
   chronicleHealers,
   chronicleKpis,
+  chronicleLinks,
   chronicleStem,
   clanColor,
   eventHeading,
@@ -111,6 +112,25 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
       }
       out.push("");
     }
+  }
+
+  const links = chronicleLinks(data);
+  if (links.length) {
+    out.push("## Смертельная связь");
+    out.push("");
+    out.push(
+      mdTable(
+        ["Дракон", "Убийца", "Класс · клан", "Навык", "Секунда"],
+        links.map((x) => [
+          x.dragon,
+          x.nick,
+          [x.class, x.clan].filter(Boolean).join(" · "),
+          x.skill,
+          x.at.toFixed(1),
+        ]),
+      ),
+    );
+    out.push("");
   }
 
   // Подробности драконов: павшие/в контроле и массовые навыки.
@@ -404,6 +424,7 @@ export type ChronicleSection =
   | "clans"
   | "dragons"
   | "dragon_clans"
+  | "links"
   | "players"
   | "heal"
   | "map"
@@ -417,6 +438,7 @@ export const CHRONICLE_SECTIONS: { id: ChronicleSection; label: string }[] = [
   { id: "clans", label: "Кланы · вклад в урон" },
   { id: "dragons", label: "Драконы · дуэли за урон" },
   { id: "dragon_clans", label: "Драконы · урон по кланам" },
+  { id: "links", label: "Смертельная связь · по драконам" },
   { id: "players", label: "Игроки · топ по урону" },
   { id: "heal", label: "Лечение и поддержка" },
   { id: "map", label: "Карта ГВГ" },
@@ -436,6 +458,7 @@ export function buildChroniclePrintHtml(
   const clans = chronicleClans(data);
   const dragons = chronicleDragons(data);
   const dragonClans = chronicleDragonClans(data);
+  const links = chronicleLinks(data);
   const healers = chronicleHealers(data);
   const players = (data.players?.players ?? []).slice().sort((a, b) => b.damage_out - a.damage_out);
   const topPlayers = players.slice(0, 15);
@@ -553,6 +576,18 @@ export function buildChroniclePrintHtml(
     blocks.push(`<div class="section"><h2>Драконы · урон по кланам</h2><div class="card">${
       rows.length ? barRows(rows) : `<div class="note">Нет данных по драконам.</div>`
     }</div></div>`);
+  }
+  if (on("links")) {
+    const rows = links
+      .map(
+        (x) =>
+          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${esc(x.skill)}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
+      )
+      .join("");
+    blocks.push(`<div class="section"><h2>Смертельная связь · по драконам</h2><div class="card" style="padding:0;overflow:hidden">
+      <table><thead><tr><th>Дракон</th><th>Убийца</th><th>Класс · клан</th><th>Навык</th><th class="num">Секунда</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="5">Связь не применялась.</td></tr>`}</tbody></table>
+    </div></div>`);
   }
   if (on("players")) {
     blocks.push(`<div class="section">

@@ -519,6 +519,12 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(rows.map((r) => r.damage)).toEqual([...rows.map((r) => r.damage)].sort((a, b) => b - a));
   });
 
+  it("печатный HTML умеет добавлять смертельную связь", () => {
+    const html = buildChroniclePrintHtml(data, undefined, ["links"]);
+    expect(html).toContain("Смертельная связь · по драконам");
+    expect(html).not.toContain("Игроки · топ по урону");
+  });
+
   it("печатный HTML умеет добавлять инфографику урона по кланам", () => {
     const html = buildChroniclePrintHtml(data, undefined, ["dragon_clans"]);
     expect(html).toContain("Драконы · урон по кланам");

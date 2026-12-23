@@ -550,6 +550,37 @@ export function chronicleDragons(data: ChronicleData): ChronicleDragon[] {
   }));
 }
 
+export interface ChronicleLink {
+  dragon: string;
+  nick: string;
+  class: string;
+  clan: string;
+  skill: string;
+  /** Секунда от первого удара по дракону. */
+  at: number;
+}
+
+/** Применения «Смертельной связи» Убийцами по драконам. */
+export function chronicleLinks(data: ChronicleData): ChronicleLink[] {
+  const out: ChronicleLink[] = [];
+  for (const ev of data.report?.events ?? []) {
+    for (const d of ev.dragons ?? []) {
+      for (const m of d.mass ?? []) {
+        if (!m.deadly) continue;
+        out.push({
+          dragon: d.title || d.name || `Дракон ${d.n}`,
+          nick: m.nick,
+          class: m.class,
+          clan: m.clan,
+          skill: m.skill_name,
+          at: m.at,
+        });
+      }
+    }
+  }
+  return out.sort((a, b) => a.dragon.localeCompare(b.dragon, "ru") || a.at - b.at);
+}
+
 export interface ChronicleDragonTopPlayer {
   id: number;
   nick: string;
