@@ -4310,6 +4310,7 @@ function gvgDeathsTablesHtml(d: GvgDeaths | null | undefined): string {
         <td><b>${p.kills}</b></td>
         <td>${p.deaths}</td>
         <td>${p.assists ?? 0}</td>
+        <td>${p.dead_seconds ? Math.round(p.dead_seconds) : "—"}</td>
         <td>${kdFmt(p.kills, p.deaths)}</td>
         <td>${p.kills + p.deaths + (p.assists ?? 0)}</td>
       </tr>`,
@@ -4327,7 +4328,7 @@ function gvgDeathsTablesHtml(d: GvgDeaths | null | undefined): string {
       <div class="hd"><span class="t">Убийства и смерти за все ГВГ · ${(d.players ?? []).length}</span>
         <span class="right"><span class="chip">по убыванию убийств</span></span></div>
       <div class="bd" style="max-height:340px;overflow:auto">
-        <table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Убийств</th><th>Смертей</th><th>Ассистов</th><th>K/D</th><th>Всего</th></tr></thead><tbody>${playerRows}</tbody></table>
+        <table class="gvg-table"><thead><tr><th>№</th><th>Игрок</th><th>Клан</th><th>Убийств</th><th>Смертей</th><th>Ассистов</th><th>Мёртв, с</th><th>K/D</th><th>Всего</th></tr></thead><tbody>${playerRows}</tbody></table>
       </div>
     </div>`;
 }
@@ -4425,7 +4426,7 @@ async function drawGvgDeaths(
     mountGrid(
       pane,
       "deaths-grid",
-      ["Время", "Жертва", "Класс", "Клан", "Убийца", "Класс убийцы", "Клан убийцы", "Ассисты", "Координаты"],
+      ["Время", "Жертва", "Класс", "Клан", "Убийца", "Класс убийцы", "Клан убийцы", "Ассисты", "Мёртв, с", "Координаты"],
       rows.map((x) => {
         const as = x.assists ?? [];
         return [
@@ -4437,6 +4438,7 @@ async function drawGvgDeaths(
           x.killer_class,
           x.killer_clan,
           as.length ? `${as.length}: ${as.slice(0, 3).map((a) => a.nick).join(", ")}${as.length > 3 ? "…" : ""}` : "—",
+          x.dead_seconds != null ? x.dead_seconds.toFixed(1) : "—",
           x.x != null && x.z != null ? `${x.x.toFixed(0)}, ${x.z.toFixed(0)}` : "—",
         ];
       }),
@@ -4462,7 +4464,7 @@ async function drawGvgDeaths(
     const status = pane.querySelector<HTMLElement>("#deaths-status");
     try {
       const lines = [
-        "Время;Жертва;ID жертвы;Класс жертвы;Клан жертвы;Убийца;ID убийцы;Класс убийцы;Клан убийцы;Ассисты;X;Z",
+        "Время;Жертва;ID жертвы;Класс жертвы;Клан жертвы;Убийца;ID убийцы;Класс убийцы;Клан убийцы;Ассисты;Мёртв, с;X;Z",
       ];
       for (const x of rows) {
         lines.push(
@@ -4477,6 +4479,7 @@ async function drawGvgDeaths(
             x.killer_class,
             x.killer_clan,
             (x.assists ?? []).map((a) => a.nick).join(", "),
+            x.dead_seconds != null ? x.dead_seconds.toFixed(1) : "",
             x.x != null ? x.x.toFixed(1) : "",
             x.z != null ? x.z.toFixed(1) : "",
           ]
@@ -4502,7 +4505,7 @@ async function drawGvgDeaths(
       if ((d?.other_kills ?? 0) > 0) lines.push(`Мобы/неизвестные;${d!.other_kills};;;;`);
       lines.push("");
       lines.push("Убийства и смерти за все ГВГ по игрокам");
-      lines.push("№;Игрок;ID;Класс;Клан;Убийств;Смертей;Ассистов;K/D;Всего");
+      lines.push("№;Игрок;ID;Класс;Клан;Убийств;Смертей;Ассистов;Мёртв, с;K/D;Всего");
       for (const p of d?.players ?? []) {
         lines.push(
           [
@@ -4514,6 +4517,7 @@ async function drawGvgDeaths(
             p.kills,
             p.deaths,
             p.assists ?? 0,
+            Math.round(p.dead_seconds ?? 0),
             kdFmt(p.kills, p.deaths),
             p.kills + p.deaths + (p.assists ?? 0),
           ].join(";"),
