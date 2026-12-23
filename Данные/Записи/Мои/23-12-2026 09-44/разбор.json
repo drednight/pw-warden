@@ -1,0 +1,43 @@
+{
+  "parser_version": "pw-warden-parse 1.14",
+  "tables": {
+    "appearance_guilds": 51,
+    "clan": 190,
+    "classes": 12,
+    "diplomacy": 52,
+    "entities": 87,
+    "guilds": 29,
+    "role_clan": 1,
+    "role_faction": 1
+  },
+  "chat": 15,
+  "damage": 0,
+  "casts": 3,
+  "effects": 17,
+  "deaths": 0,
+  "positions": 274,
+  "structures": 0,
+  "structure_attacks": 0,
+  "structure_hp": 7,
+  "structure_targets": 0,
+  "machine_binds": 0,
+  "machine_controls": 0,
+  "s2c": {
+    "total": 307314,
+    "covered": 307314,
+    "lost": 0,
+    "known": 265734,
+    "unknown": 41580,
+    "packets": 720
+  },
+  "c2s": {
+    "total": 8201,
+    "covered": 8201,
+    "lost": 0,
+    "known": 3183,
+    "unknown": 5018,
+    "packets": 231
+  },
+  "gaps": 0,
+  "error": ""
+}
