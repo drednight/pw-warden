@@ -49,6 +49,7 @@ import {
   fmtClock,
   journalKindColor,
   chronicleRange,
+  mapRange,
   shortNum,
   timeAtU,
   topJournalRows,
@@ -101,6 +102,10 @@ interface ChronicleState {
   period?: string;
   data?: ChronicleData;
   range: ChronicleRange;
+  /** Показывать всю запись, а не только боевой отрезок. */
+  rangeFull?: boolean;
+  /** Окно выбранного ГВГ-события (если было). */
+  span?: GvgWindowSpan;
   rhythm?: ChronicleRhythm;
   beats: ChronicleBeat[];
   kpis?: ChronicleKpis;
@@ -816,6 +821,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             <option value="8">8×</option>
           </select>
         </label>
+        <button class="chr-btn chr-btn-ghost" id="chr-range" title="Диапазон хроники: только бой или вся запись">диапазон: бой</button>
       </div>
       <div id="chr-loading" class="chr-loading"><span></span><b>Собираю хронику боя…</b></div>
       <div id="chr-body" class="chr-body" hidden>
@@ -1011,6 +1017,13 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const state: ChronicleState = {
         events,
         range: { t0: 0, t1: 1, duration: 1 },
+        rangeFull: (() => {
+          try {
+            return localStorage.getItem("pw-chronicle-range") === "full";
+          } catch {
+            return false;
+          }
+        })(),
         beats: [],
         layers: { heat: true, tracks: true, dragons: true, deaths: true, machines: true },
         u: 0,
@@ -1795,12 +1808,16 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const applyData = (data: ChronicleData, span?: GvgWindowSpan) => {
         closeModal();
         state.data = data;
+        state.span = span;
         const r = chronicleRange(data);
+        const full = state.rangeFull === true;
         const base = span && span.end > span.start
           ? { t0: span.start, t1: span.end, duration: span.end - span.start }
-          : r;
+          : full
+            ? mapRange(data.map)
+            : r;
         // Окно события тоже обрезаем по последнему боевому событию.
-        const end = r.t1 > base.t0 + 5 ? Math.min(base.t1, r.t1) : base.t1;
+        const end = !full && r.t1 > base.t0 + 5 ? Math.min(base.t1, r.t1) : base.t1;
         state.range = { t0: base.t0, t1: end, duration: end - base.t0 };
         state.rhythm = buildChronicleRhythm(data, state.range);
         state.beats = buildChronicleBeats(data, state.range);
@@ -1976,10 +1993,26 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       modalCsv.addEventListener("click", exportModalCsv);
       modalMd.addEventListener("click", exportModalMd);
       modalPdf.addEventListener("click", exportModalPdf);
-      const onModalKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape" && !modalRoot.hidden) closeModal();
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape" && !modalRoot.hidden) {
+          closeModal();
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName ?? "";
+        if (["INPUT", "SELECT", "TEXTAREA"].includes(tag) || target?.isContentEditable) return;
+        // Пробел — играть/пауза, стрелки — ±5 секунд боя.
+        if (e.code === "Space") {
+          e.preventDefault();
+          togglePlayback();
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          const step = 5 / Math.max(1, state.range.duration);
+          state.u = Math.min(1, Math.max(0, state.u + (e.key === "ArrowLeft" ? -step : step)));
+          updateAllTimeUi();
+        }
       };
-      document.addEventListener("keydown", onModalKey);
+      document.addEventListener("keydown", onKey);
 
       // Транспорт.
       playBtn.addEventListener("click", togglePlayback);
@@ -1992,6 +2025,23 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         state.speed = Number(speedSelect.value) || 1;
       });
       state.speed = Number(speedSelect.value) || 2;
+
+      // Диапазон: только бой (по последнему боевому событию) или вся запись.
+      const rangeBtn = el<HTMLButtonElement>("#chr-range");
+      const syncRangeBtn = () => {
+        rangeBtn.textContent = state.rangeFull ? "диапазон: вся запись" : "диапазон: бой";
+      };
+      syncRangeBtn();
+      rangeBtn.addEventListener("click", () => {
+        state.rangeFull = !state.rangeFull;
+        try {
+          localStorage.setItem("pw-chronicle-range", state.rangeFull ? "full" : "fight");
+        } catch {
+          /* приватный режим — не критично */
+        }
+        syncRangeBtn();
+        if (state.data) applyData(state.data, state.span);
+      });
 
       // Перемотка по графику ритма.
       const rhythmChart = el<HTMLElement>("#chr-rhythm-chart");
@@ -2242,7 +2292,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const guard = window.setInterval(() => {
         if (!root.isConnected) {
           stopPlayback();
-          document.removeEventListener("keydown", onModalKey);
+          document.removeEventListener("keydown", onKey);
           window.removeEventListener("chr-map-bg-ready", onBgReady);
           document.body.classList.remove("chr-modal-open");
           window.clearInterval(guard);
