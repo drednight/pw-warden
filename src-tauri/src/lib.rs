@@ -360,11 +360,55 @@ fn recording_label_in(path: &Path, roots: &[PathBuf]) -> String {
 /// Все записи в папке `Данные\Записи`, свежие сверху.
 #[tauri::command]
 fn recordings(state: tauri::State<DbState>) -> Result<Vec<Recording>, String> {
-    let in_db = match state.0.lock() {
-        Ok(db) => db.session_paths().unwrap_or_default(),
-        Err(_) => BTreeSet::new(),
+    let (in_db, live) = match state.0.lock() {
+        Ok(db) => (db.session_paths().unwrap_or_default(), live_recordings(&db)),
+        Err(_) => (BTreeSet::new(), Vec::new()),
     };
-    recordings_inner(&in_db)
+    let mut list = recordings_inner(&in_db)?;
+    // Принятые живые дельты показываем как псевдо-записи: их можно открыть на карте.
+    list.extend(live);
+    Ok(list)
+}
+
+/// Живые сессии из приёма дельт (`live/<ник>/<запуск>`) в общем списке записей.
+fn live_recordings(db: &store::Db) -> Vec<Recording> {
+    let conn = db.connection();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT path,name,modified,started_at FROM sessions WHERE path LIKE 'live/%' ORDER BY started_at DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, i64>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .map(|(path, name, modified, started)| Recording {
+            name: if name.is_empty() { path.clone() } else { name },
+            path,
+            pcap: String::new(),
+            size: 0,
+            decoded: true,
+            tables: Vec::new(),
+            files: Vec::new(),
+            has_chat: false,
+            modified,
+            started,
+            excluded: false,
+            incoming: false,
+            has_pcap: false,
+            has_keys: true,
+            error: String::new(),
+            in_db: true,
+            busy: false,
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -3922,10 +3966,19 @@ fn decode_progress(job: tauri::State<DecodeState>) -> DecodeProgress {
 #[tauri::command]
 async fn ingest_start(
     state: tauri::State<'_, ingest::IngestState>,
+    db: tauri::State<'_, DbState>,
     port: u16,
     token: String,
 ) -> Result<String, String> {
-    ingest::start(&state, port, token).await
+    // Дельты сразу пишутся в базу как живая сессия.
+    ingest::start_in(
+        &state,
+        port,
+        token,
+        ingest::default_live_dir(),
+        Some(db.0.clone()),
+    )
+    .await
 }
 
 /// Остановить приём записей.
@@ -8502,6 +8555,9 @@ mod tests {
             now_uniq()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let live_db = std::sync::Arc::new(std::sync::Mutex::new(
+            store::Db::open_at(&dir.join("live.db")).unwrap(),
+        ));
         rt.block_on(async {
             async fn post(port: u16, body: &str) -> String {
                 use std::io::{Read, Write};
@@ -8529,10 +8585,10 @@ mod tests {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = probe.local_addr().unwrap().port();
             drop(probe);
-            ingest::start_in(&state, port, "s3cret".into(), dir.clone())
+            ingest::start_in(&state, port, "s3cret".into(), dir.clone(), Some(live_db.clone()))
                 .await
                 .unwrap();
-            let d1 = r#"{"source":"Тест","run":"r1","seq":1,"positions":[]}"#;
+            let d1 = r#"{"source":"Тест","run":"r1","seq":1,"clock":{"true":1796577430.5},"positions":[{"wid":111,"t":1796577431.0,"x":1.5,"z":2.5}],"deaths":[{"t":1796577432.0,"victim":111,"killer":222}]}"#;
             assert!(post(port, d1).await.contains(r#""ack":1"#));
             // Повтор не пишется второй раз.
             assert!(post(port, d1).await.contains("duplicate"));
@@ -8546,6 +8602,23 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("Тест").join("r1.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains(r#""seq":1"#));
+        // Дельта стала живой сессией в базе.
+        {
+            let db = live_db.lock().unwrap();
+            let conn = db.connection();
+            let path: String = conn
+                .query_row("SELECT path FROM sessions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(path, "live/Тест/r1");
+            let n: i64 = conn
+                .query_row("SELECT count(*) FROM positions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+            let n: i64 = conn
+                .query_row("SELECT count(*) FROM deaths", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+        }
         assert!(ingest::stop(&state));
         let _ = std::fs::remove_dir_all(&dir);
     }

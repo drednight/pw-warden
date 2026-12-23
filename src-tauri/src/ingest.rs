@@ -25,6 +25,8 @@ struct Ctx {
     seq: Arc<Mutex<HashMap<String, u64>>>,
     /// Куда складывать принятые дельты (JSONL по источнику).
     live_dir: PathBuf,
+    /// База: принятые дельты сразу становятся живой сессией.
+    db: Option<Arc<Mutex<crate::store::Db>>>,
 }
 
 struct Running {
@@ -133,6 +135,17 @@ async fn live(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> (Statu
     })();
     match res {
         Ok(()) => {
+            if let Some(db) = ctx.db.clone() {
+                let (source, run, delta) = (source.clone(), run.clone(), v.clone());
+                // Ошибка импорта не отменяет уже принятую дельту: она лежит в JSONL.
+                let _ = tokio::task::spawn_blocking(move || {
+                    let Ok(mut db) = db.lock() else { return };
+                    if let Err(e) = import_delta(&mut db, &source, &run, &delta) {
+                        eprintln!("[live] импорт в базу: {e}");
+                    }
+                })
+                .await;
+            }
             if let Ok(mut m) = ctx.seq.lock() {
                 m.insert(key, seq);
             }
@@ -140,6 +153,91 @@ async fn live(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> (Statu
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+/// Записать дельту в базу как «живую» сессию `live/<ник>/<запуск>`.
+///
+/// Повторы (сервер перезапустили, Recorder дослал заново) отсеиваются по
+/// времени: позиция с тем же ID и временем в пределах 0.5 с и смерть в
+/// пределах 1 с уже есть.
+fn import_delta(
+    db: &mut crate::store::Db,
+    source: &str,
+    run: &str,
+    v: &serde_json::Value,
+) -> Result<(), String> {
+    use rusqlite::{params, OptionalExtension};
+    let path = format!("live/{}/{}", source.trim(), run.trim());
+    let name = format!("live · {} {}", source.trim(), run.trim());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let started = v
+        .get("clock")
+        .and_then(|c| c.get("true"))
+        .and_then(|x| x.as_f64())
+        .map(|x| x as i64)
+        .unwrap_or(now as i64);
+    let conn = db.connection();
+    let sid: i64 = match conn
+        .query_row("SELECT id FROM sessions WHERE path=?1", params![path], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        Some(id) => {
+            conn.execute("UPDATE sessions SET modified=?1 WHERE id=?2", params![now, id])
+                .map_err(|e| e.to_string())?;
+            id
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO sessions(path,name,modified,parser_version,coverage,imported_at,started_at)
+                 VALUES(?1,?2,?3,'live',0,'',?4)",
+                params![path, name, now, started],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        }
+    };
+    if let Some(list) = v.get("positions").and_then(|x| x.as_array()) {
+        for p in list {
+            let wid = p.get("wid").and_then(|x| x.as_u64()).unwrap_or(0) as i64;
+            let t = p.get("t").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let x = p.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let z = p.get("z").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if wid == 0 {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO positions(session_id,character_id,x,y,z,time,packet_offset,stream)
+                 SELECT ?1,?2,?3,0,?4,?5,0,0
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM positions WHERE session_id=?1 AND character_id=?2 AND abs(time-?5)<0.5)",
+                params![sid, wid, x, z, t],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(list) = v.get("deaths").and_then(|x| x.as_array()) {
+        for d in list {
+            let t = d.get("t").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let victim = d.get("victim").and_then(|x| x.as_u64()).unwrap_or(0) as i64;
+            let killer = d.get("killer").and_then(|x| x.as_u64()).unwrap_or(0) as i64;
+            if victim == 0 {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO deaths(session_id,\"offset\",time,killer,victim,stream)
+                 SELECT ?1,0,?2,?3,?4,0
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM deaths WHERE session_id=?1 AND victim=?4 AND abs(time-?2)<1.0)",
+                params![sid, t, killer, victim],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Локальный IPv4, по которому до сервера дотянется Recorder.
@@ -160,15 +258,16 @@ pub fn default_live_dir() -> PathBuf {
 
 /// Запустить приём на порту; возвращает адрес для Recorder.
 pub async fn start(state: &IngestState, port: u16, token: String) -> Result<String, String> {
-    start_in(state, port, token, default_live_dir()).await
+    start_in(state, port, token, default_live_dir(), None).await
 }
 
-/// То же с явной папкой дельт (для тестов).
+/// То же с явной папкой дельт и базой (для тестов и живого импорта).
 pub async fn start_in(
     state: &IngestState,
     port: u16,
     token: String,
     live_dir: PathBuf,
+    db: Option<Arc<Mutex<crate::store::Db>>>,
 ) -> Result<String, String> {
     let token = token.trim().to_string();
     if token.is_empty() {
@@ -184,6 +283,7 @@ pub async fn start_in(
             token,
             seq: Default::default(),
             live_dir,
+            db,
         });
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
