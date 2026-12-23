@@ -12,7 +12,7 @@ import {
   exactNum,
   fmtClock,
   journalKindColor,
-  mapRange,
+  chronicleRange,
   shortNum,
   topJournalRows,
 } from "./gvg-chronicle-core";
@@ -40,7 +40,7 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
   const clans = chronicleClans(data);
   const dragons = chronicleDragons(data);
   const healers = chronicleHealers(data);
-  const range = mapRange(data.map);
+  const range = chronicleRange(data);
   const ev = data.event;
   const out: string[] = [];
 
@@ -441,7 +441,7 @@ export function buildChroniclePrintHtml(
   const topHealers = healers.slice(0, 10);
   const journal = topJournalRows(data.journal).slice(0, 18);
   const deaths = (data.deaths?.deaths ?? []).slice().sort((a, b) => a.time - b.time).slice(0, 18);
-  const range = mapRange(data.map);
+  const range = chronicleRange(data);
   const ev = data.event;
   const maxClan = Math.max(1, ...clans.map((c) => c.damage));
 
@@ -730,7 +730,7 @@ export function renderChroniclePosterPng(data: ChronicleData, mapCanvas?: HTMLCa
   posterText(ctx, eventHeading(data.event), pad, 141, "600 18px 'Segoe UI', sans-serif", "#b7c5dd");
   posterText(
     ctx,
-    `игроков ${kpi.players}  ·  драконов ${kpi.dragons}  ·  окно ${fmtClock(mapRange(data.map).duration)}`,
+    `игроков ${kpi.players}  ·  драконов ${kpi.dragons}  ·  окно ${fmtClock(chronicleRange(data).duration)}`,
     W - pad,
     54,
     "600 14px 'Segoe UI', sans-serif",

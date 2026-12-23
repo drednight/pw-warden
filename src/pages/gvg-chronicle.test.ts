@@ -9,6 +9,7 @@ import {
   chronicleDragons,
   chronicleHealers,
   chronicleKpis,
+  chronicleRange,
   chronicleStem,
   chronicleTopPlayers,
   constellationPlayers,
@@ -378,6 +379,34 @@ describe("ГВГ · Хроника: ядро", () => {
     expect(rhythm.points.reduce((n, p) => n + p.damage, 0)).toBe(200000);
     expect(Math.max(...rhythm.points.map((p) => p.heal))).toBe(130000);
     expect(rhythm.points.reduce((n, p) => n + p.deaths, 0)).toBe(1);
+  });
+
+  it("обрезает диапазон боя по последнему боевому событию", () => {
+    const base = 1_700_000_000;
+    const stretched = {
+      ...data,
+      journal: { ...data.journal, started_at: base },
+      deaths: { ...data.deaths, deaths: [] },
+      map: {
+        ...data.map,
+        deaths: [],
+        dragons: [],
+        intervals: [],
+        tracks: [
+          {
+            ...data.map.tracks[0],
+            points: [
+              [base + 1000, 10, 10] as [number, number, number],
+              [base + 3000, 10, 10] as [number, number, number],
+            ],
+          },
+        ],
+      },
+    };
+    // Последнее событие журнала: base + 1055, плюс минутный хвост.
+    const r = chronicleRange(stretched);
+    expect(r.t0).toBe(base + 1000);
+    expect(r.t1).toBe(base + 1115);
   });
 
   it("приводит относительное время журнала к оси карты", () => {

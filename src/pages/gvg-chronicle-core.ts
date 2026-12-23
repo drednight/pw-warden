@@ -235,6 +235,31 @@ export function mapRange(m: GvgMap): ChronicleRange {
   return { t0, t1, duration: t1 - t0 };
 }
 
+/** Хвост после последнего боевого события, чтобы в диапазон попал итог боя. */
+const BATTLE_TAIL = 60;
+
+/**
+ * Диапазон боя для хроники: от входа в локацию/первой точки до последнего
+ * боевого события (урон, лечение, смерть) плюс хвост. Иначе проигрывание
+ * тянется всё время записи, включая простой после ГВГ.
+ */
+export function chronicleRange(data: ChronicleData): ChronicleRange {
+  const r = mapRange(data.map);
+  let last = -Infinity;
+  const startedAt = data.journal?.started_at ?? 0;
+  if (startedAt > 1_000_000_000) {
+    for (const row of data.journal?.rows ?? []) {
+      for (const b of row.buckets ?? []) last = Math.max(last, startedAt + b.t);
+      last = Math.max(last, startedAt + (row.last ?? 0));
+    }
+  }
+  for (const d of data.deaths?.deaths ?? []) last = Math.max(last, d.time);
+  for (const d of data.map?.deaths ?? []) last = Math.max(last, d.time);
+  if (!Number.isFinite(last)) return r;
+  const end = Math.min(r.t1, Math.max(r.t0 + 1, last + BATTLE_TAIL));
+  return { t0: r.t0, t1: end, duration: end - r.t0 };
+}
+
 export function timeAtU(range: ChronicleRange, u: number): number {
   return range.t0 + range.duration * Math.min(1, Math.max(0, u));
 }

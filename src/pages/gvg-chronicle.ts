@@ -48,7 +48,7 @@ import {
   exactNum,
   fmtClock,
   journalKindColor,
-  mapRange,
+  chronicleRange,
   shortNum,
   timeAtU,
   topJournalRows,
@@ -1207,7 +1207,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         if (!state.lastTs) state.lastTs = ts;
         const dt = Math.min(0.12, (ts - state.lastTs) / 1000);
         state.lastTs = ts;
-        const baseSec = 24;
+        // ×1 — реальное время боя; ×2/×4/×8 ускоряют его.
+        const baseSec = Math.max(1, state.range.duration);
         state.u = Math.min(1, state.u + (dt * state.speed) / baseSec);
         updateTimeUi();
         if (ts - state.lastMapDraw >= 32) {
@@ -1794,10 +1795,13 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const applyData = (data: ChronicleData, span?: GvgWindowSpan) => {
         closeModal();
         state.data = data;
-        const r = mapRange(data.map);
-        state.range = span && span.end > span.start
+        const r = chronicleRange(data);
+        const base = span && span.end > span.start
           ? { t0: span.start, t1: span.end, duration: span.end - span.start }
           : r;
+        // Окно события тоже обрезаем по последнему боевому событию.
+        const end = r.t1 > base.t0 + 5 ? Math.min(base.t1, r.t1) : base.t1;
+        state.range = { t0: base.t0, t1: end, duration: end - base.t0 };
         state.rhythm = buildChronicleRhythm(data, state.range);
         state.beats = buildChronicleBeats(data, state.range);
         state.kpis = chronicleKpis(data);
