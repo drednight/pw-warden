@@ -952,8 +952,29 @@ impl Db {
             return self.stats();
         }
         // v2: каталог пересобран полной распаковкой записей elements.data.
-        if self.meta("catalog_imported_v2").is_none() && self.import_catalog()? {
+        // Каталог переимпортируется, когда меняется его CSV: после обновления
+        // игры справочник пересобирается, а старый флаг больше не мешает.
+        let catalog_stamp = crate::paths::references_dir()
+            .join("elements_id_имена.csv")
+            .metadata()
+            .ok()
+            .map(|m| {
+                format!(
+                    "{}-{}",
+                    m.len(),
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
+        let catalog_fresh = !catalog_stamp.is_empty()
+            && self.meta("catalog_stamp").as_deref() == Some(catalog_stamp.as_str());
+        if !catalog_fresh && self.import_catalog()? {
             self.set_meta("catalog_imported_v2", "1")?;
+            self.set_meta("catalog_stamp", &catalog_stamp)?;
         }
         if self.meta("skills_imported_v2").is_none() && self.import_skill_names()? {
             self.set_meta("skills_imported_v2", "1")?;
