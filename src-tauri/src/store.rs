@@ -12,9 +12,9 @@ use std::sync::OnceLock;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::{Character, EquipmentItem, Guild, Stone, TableData};
+use crate::{Character, CharacterStats, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 5;
@@ -308,6 +308,10 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
         // Таблица revivals (возрождения из команды 29) создаётся идемпотентно
         // в основной схеме; здесь только поднимаем версию.
         version = 21;
+    }
+    if version < 22 {
+        // Таблица character_stats (характеристики из карточки cmd 273).
+        version = 22;
     }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -708,6 +712,35 @@ impl Db {
                  );
                  CREATE INDEX IF NOT EXISTS revivals_session ON revivals(session_id, time);
                  CREATE INDEX IF NOT EXISTS revivals_player ON revivals(player, time);
+                 CREATE TABLE IF NOT EXISTS character_stats (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    character_id INTEGER NOT NULL,
+                    time REAL,
+                    level INTEGER NOT NULL DEFAULT 0,
+                    hp INTEGER NOT NULL DEFAULT 0,
+                    mp INTEGER NOT NULL DEFAULT 0,
+                    attack_level INTEGER NOT NULL DEFAULT 0,
+                    defense_level INTEGER NOT NULL DEFAULT 0,
+                    crit INTEGER NOT NULL DEFAULT 0,
+                    atk_min INTEGER NOT NULL DEFAULT 0,
+                    atk_max INTEGER NOT NULL DEFAULT 0,
+                    matk_min INTEGER NOT NULL DEFAULT 0,
+                    matk_max INTEGER NOT NULL DEFAULT 0,
+                    phys_def INTEGER NOT NULL DEFAULT 0,
+                    def_metal INTEGER NOT NULL DEFAULT 0,
+                    def_wood INTEGER NOT NULL DEFAULT 0,
+                    def_water INTEGER NOT NULL DEFAULT 0,
+                    def_fire INTEGER NOT NULL DEFAULT 0,
+                    def_earth INTEGER NOT NULL DEFAULT 0,
+                    accuracy INTEGER NOT NULL DEFAULT 0,
+                    dodge INTEGER NOT NULL DEFAULT 0,
+                    combat_spirit INTEGER NOT NULL DEFAULT 0,
+                    phys_pen INTEGER NOT NULL DEFAULT 0,
+                    magic_pen INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS character_stats_char ON character_stats(character_id, time);
+                 CREATE INDEX IF NOT EXISTS character_stats_session ON character_stats(session_id, time);
                  CREATE INDEX IF NOT EXISTS damage_session ON damage_hits(session_id, time);
                  CREATE INDEX IF NOT EXISTS damage_cap ON damage_hits(session_id, target, time) WHERE damage=100000;
                  CREATE TABLE IF NOT EXISTS heal_events (
@@ -1041,6 +1074,7 @@ impl Db {
                  DELETE FROM effect_events;
                  DELETE FROM deaths;
                  DELETE FROM revivals;
+                 DELETE FROM character_stats;
                  DELETE FROM positions;
                  DELETE FROM structures;
                  DELETE FROM structure_attacks;
@@ -1674,6 +1708,53 @@ impl Db {
                         text(r, col(&h, "вид")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "значение")).parse::<i64>().unwrap_or(0),
                         text(r, col(&h, "гильдия"))
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Характеристики из карточек игроков (cmd 273).
+        if let Some((h, rows)) = read_table(&tables.join("характеристики_цели.csv")) {
+            let val = |r: &Vec<String>, name: &str| {
+                text(r, col(&h, name)).parse::<i64>().unwrap_or(0)
+            };
+            for r in &rows {
+                let wid = val(r, "WID");
+                if wid == 0 {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO character_stats(session_id,character_id,time,level,hp,mp,
+                       attack_level,defense_level,crit,atk_min,atk_max,matk_min,matk_max,
+                       phys_def,def_metal,def_wood,def_water,def_fire,def_earth,accuracy,
+                       dodge,combat_spirit,phys_pen,magic_pen)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+                    params![
+                        sid,
+                        wid,
+                        text(r, col(&h, "время")).parse::<f64>().ok(),
+                        val(r, "уровень"),
+                        val(r, "HP"),
+                        val(r, "MP"),
+                        val(r, "пок. атаки"),
+                        val(r, "пок. защиты"),
+                        val(r, "крит %"),
+                        val(r, "физ. атака мин"),
+                        val(r, "физ. атака макс"),
+                        val(r, "маг. атака мин"),
+                        val(r, "маг. атака макс"),
+                        val(r, "физ. защита"),
+                        val(r, "защ. металл"),
+                        val(r, "защ. дерево"),
+                        val(r, "защ. вода"),
+                        val(r, "защ. огонь"),
+                        val(r, "защ. земля"),
+                        val(r, "меткость"),
+                        val(r, "уклонение"),
+                        val(r, "боевой дух"),
+                        val(r, "физ. пробивание"),
+                        val(r, "маг. пробивание")
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -2346,6 +2427,58 @@ impl Db {
             }
         }
 
+        // Последняя карточка характеристик каждого персонажа (cmd 273).
+        let mut stats_map: BTreeMap<u32, CharacterStats> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT character_id,time,level,hp,mp,attack_level,defense_level,crit,
+                            atk_min,atk_max,matk_min,matk_max,phys_def,def_metal,def_wood,
+                            def_water,def_fire,def_earth,accuracy,dodge,combat_spirit,
+                            phys_pen,magic_pen,
+                            COALESCE((SELECT s.path FROM sessions s WHERE s.id=character_stats.session_id),'')
+                     FROM character_stats ORDER BY time",
+                )
+                .map_err(|e| e.to_string())?;
+            let it = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        CharacterStats {
+                            time: r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
+                            level: r.get(2)?,
+                            hp: r.get(3)?,
+                            mp: r.get(4)?,
+                            attack_level: r.get(5)?,
+                            defense_level: r.get(6)?,
+                            crit: r.get(7)?,
+                            atk_min: r.get(8)?,
+                            atk_max: r.get(9)?,
+                            matk_min: r.get(10)?,
+                            matk_max: r.get(11)?,
+                            phys_def: r.get(12)?,
+                            def_metal: r.get(13)?,
+                            def_wood: r.get(14)?,
+                            def_water: r.get(15)?,
+                            def_fire: r.get(16)?,
+                            def_earth: r.get(17)?,
+                            accuracy: r.get(18)?,
+                            dodge: r.get(19)?,
+                            combat_spirit: r.get(20)?,
+                            phys_pen: r.get(21)?,
+                            magic_pen: r.get(22)?,
+                            session: r.get(23)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (id, st) in it.flatten() {
+                // ORDER BY time: остаётся самая свежая карточка.
+                stats_map.insert(id, st);
+            }
+        }
+
         let mut stmt = self
             .conn
             .prepare("SELECT id,nickname,class,guild_id,level,post,merit FROM characters ORDER BY id")
@@ -2365,6 +2498,7 @@ impl Db {
                     class_history: Vec::new(),
                     clan_history: Vec::new(),
                     equipment: Vec::new(),
+                    stats: None,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2458,6 +2592,7 @@ impl Db {
                 })
                 .collect();
             c.equipment = equipment.get(&c.id).cloned().unwrap_or_default();
+            c.stats = stats_map.remove(&c.id);
             out.push(c);
         }
         Ok(out)

@@ -4,7 +4,7 @@ import { mountGrid } from "../components/grid";
 import type { Character, Guild, PageResult, TableData } from "../types";
 import { esc, mskTime } from "../util";
 
-const CARD_TABS = ["Личность", "Снаряжение", "Предметы", "Чат"] as const;
+const CARD_TABS = ["Личность", "Снаряжение", "Предметы", "Чат", "Характеристики"] as const;
 
 const CLASS_COLOR: Record<string, string> = {
   Воин: "#f87171", Маг: "#a78bfa", Шаман: "#fb923c", Друид: "#4ade80",
@@ -339,6 +339,40 @@ function cardHtml(
     chat && chat.rows.length
       ? `<div class="chatlines">${chat.rows.map((r) => `<div class="chatline"><span class="tm">${esc(r[0] ?? "")}</span>${esc(r[7] ?? r[5] ?? r[r.length - 1] ?? "")}</div>`).join("")}</div>`
       : `<div class="muted" style="font-size:12px">Реплик этого игрока в записях нет.</div>`,
+    (() => {
+      const s = c.stats;
+      if (!s) {
+        return `<div class="empty" style="padding:18px"><b>Характеристик нет</b><span class="muted" style="font-size:12px">Карточка игрока (cmd 273) в записях не открывалась.</span></div>`;
+      }
+      const when = s.time
+        ? new Date((s.time + 3 * 3600) * 1000).toISOString().slice(0, 16).replace("T", " ")
+        : "—";
+      const rows: [string, string][] = [
+        ["Уровень", String(s.level)],
+        ["Здоровье", String(s.hp)],
+        ["Мана", String(s.mp)],
+        ["Показатель атаки", String(s.attack_level)],
+        ["Показатель защиты", String(s.defense_level)],
+        ["Шанс крита", `${s.crit}%`],
+        ["Физ. атака", `${s.atk_min}–${s.atk_max}`],
+        ["Маг. атака", `${s.matk_min}–${s.matk_max}`],
+        ["Физ. защита", String(s.phys_def)],
+        ["Защита: металл", String(s.def_metal)],
+        ["Защита: дерево", String(s.def_wood)],
+        ["Защита: вода", String(s.def_water)],
+        ["Защита: огонь", String(s.def_fire)],
+        ["Защита: земля", String(s.def_earth)],
+        ["Меткость", String(s.accuracy)],
+        ["Уклонение", String(s.dodge)],
+        ["Боевой дух", String(s.combat_spirit)],
+        ["Физ. пробивание", String(s.phys_pen)],
+        ["Маг. пробивание", String(s.magic_pen)],
+      ];
+      return `<div class="kv">
+          ${rows.map(([k, v]) => `<span class="k">${esc(k)}</span><span class="v">${esc(v)}</span>`).join("")}
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:6px">Из карточки игрока (cmd 273) · ${esc(when)} МСК · ${esc(s.session)}</div>`;
+    })(),
   ];
   return `
     <h3>Карточка персонажа</h3>

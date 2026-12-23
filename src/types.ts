@@ -83,6 +83,35 @@ export interface Character {
   clan_history: string[];
   /** Экипировка из последней карточки 30504. */
   equipment?: EquipmentItem[];
+  /** Характеристики из последней открытой карточки (cmd 273). */
+  stats?: CharacterStats;
+}
+
+export interface CharacterStats {
+  time: number;
+  /** Запись, из которой карточка. */
+  session: string;
+  level: number;
+  hp: number;
+  mp: number;
+  attack_level: number;
+  defense_level: number;
+  crit: number;
+  atk_min: number;
+  atk_max: number;
+  matk_min: number;
+  matk_max: number;
+  phys_def: number;
+  def_metal: number;
+  def_wood: number;
+  def_water: number;
+  def_fire: number;
+  def_earth: number;
+  accuracy: number;
+  dodge: number;
+  combat_spirit: number;
+  phys_pen: number;
+  magic_pen: number;
 }
 
 export interface Guild {

@@ -130,6 +130,34 @@ pub struct EquipmentItem {
     pub(crate) session: String,
 }
 
+/// Характеристики персонажа из карточки (cmd 273), последняя запись.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CharacterStats {
+    pub(crate) time: f64,
+    pub(crate) session: String,
+    pub(crate) level: i64,
+    pub(crate) hp: i64,
+    pub(crate) mp: i64,
+    pub(crate) attack_level: i64,
+    pub(crate) defense_level: i64,
+    pub(crate) crit: i64,
+    pub(crate) atk_min: i64,
+    pub(crate) atk_max: i64,
+    pub(crate) matk_min: i64,
+    pub(crate) matk_max: i64,
+    pub(crate) phys_def: i64,
+    pub(crate) def_metal: i64,
+    pub(crate) def_wood: i64,
+    pub(crate) def_water: i64,
+    pub(crate) def_fire: i64,
+    pub(crate) def_earth: i64,
+    pub(crate) accuracy: i64,
+    pub(crate) dodge: i64,
+    pub(crate) combat_spirit: i64,
+    pub(crate) phys_pen: i64,
+    pub(crate) magic_pen: i64,
+}
+
 #[derive(Serialize, Default)]
 pub struct Character {
     pub(crate) id: u32,
@@ -148,6 +176,8 @@ pub struct Character {
     pub(crate) clan_history: Vec<String>,
     /// Экипировка из последней карточки 30504.
     pub(crate) equipment: Vec<EquipmentItem>,
+    /// Характеристики из последней открытой карточки (cmd 273).
+    pub(crate) stats: Option<CharacterStats>,
 }
 
 #[derive(Serialize)]
