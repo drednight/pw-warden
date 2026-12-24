@@ -100,6 +100,8 @@ impl KeyStore {
     pub fn add_line(&mut self, line: &str) -> bool {
         match parse_line(line) {
             Some(e) => {
+                // Для одного соединения актуален последний выведенный ключ.
+                self.entries.retain(|old| old.conn != e.conn);
                 self.entries.push(e);
                 true
             }
@@ -165,5 +167,27 @@ impl KeyStore {
                     })
                     .cloned()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_line_replaces_key_for_same_connection() {
+        let mut store = KeyStore::new(None);
+        assert!(store.add_line("conn=1.2.3.4:29000-5.6.7.8:60002|kc=aaaa|ks=bbbb"));
+        assert!(store.add_line("conn=1.2.3.4:29000-5.6.7.8:60002|kc=cccc|ks=dddd"));
+        assert_eq!(store.entries.len(), 1);
+        let conn = ConnKey {
+            server_ip: [1, 2, 3, 4],
+            server_port: 29000,
+            client_ip: [5, 6, 7, 8],
+            client_port: 60002,
+        };
+        let entry = store.lookup(&conn).expect("ключ соединения");
+        assert_eq!(entry.kc, vec![0xcc, 0xcc]);
+        assert_eq!(entry.ks, vec![0xdd, 0xdd]);
     }
 }

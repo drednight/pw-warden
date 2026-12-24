@@ -7,7 +7,7 @@
 //! где `crand` — первые 16 байт расшифрованного клиентского потока после
 //! рукопожатия (начало `02 12 10`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -15,6 +15,7 @@ use pwcap::crypto::Rc4;
 use pwcap::net::{parse_frame, ConnKey, Segment};
 use pwcap::stream::Reassembler;
 
+#[derive(Debug)]
 pub struct DerivedKey {
     pub conn: String,
     pub kc: [u8; 16],
@@ -89,6 +90,7 @@ fn derive_inner(path: &Path, max_bytes: Option<u64>) -> Vec<DerivedKey> {
                 s2c: Reassembler::new(),
                 cli: Vec::new(),
                 srv: Vec::new(),
+                own: None,
             });
         let (out, _) = if to_server {
             s.c2s.add(seg.seq, &seg.payload, seg.flags & pwcap::net::SYN != 0)
@@ -103,25 +105,30 @@ fn derive_inner(path: &Path, max_bytes: Option<u64>) -> Vec<DerivedKey> {
     }
 
     // Ключи, выведенные из рукопожатий: (время соединения, kc, ks).
+    // У каждого клиента своя сессия и свой ключ; соединение со своим
+    // рукопожатием всегда берёт собственный ключ, а не ключ другого клиента.
     let mut derived: Vec<(f64, [u8; 16], [u8; 16], String)> = Vec::new();
-    for s in sessions.values() {
+    for s in sessions.values_mut() {
         if let Some((kc, ks, ident)) = derive_one(&s.cli, &s.srv) {
+            s.own = Some((kc, ks, ident.clone()));
             derived.push((s.first_ts, kc, ks, ident));
         }
     }
     derived.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    // Ключ сессии общий для всех соединений: каждому соединению — последний
-    // ключ, выведенный до его начала.
+    // Если рукопожатия соединения в записи нет (например, запись началась
+    // посреди сессии), ему достаётся последний ключ, выведенный до его начала.
     let mut out: HashMap<String, DerivedKey> = HashMap::new();
     for s in sessions.values() {
-        let pick = derived
+        let fallback = derived
             .iter()
             .rev()
             .find(|(t, _, _, _)| *t <= s.first_ts + 0.001)
             .or_else(|| derived.first());
-        let Some((_, kc, ks, ident)) = pick else {
-            continue;
+        let (kc, ks, ident) = match (&s.own, fallback) {
+            (Some((kc, ks, ident)), _) => (kc, ks, ident),
+            (None, Some((_, kc, ks, ident))) => (kc, ks, ident),
+            (None, None) => continue,
         };
         out.insert(
             conn_str(&s.conn),
@@ -155,6 +162,7 @@ struct Session {
     s2c: Reassembler,
     cli: Vec<u8>,
     srv: Vec<u8>,
+    own: Option<([u8; 16], [u8; 16], String)>,
 }
 
 /// Инкрементальный вывод ключей из живого потока сегментов.
@@ -165,8 +173,8 @@ struct Session {
 /// расшифровкой во время записи.
 pub struct LiveDeriver {
     sessions: HashMap<([u8; 4], u16, [u8; 4], u16), Session>,
-    /// Для каких соединений уже выведен собственный ключ.
-    own_derived: HashSet<([u8; 4], u16, [u8; 4], u16)>,
+    /// Собственный ключ соединения, выведенный из его рукопожатия.
+    own_keys: HashMap<([u8; 4], u16, [u8; 4], u16), ([u8; 16], [u8; 16], String)>,
     derived: Vec<(f64, [u8; 16], [u8; 16], String)>,
     emitted: HashMap<String, ([u8; 16], [u8; 16])>,
 }
@@ -181,7 +189,7 @@ impl LiveDeriver {
     pub fn new() -> Self {
         LiveDeriver {
             sessions: HashMap::new(),
-            own_derived: HashSet::new(),
+            own_keys: HashMap::new(),
             derived: Vec::new(),
             emitted: HashMap::new(),
         }
@@ -219,7 +227,7 @@ impl LiveDeriver {
             let new_syn = to_server && seg.flags & pwcap::net::SYN != 0 && seg.flags & pwcap::net::ACK == 0;
             if new_syn && !old.c2s.same_connection_syn(seg.seq) {
                 self.sessions.remove(&key);
-                self.own_derived.remove(&key);
+                self.own_keys.remove(&key);
             }
         }
         let is_new = !self.sessions.contains_key(&key);
@@ -230,6 +238,7 @@ impl LiveDeriver {
             s2c: Reassembler::new(),
             cli: Vec::new(),
             srv: Vec::new(),
+            own: None,
         });
         let (out, _) = if to_server {
             s.c2s
@@ -244,9 +253,9 @@ impl LiveDeriver {
             extend_capped(&mut s.srv, &out);
         }
         let mut changed = false;
-        if !self.own_derived.contains(&key) {
+        if !self.own_keys.contains_key(&key) {
             if let Some((kc, ks, ident)) = derive_one(&s.cli, &s.srv) {
-                self.own_derived.insert(key);
+                self.own_keys.insert(key, (kc, ks, ident.clone()));
                 let first_ts = s.first_ts;
                 self.derived.push((first_ts, kc, ks, ident));
                 self.derived.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -256,15 +265,20 @@ impl LiveDeriver {
         if !changed && !is_new {
             return Vec::new();
         }
+        let earliest = self.derived.first().map(|d| d.0).unwrap_or(f64::MAX);
         let mut out_keys = Vec::new();
-        for sess in self.sessions.values() {
-            let pick = self
-                .derived
-                .iter()
-                .rev()
-                .find(|(t, _, _, _)| *t <= sess.first_ts + 0.001)
-                .or_else(|| self.derived.first());
-            let Some((_, kc, ks, ident)) = pick else {
+        for (sess_key, sess) in &self.sessions {
+            let pick = if let Some((kc, ks, ident)) = self.own_keys.get(sess_key) {
+                Some((kc, ks, ident))
+            } else if sess.first_ts <= earliest + 0.001 {
+                // Соединение старше первого рукопожатия: это вспомогательное
+                // соединение того же клиента либо запись началась после входа.
+                // Новым соединениям чужой ключ не навязываем — ждём свой.
+                self.derived.first().map(|(_, kc, ks, ident)| (kc, ks, ident))
+            } else {
+                None
+            };
+            let Some((kc, ks, ident)) = pick else {
                 continue;
             };
             let conn_str = conn_str(&sess.conn);
@@ -541,6 +555,104 @@ mod tests {
     #[test]
     fn md5_abc() {
         assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn live_deriver_does_not_give_previous_client_key_to_new_connection() {
+        use pwcap::crypto::Rc4;
+        use pwcap::net::{Segment, ACK, SYN};
+
+        fn build_handshake(ident: &[u8], seed: u8) -> (Vec<u8>, Vec<u8>, [u8; 16], [u8; 16]) {
+            let mut srv = vec![0u8; 40];
+            srv[0] = 0x01;
+            srv[1] = (40 - 2) as u8;
+            srv[2] = 0x10;
+            srv[20] = 0x01;
+            srv[24..38].fill(b'A');
+            let srand = [seed; 16];
+            srv.extend_from_slice(&[0x02, 0x12, 0x10]);
+            srv.extend_from_slice(&srand);
+            srv.push(0);
+
+            let resp = [seed ^ 0x55; 16];
+            let mut cli = vec![0x03, 0, ident.len() as u8];
+            cli.extend_from_slice(ident);
+            cli.push(resp.len() as u8);
+            cli.extend_from_slice(&resp);
+            cli.extend_from_slice(&[0x00, 0x04, 0xff, 0xff, 0xff, 0xff]);
+            cli[1] = (cli.len() - 2) as u8;
+            let login_len = cli.len();
+            let kc = hmac_md5(ident, &[resp.as_slice(), srand.as_slice()].concat());
+            let crand = [seed ^ 0xaa; 16];
+            let mut plain = vec![0x02, 0x12, 0x10];
+            plain.extend_from_slice(&crand);
+            let encrypted = Rc4::new(&kc).crypt_vec(&plain);
+            cli.extend_from_slice(&encrypted);
+            let ks = hmac_md5(ident, &[resp.as_slice(), crand.as_slice()].concat());
+            assert!(login_len > 8);
+            (cli, srv, kc, ks)
+        }
+
+        fn seg(port: u16, client: bool, seq: u32, flags: u8, payload: &[u8], ts: f64) -> Segment {
+            if client {
+                Segment {
+                    ts,
+                    src: [192, 168, 0, 5],
+                    sport: port,
+                    dst: [92, 38, 244, 103],
+                    dport: 29000,
+                    seq,
+                    ack: 0,
+                    flags,
+                    payload: payload.to_vec(),
+                }
+            } else {
+                Segment {
+                    ts,
+                    src: [92, 38, 244, 103],
+                    sport: 29000,
+                    dst: [192, 168, 0, 5],
+                    dport: port,
+                    seq,
+                    ack: 0,
+                    flags,
+                    payload: payload.to_vec(),
+                }
+            }
+        }
+
+        let (cli_a, srv_a, kc_a, ks_a) = build_handshake(b"first-acc", 1);
+        let (cli_b, srv_b, kc_b, ks_b) = build_handshake(b"second-acc", 2);
+        assert_ne!(kc_a, kc_b);
+
+        let mut deriver = LiveDeriver::new();
+        assert!(deriver.feed(&seg(60001, true, 100, SYN, &[], 1.0)).is_empty());
+        assert!(deriver.feed(&seg(60001, false, 500, SYN, &[], 1.01)).is_empty());
+        assert!(deriver.feed(&seg(60001, true, 101, ACK, &cli_a, 1.1)).is_empty());
+        let first = deriver.feed(&seg(60001, false, 501, ACK, &srv_a, 1.2));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].conn, "92.38.244.103:29000-192.168.0.5:60001");
+        assert_eq!(first[0].kc, kc_a);
+        assert_eq!(first[0].ks, ks_a);
+
+        // Второй клиент подключился до своего рукопожатия: чужой ключ ему не выдаём.
+        let before_b_handshake = deriver.feed(&seg(60002, true, 200, SYN, &[], 2.0));
+        assert!(
+            before_b_handshake
+                .iter()
+                .all(|k| k.conn != "92.38.244.103:29000-192.168.0.5:60002"),
+            "второму клиенту назначен чужой ключ: {before_b_handshake:?}"
+        );
+        assert!(deriver.feed(&seg(60002, false, 700, SYN, &[], 2.01)).is_empty());
+        assert!(deriver.feed(&seg(60002, true, 201, ACK, &cli_b, 2.1)).is_empty());
+        let second = deriver.feed(&seg(60002, false, 701, ACK, &srv_b, 2.2));
+        let row = second
+            .iter()
+            .find(|k| k.conn == "92.38.244.103:29000-192.168.0.5:60002")
+            .expect("ключ второго клиента не выведен");
+        assert_eq!(row.kc, kc_b);
+        assert_eq!(row.ks, ks_b);
+        assert_eq!(row.ident, "second-acc");
     }
 
     #[test]

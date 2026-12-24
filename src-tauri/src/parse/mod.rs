@@ -11,6 +11,7 @@ pub mod deaths;
 pub mod effects;
 pub mod heals;
 pub mod frame;
+pub mod icon_states;
 pub mod incremental;
 pub mod meta;
 pub mod positions;

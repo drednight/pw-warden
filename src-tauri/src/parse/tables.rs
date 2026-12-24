@@ -338,10 +338,10 @@ fn find_magic(b: &[u8]) -> Vec<usize> {
 }
 
 pub fn class_name(v: u8) -> String {
-    const NAMES: [&str; 17] = [
+    const NAMES: [&str; 18] = [
         "Воин", "Маг", "Шаман", "Друид", "Оборотень", "Убийца", "Лучник", "Жрец",
         "Страж", "Мистик", "Призрак", "Жнец", "Стрелок", "Паладин", "Странник", "Бард",
-        "Дух Крови",
+        "Дух Крови", "Гвардеец",
     ];
     NAMES.get(v as usize).copied().unwrap_or("").to_string()
 }
@@ -1322,6 +1322,7 @@ mod tests {
     #[test]
     fn class_and_post_names() {
         assert_eq!(class_name(13), "Паладин");
+        assert_eq!(class_name(17), "Гвардеец");
         assert_eq!(post_name(2), "Мастер");
         assert_eq!(class_name(99), "");
     }

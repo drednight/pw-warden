@@ -48,13 +48,15 @@ fn observer_id(data: &[u8], packets: &[frame::Pkt]) -> u32 {
     0
 }
 
-/// Все уникальные серверные потоки записи: номер потока и файл.
+/// Все серверные потоки записи: номер потока и файл.
+/// Не склеиваем потоки по одинаковому началу: у разных персонажей может
+/// совпадать префикс, но это разные соединения.
 fn stream_paths(dir: &Path) -> Vec<(usize, PathBuf)> {
     let base = dir.join("расшифровка");
     let Ok(rd) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
-    let mut by_prefix: BTreeMap<Vec<u8>, (u64, usize, PathBuf)> = BTreeMap::new();
+    let mut out: Vec<(usize, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let (idx, path) = if name == "s2c.bin" {
@@ -65,25 +67,11 @@ fn stream_paths(dir: &Path) -> Vec<(usize, PathBuf)> {
         } else {
             continue;
         };
-        let Ok(f) = std::fs::File::open(&path) else { continue };
-        use std::io::Read;
-        let mut prefix = Vec::new();
-        let _ = f.take(64 * 1024).read_to_end(&mut prefix);
-        if prefix.is_empty() {
-            continue;
-        }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        match by_prefix.get(&prefix) {
-            Some((old_size, _, _)) if *old_size >= size => {}
-            _ => {
-                by_prefix.insert(prefix, (size, idx, path));
-            }
+        if size > 0 {
+            out.push((idx, path));
         }
     }
-    let mut out: Vec<(usize, PathBuf)> = by_prefix
-        .into_values()
-        .map(|(_, idx, path)| (idx, path))
-        .collect();
     out.sort_by_key(|(idx, _)| *idx);
     out
 }
@@ -322,5 +310,22 @@ mod tests {
         let (has, counts) = gem_counts(&e);
         assert!(!has);
         assert_eq!(counts, [None, None, None]);
+    }
+
+    #[test]
+    fn stream_paths_keeps_streams_with_same_prefix() {
+        let dir = std::env::temp_dir().join(format!("pw-gems-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let decoded = dir.join("расшифровка");
+        std::fs::create_dir_all(&decoded).unwrap();
+        std::fs::write(decoded.join("s2c_1.bin"), b"same-prefix-1").unwrap();
+        std::fs::write(decoded.join("s2c_2.bin"), b"same-prefix-2").unwrap();
+        let paths = stream_paths(&dir);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2133,6 +2133,10 @@ fn live_decoder_loop(
     let mut key_pairs: HashSet<([u8; 16], [u8; 16])> = HashSet::new();
     let mut frames = 0u64;
     let mut last_times = Instant::now();
+    // Ключи записи сохраняем и рядом с её pcap: глобальный keys.txt может
+    // обновляться другими соединениями с тем же 4-tuple, а локальная копия
+    // нужна, чтобы старую запись можно было надёжно расшифровать позже.
+    let local_keys_path = streams_dir.parent().map(|dir| dir.join("ключи.txt"));
     let write_times = |times: &Arc<Mutex<BTreeMap<usize, PacketTimes>>>, dir: &Path| {
         let Ok(t) = times.lock() else { return };
         if t.is_empty() {
@@ -2171,6 +2175,9 @@ fn live_decoder_loop(
                             ));
                         }
                         let _ = merge_key_lines(&keys_path, lines.clone());
+                        if let Some(local) = &local_keys_path {
+                            let _ = merge_key_lines(local, lines.clone());
+                        }
                         if let Some(ks) = engine.keystore_mut() {
                             for line in &lines {
                                 ks.add_line(line);
@@ -2801,6 +2808,27 @@ fn stop_capture_inner(state: &CaptureState) -> Result<Option<String>, String> {
             let _ = w.flush();
         }
         let _ = h.live_thread.join();
+        // Дополнительно выводим ключи из полного pcap и сохраняем их рядом с
+        // записью: живой вывод мог не успеть обработать хвост или рукопожатие,
+        // а локальная копия защищает запись от перезаписи глобального keys.txt.
+        if let Some(dir) = h.pcap.parent() {
+            let derived = pwkeys::derive(&h.pcap);
+            if !derived.is_empty() {
+                let lines: Vec<String> = derived
+                    .iter()
+                    .map(|k| {
+                        format!(
+                            "conn={}|kc={}|ks={}",
+                            k.conn,
+                            pwkeys::hex(&k.kc),
+                            pwkeys::hex(&k.ks)
+                        )
+                    })
+                    .collect();
+                let _ = merge_key_lines(&dir.join("ключи.txt"), lines.clone());
+                let _ = merge_key_lines(&paths::keys_path(), lines);
+            }
+        }
         return Ok(Some(h.pcap.display().to_string()));
     }
     Ok(None)
@@ -5418,39 +5446,46 @@ fn decode_to_with_progress<F: Fn(&str, Option<u8>)>(
     if let Some(parent) = keys.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Готовая запись от PW Warden Recorder несёт ключи рядом с pcap:
-    // подхватываем их, чтобы не импортировать вручную.
+    // Ключи конкретной записи лежат рядом с её pcap (`ключи.txt`). Это
+    // основной источник для расшифровки: глобальный keys.txt может содержать
+    // ключ другого соединения с тем же 4-tuple.
     let local_keys = out.join("ключи.txt");
-    let has_local_keys = local_keys.is_file();
-    if has_local_keys {
-        let _ = import_keys(local_keys.display().to_string());
-    }
     // Ключи из рукопожатия этой записи: без них серверный поток не читается.
-    // При продолжении рукопожатие уже позади, а найденные ключи лежат в keys.txt,
-    // поэтому весь pcap заново ради этого не читаем.
+    // При продолжении рукопожатие уже позади, а найденные ключи лежат в
+    // локальном/глобальном keys.txt, поэтому весь pcap заново не читаем.
+    let mut derived_lines: Vec<String> = Vec::new();
     let derived_n = if resuming {
         0
     } else {
         let derived = pwkeys::derive(Path::new(&path));
-        let n = derived.len();
-        if n > 0 {
-            let lines = derived
-                .iter()
-                .map(|k| {
-                    format!(
-                        "conn={}|kc={}|ks={}",
-                        k.conn,
-                        pwkeys::hex(&k.kc),
-                        pwkeys::hex(&k.ks)
-                    )
-                })
-                .collect::<Vec<_>>();
-            let _ = merge_key_lines(&keys, lines);
+        derived_lines = derived
+            .iter()
+            .map(|k| {
+                format!(
+                    "conn={}|kc={}|ks={}",
+                    k.conn,
+                    pwkeys::hex(&k.kc),
+                    pwkeys::hex(&k.ks)
+                )
+            })
+            .collect();
+        if !derived_lines.is_empty() {
+            // Сохраняем ключи в папке записи для будущих переразборов.
+            let _ = merge_key_lines(&local_keys, derived_lines.clone());
         }
-        n
+        derived.len()
     };
     on_stage("decode", Some(0));
-    let store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
+    let mut store = pwcap::KeyStore::new(Some(&keys.display().to_string()));
+    let local_key_lines = key_lines_from_file(&local_keys);
+    let has_local_keys = !local_key_lines.is_empty();
+    for line in &local_key_lines {
+        // Локальный ключ перекрывает глобальный для этого же соединения.
+        store.add_line(line);
+    }
+    for line in &derived_lines {
+        store.add_line(line);
+    }
     let keys_known = !store.entries.is_empty();
     let start_offset = checkpoint.as_ref().map(|(c, _)| c.offset).unwrap_or(24);
     let frames_done = checkpoint.as_ref().map(|(c, _)| c.frames).unwrap_or(0);
@@ -6877,35 +6912,61 @@ fn gvg_mark(state: tauri::State<DbState>, date: String, marked: Option<bool>) ->
     }
 }
 
-/// Дописать строки `conn=...` в keys.txt, не дублируя соединения.
+fn key_conn(line: &str) -> Option<&str> {
+    line.strip_prefix("conn=")
+        .and_then(|rest| rest.split('|').next())
+        .filter(|conn| !conn.is_empty())
+}
+
+/// Дописать/заменить строки `conn=...` в keys.txt.
+///
+/// Если для соединения уже была строка (например, сначала записался чужой
+/// ключ), она заменяется новой, а не игнорируется.
 fn merge_key_lines(dst: &Path, lines: impl IntoIterator<Item = String>) -> Result<usize, String> {
-    let mut text = std::fs::read_to_string(dst).unwrap_or_default();
-    let mut known: BTreeSet<String> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("conn="))
-        .map(|r| r.split('|').next().unwrap_or("").to_string())
-        .filter(|k| !k.is_empty())
-        .collect();
-    let mut added = 0usize;
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let existing = std::fs::read_to_string(dst).unwrap_or_default();
+    for line in existing.lines().filter(|line| !line.trim().is_empty()) {
+        if let Some(conn) = key_conn(line) {
+            let conn = conn.to_string();
+            if let Some(&i) = index.get(&conn) {
+                ordered[i].1 = line.to_string();
+            } else {
+                index.insert(conn.clone(), ordered.len());
+                ordered.push((conn, line.to_string()));
+            }
+        } else {
+            ordered.push((String::new(), line.to_string()));
+        }
+    }
+    let mut changed = 0usize;
     for line in lines {
         let line = line.trim();
-        let Some(rest) = line.strip_prefix("conn=") else { continue };
-        let conn = rest.split('|').next().unwrap_or("").to_string();
-        if conn.is_empty() || !known.insert(conn) {
+        let Some(conn) = key_conn(line).map(str::to_string) else {
             continue;
+        };
+        if let Some(&i) = index.get(&conn) {
+            if ordered[i].1 != line {
+                ordered[i].1 = line.to_string();
+                changed += 1;
+            }
+        } else {
+            index.insert(conn.clone(), ordered.len());
+            ordered.push((conn, line.to_string()));
+            changed += 1;
         }
-        if !text.ends_with('\n') && !text.is_empty() {
-            text.push('\n');
+    }
+    if changed > 0 {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        text.push_str(line);
-        text.push('\n');
-        added += 1;
+        let text: String = ordered
+            .into_iter()
+            .map(|(_, line)| format!("{line}\n"))
+            .collect();
+        std::fs::write(dst, text).map_err(|e| e.to_string())?;
     }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(dst, text).map_err(|e| e.to_string())?;
-    Ok(added)
+    Ok(changed)
 }
 
 /// Импортировать ключи из файла в локальный keys.txt (старые записи не удаляются).
@@ -6975,21 +7036,29 @@ fn derive_keys(dir: Option<String>) -> Result<String, String> {
         if !derived.is_empty() {
             with_keys += 1;
         }
-        for k in derived {
-            lines.push(format!(
-                "conn={}|kc={}|ks={}",
-                k.conn,
-                pwkeys::hex(&k.kc),
-                pwkeys::hex(&k.ks)
-            ));
+        let folder_lines: Vec<String> = derived
+            .iter()
+            .map(|k| {
+                format!(
+                    "conn={}|kc={}|ks={}",
+                    k.conn,
+                    pwkeys::hex(&k.kc),
+                    pwkeys::hex(&k.ks)
+                )
+            })
+            .collect();
+        if !folder_lines.is_empty() {
+            let _ = merge_key_lines(&folder.join("ключи.txt"), folder_lines.clone());
+            lines.extend(folder_lines);
         }
     }
     let dst = paths::keys_path();
     let added = merge_key_lines(&dst, lines)?;
     Ok(format!(
-        "записей просмотрено: {}; с ключами: {}; добавлено ключей: {} → {}",
+        "записей просмотрено: {}; с ключами: {}; ключей в локальных файлах и {}: {} → {}",
         folders.len(),
         with_keys,
+        dst.file_name().and_then(|s| s.to_str()).unwrap_or("keys.txt"),
         added,
         dst.display()
     ))
@@ -7046,9 +7115,13 @@ fn recover_key(dir: String) -> Result<String, String> {
         return Err("в записи нет TCP-потоков порта 29000".into());
     }
     let keys_path = paths::keys_path();
-    let store = pwcap::KeyStore::new(Some(&keys_path.display().to_string()));
+    let mut store = pwcap::KeyStore::new(Some(&keys_path.display().to_string()));
+    // Локальные ключи записи приоритетнее глобального keys.txt.
+    for line in key_lines_from_file(&Path::new(&dir).join("ключи.txt")) {
+        store.add_line(&line);
+    }
     if store.entries.is_empty() {
-        return Err(format!("нет ключей в {}", keys_path.display()));
+        return Err(format!("нет ключей в {} или в папке записи", keys_path.display()));
     }
 
     // Лучший вариант: (ключ, сдвиг, длина цепочки, соединение).
@@ -7443,10 +7516,11 @@ mod tests {
         }
         for m in &selected {
             println!(
-                "БОЙ {} поток {} · команды {:?} · счёт {:?} · начало {:?} · время {} · урон {} · скрипт {} ({} уд.) · лечение {} событ. · прим. 85: {} · эффектов 139: {} · поддержка: {}",
+                "БОЙ {} поток {} · команды {:?} · счёт {:?} · начало {:?} · время {} · урон {} · скрипт {} ({} уд.) · лечение {} событ. · прим. 85: {} · эффектов 139: {} · статусов 125: {} · поддержка: {}",
                 m.session, m.stream, m.teams, m.score, m.started_at, m.duration, m.hits,
                 m.script_damage, m.script_hits,
                 m.heal_events.len(), m.heal_casts.len(), m.effects.len(),
+                m.status_events.len(),
                 m.support_casts.len()
             );
             for p in &m.participants {
@@ -9174,7 +9248,7 @@ mod tests {
 
     #[test]
     fn merge_keys_dedups_connections() {
-        let dir = std::env::temp_dir().join(format!("pw-keys-{}-{}", std::process::id(), now_uniq()));
+        let dir = std::env::temp_dir().join(format!("pw-keys-dedup-{}-{}", std::process::id(), now_uniq()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.txt");
         std::fs::write(&path, "conn=a|kc=11|ks=22\n").unwrap();
@@ -9190,6 +9264,21 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("conn=a").count(), 1);
         assert!(text.contains("conn=b|kc=33|ks=44"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_key_lines_replaces_key_for_same_connection() {
+        let dir = std::env::temp_dir().join(format!("pw-keys-replace-{}-{}", std::process::id(), now_uniq()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.txt");
+        let wrong = "conn=92.38.244.103:29000-192.168.0.5:60002|kc=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ks=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let right = "conn=92.38.244.103:29000-192.168.0.5:60002|kc=11111111111111111111111111111111|ks=22222222222222222222222222222222";
+        std::fs::write(&path, format!("{wrong}\n")).unwrap();
+        assert_eq!(merge_key_lines(&path, vec![right.to_string()]).unwrap(), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{right}\n"));
+        assert_eq!(merge_key_lines(&path, vec![right.to_string()]).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

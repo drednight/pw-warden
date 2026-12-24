@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::parse::{casts, damage, effects, heals, meta, spawns};
+use crate::parse::{casts, damage, effects, heals, icon_states, meta, spawns};
 use crate::parse::frame::{PacketTimes, Pkt};
 
-const CLASSES: [&str; 17] = [
+const CLASSES: [&str; 18] = [
     "Воин", "Маг", "Шаман", "Друид", "Оборотень", "Убийца", "Лучник", "Жрец", "Страж", "Мистик",
-    "Призрак", "Жнец", "Стрелок", "Паладин", "Странник", "Бард", "Дух Крови",
+    "Призрак", "Жнец", "Стрелок", "Паладин", "Странник", "Бард", "Дух Крови", "Гвардеец",
 ];
 
 /// Смещения блока гильдии внутри записи `PLAYER_INFO_1_LIST` (команда 4).
@@ -64,6 +64,8 @@ pub struct ArenaMatch {
     pub support_casts: Vec<ArenaSupportCast>,
     /// Эффекты навыков на цели (из команды 139) для таймлайна бафов/дебафов.
     pub effects: Vec<ArenaEffectEvent>,
+    /// Снимки активных статусов (иконок) из команды 125.
+    pub status_events: Vec<ArenaStatusSnapshot>,
     /// Применения навыков призыва.
     pub summon_casts: Vec<ArenaSummonCast>,
     /// Урон скриптовых эффектов (команда 603) и число таких ударов.
@@ -193,6 +195,27 @@ pub struct ArenaEffectEvent {
     /// Длительность по описанию навыка (сек); 0 — неизвестна.
     pub duration: f64,
     pub flags: String,
+}
+
+/// Один активный статус из снимка команды 125.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaStatusState {
+    /// ID TeamState (иконка/название в `team_states.json`).
+    pub id: u16,
+    pub params: Vec<i32>,
+    /// Время окончания (Unix-секунды), если сервер его прислал.
+    pub expires_at: Option<u32>,
+    /// Значение/уровень из пары блока 1.7.6.
+    pub value: Option<u32>,
+}
+
+/// Полный список активных статусов персонажа на момент пакета 125.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArenaStatusSnapshot {
+    pub t: Option<f64>,
+    pub target: Option<usize>,
+    pub target_name: String,
+    pub states: Vec<ArenaStatusState>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -722,6 +745,7 @@ fn analyze_stream(
             heal_events: Vec::new(),
             support_casts: Vec::new(),
             effects: Vec::new(),
+            status_events: Vec::new(),
             summon_casts: Vec::new(),
             script_damage: 0,
             script_hits: 0,
@@ -928,6 +952,44 @@ fn analyze_stream(
             .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.skill.cmp(&b.skill))
+    });
+
+    let mut status_events: Vec<ArenaStatusSnapshot> = Vec::new();
+    for s in icon_states::extract(&buf, &packets) {
+        let target = eid2part.get(&s.target).copied().or_else(|| {
+            if Some(s.target) == local_id {
+                local_idx
+            } else {
+                None
+            }
+        });
+        // В бою нужны статусы участников; чужие сущности/питомцы не нужны.
+        if target.is_none() {
+            continue;
+        }
+        let target_name = target
+            .and_then(|i| res.records.get(i).map(|r| r.name.clone()))
+            .unwrap_or_else(|| format!("#{}", s.target));
+        status_events.push(ArenaStatusSnapshot {
+            t: relative_time(s.time, started_abs),
+            target,
+            target_name,
+            states: s
+                .states
+                .into_iter()
+                .map(|st| ArenaStatusState {
+                    id: st.id,
+                    params: st.params,
+                    expires_at: st.expires_at,
+                    value: st.value,
+                })
+                .collect(),
+        });
+    }
+    status_events.sort_by(|a, b| {
+        a.t.unwrap_or(f64::INFINITY)
+            .partial_cmp(&b.t.unwrap_or(f64::INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     let mut death_events: Vec<ArenaDeath> = crate::parse::deaths::extract(&buf, &packets)
@@ -1384,6 +1446,7 @@ fn analyze_stream(
         heal_events,
         support_casts,
         effects: effect_events,
+        status_events,
         summon_casts,
         script_damage,
         script_hits,
@@ -1574,7 +1637,7 @@ fn arena_richness(m: &ArenaMatch) -> usize {
         .filter(|r| r.idx.is_none())
         .map(|r| r.events.len())
         .sum();
-    events + extra + m.heal_events.len() + m.summon_casts.len()
+    events + extra + m.heal_events.len() + m.summon_casts.len() + m.status_events.len()
 }
 
 /// Склеить одинаковые бои из разных записей: считать один раз, оставить более
@@ -1612,14 +1675,21 @@ fn dedupe_matches(matches: Vec<ArenaMatch>) -> Vec<ArenaMatch> {
         }
         let mut best: Option<ArenaMatch> = None;
         let mut copies = Vec::new();
+        let mut fallback_statuses: Vec<ArenaStatusSnapshot> = Vec::new();
         for (i, m) in group.into_iter().enumerate() {
             if i == best_idx {
                 best = Some(m);
             } else {
+                if fallback_statuses.is_empty() && !m.status_events.is_empty() {
+                    fallback_statuses = m.status_events.clone();
+                }
                 copies.push(format!("{} · поток {}", m.session, m.stream));
             }
         }
         let mut kept = best.unwrap();
+        if kept.status_events.is_empty() {
+            kept.status_events = fallback_statuses;
+        }
         kept.merged_sessions = copies;
         out.push(kept);
     }
@@ -1825,6 +1895,7 @@ mod tests {
             heal_events: Vec::new(),
             support_casts: Vec::new(),
             effects: Vec::new(),
+            status_events: Vec::new(),
             summon_casts: Vec::new(),
             script_damage: 0,
             script_hits: 0,

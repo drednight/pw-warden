@@ -384,25 +384,32 @@ impl Session {
             Some(s) => s,
             None => return self.keys.is_some(),
         };
-        let changed = store.refresh(false);
-        // Ключ мог не подойти (например, взят с того же сервера, но другой
-        // сессии). Если keys.txt обновился — пробуем ещё раз.
-        let retry = self.c2s.state == State::Undetected || self.s2c.state == State::Undetected;
-        if self.keys.is_some() && (!changed || !retry) {
-            return true;
+        store.refresh(false);
+        let needs_key = matches!(self.c2s.state, State::Wait | State::Undetected)
+            || matches!(self.s2c.state, State::Wait | State::Undetected);
+        if !needs_key {
+            return self.keys.is_some();
         }
         let found = store.lookup(&self.conn);
-        if let Some(e) = found {
-            let conn = self.conn;
-            let ts = self.t_first;
-            out.push(Out::Event(conn, "ключи найдены".to_string()));
-            // ключи могли появиться позже данных: запустить ждущие направления
-            self.c2s.start_waiting(&e, ts, conn, out);
-            self.s2c.start_waiting(&e, ts, conn, out);
-            self.keys = Some(e);
+        let Some(e) = found else {
+            return self.keys.is_some();
+        };
+        let same = self
+            .keys
+            .as_ref()
+            .is_some_and(|k| k.kc == e.kc && k.ks == e.ks);
+        if same {
             return true;
         }
-        false
+        let conn = self.conn;
+        let ts = self.t_first;
+        out.push(Out::Event(conn, "ключи найдены".to_string()));
+        // Ключ мог появиться позже данных или смениться на верный (например,
+        // сначала был взят ключ с того же сервера от другого клиента).
+        self.c2s.start_waiting(&e, ts, conn, out);
+        self.s2c.start_waiting(&e, ts, conn, out);
+        self.keys = Some(e);
+        true
     }
 
     fn feed(&mut self, d: Dir, seg: &Segment, ks: &mut Option<KeyStore>, out: &mut Vec<Out>) {
@@ -561,7 +568,11 @@ impl Engine {
         let conns: Vec<ConnKey> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.keys.is_none() && (!s.c2s.raw.is_empty() || !s.s2c.raw.is_empty()))
+            .filter(|(_, s)| {
+                (matches!(s.c2s.state, State::Wait | State::Undetected)
+                    || matches!(s.s2c.state, State::Wait | State::Undetected))
+                    && (!s.c2s.raw.is_empty() || !s.s2c.raw.is_empty())
+            })
             .map(|(c, _)| *c)
             .collect();
         for c in conns {

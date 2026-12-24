@@ -557,6 +557,22 @@ export interface ArenaEffectEvent {
   flags: string;
 }
 
+/** Один активный статус из снимка команды 125. */
+export interface ArenaStatusState {
+  id: number;
+  params: number[];
+  expires_at?: number | null;
+  value?: number | null;
+}
+
+/** Полный список активных статусов персонажа из команды 125. */
+export interface ArenaStatusSnapshot {
+  t: number | null;
+  target: number | null;
+  target_name: string;
+  states: ArenaStatusState[];
+}
+
 export interface ArenaMatch {
   session: string;
   session_path: string;
@@ -579,6 +595,7 @@ export interface ArenaMatch {
   heal_events: ArenaHealEvent[];
   support_casts?: ArenaSupportCast[];
   effects?: ArenaEffectEvent[];
+  status_events?: ArenaStatusSnapshot[];
   summon_casts: ArenaSummonCast[];
   script_damage?: number;
   script_hits?: number;

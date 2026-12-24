@@ -1,9 +1,10 @@
 /** «Арена»: бои «Арены Авроры» — команды, счёт, участники, кланы, урон и разбивка. */
 import { arenaPdf, arenaReport, captureStatus, saveHtmlPdf, saveTextFile } from "../api";
 import type { CaptureStatus } from "../api";
-import type { ArenaDeath, ArenaEffectEvent, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaSummonDamage, ArenaObserverDamage, PageResult } from "../types";
+import type { ArenaDeath, ArenaEffectEvent, ArenaHit, ArenaMatch, ArenaPlayer, ArenaReport, ArenaSkillDamage, ArenaStatusSnapshot, ArenaSummonDamage, ArenaObserverDamage, PageResult } from "../types";
 import { esc, mskTime, num } from "../util";
 import { skillIconHtml } from "../skill-icons";
+import { teamStateDesc, teamStateIconHtml, teamStateName } from "../state-icons";
 import {
   DEFAULT_ARENA_CONFIG,
   PERIOD_KINDS,
@@ -84,6 +85,241 @@ function fmtClock(t: number | null | undefined): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+// ---------- активные статусы (команда 125) ----------
+
+interface StatusStat {
+  id: number;
+  total: number;
+  first: number;
+  last: number;
+  count: number;
+}
+
+interface StatusChange {
+  t: number;
+  added: number[];
+  removed: number[];
+}
+
+/** Снимки команды 125 для выбранного участника. */
+function statusSnapshotsFor(m: ArenaMatch, idx: number): ArenaStatusSnapshot[] {
+  const name = m.participants[idx]?.name ?? "";
+  return (m.status_events ?? []).filter(
+    (s) => s.target === idx || (s.target == null && name && s.target_name === name),
+  );
+}
+
+/** Снимки и агрегат по локальному (моему) персонажу боя. */
+function localStatusData(m: ArenaMatch): { idx: number; snaps: ArenaStatusSnapshot[]; stats: StatusStat[] } | null {
+  const idx = m.participants.findIndex((p) => p.local);
+  if (idx < 0) return null;
+  const snaps = statusSnapshotsFor(m, idx);
+  if (!snaps.length) return null;
+  return { idx, snaps, stats: statusStats(snaps, m.duration) };
+}
+
+/** Сколько времени каждый статус висел на персонаже по снимкам 125. */
+function statusStats(snaps: ArenaStatusSnapshot[], duration: number): StatusStat[] {
+  const list = snaps
+    .map((s) => ({ t: Math.max(0, s.t ?? 0), ids: new Set(s.states.map((x) => x.id)) }))
+    .sort((a, b) => a.t - b.t);
+  const endAll = Math.max(duration || 0, ...list.map((x) => x.t), 0);
+  const stats = new Map<number, StatusStat>();
+  const add = (id: number, from: number, to: number) => {
+    const cur = stats.get(id) ?? { id, total: 0, first: from, last: to, count: 0 };
+    cur.total += Math.max(0, to - from);
+    cur.first = Math.min(cur.first, from);
+    cur.last = Math.max(cur.last, to);
+    cur.count += 1;
+    stats.set(id, cur);
+  };
+  const active = new Map<number, number>();
+  for (const cur of list) {
+    for (const [id, since] of [...active]) {
+      if (!cur.ids.has(id)) {
+        add(id, since, cur.t);
+        active.delete(id);
+      }
+    }
+    for (const id of cur.ids) {
+      if (!active.has(id)) active.set(id, cur.t);
+    }
+  }
+  for (const [id, since] of active) add(id, since, endAll);
+  return [...stats.values()].sort((a, b) => b.total - a.total || a.first - b.first || a.id - b.id);
+}
+
+/** Изменения набора статусов между соседними снимками 125. */
+function statusChanges(snaps: ArenaStatusSnapshot[]): StatusChange[] {
+  const out: StatusChange[] = [];
+  let prev = new Set<number>();
+  for (const s of snaps) {
+    const cur = new Set(s.states.map((x) => x.id));
+    const added = [...cur].filter((id) => !prev.has(id));
+    const removed = [...prev].filter((id) => !cur.has(id));
+    if (out.length === 0 || added.length || removed.length) {
+      out.push({ t: Math.max(0, s.t ?? 0), added, removed });
+    }
+    prev = cur;
+  }
+  return out;
+}
+
+function statusIconSpan(id: number, title?: string): string {
+  const tip = title ?? statusTooltip(id);
+  return teamStateIconHtml(id, tip) || `<span class="state-missing" title="${esc(tip)}">?</span>`;
+}
+
+function statusTooltip(id: number, extra?: string): string {
+  const desc = teamStateDesc(id);
+  return `${teamStateName(id)} (${id})${desc ? ` — ${desc}` : ""}${extra ? ` · ${extra}` : ""}`;
+}
+
+function statusPillHtml(id: number, suffix?: string, titleExtra?: string): string {
+  const name = teamStateName(id);
+  const title = statusTooltip(id, titleExtra);
+  return `<span class="status-pill" title="${esc(title)}">${statusIconSpan(id, title)}<span>${esc(name)}</span>${suffix ? ` <span class="muted">${esc(suffix)}</span>` : ""}</span>`;
+}
+
+function localStatusStripHtml(m: ArenaMatch): string {
+  const data = localStatusData(m);
+  if (!data) return "";
+  const ids = data.stats.map((s) => s.id);
+  return `<div class="arena-status-strip">
+    <span class="arena-status-strip-label">Мои статусы (125):</span>
+    <span class="arena-status-icons">${data.stats
+      .map((s) => statusIconSpan(s.id, statusTooltip(s.id, fmtClock(s.total))))
+      .join("")}</span>
+    <span class="muted">видов ${ids.length} · снимков ${data.snaps.length}</span>
+  </div>`;
+}
+
+/** Сводка по моим статусам во всех попавших в выборку боях. */
+function arenaStatusOverviewHtml(visible: { m: ArenaMatch; mi: number }[]): string {
+  const rows = visible
+    .map(({ m, mi }) => ({ m, mi, data: localStatusData(m) }))
+    .filter((x): x is { m: ArenaMatch; mi: number; data: NonNullable<ReturnType<typeof localStatusData>> } => !!x.data);
+  if (!rows.length) return "";
+  return `<div class="card arena-status-overview">
+    <div class="hd"><span class="t">Мои статусы по боям (иконки, пакет 125)</span>
+      <span class="right"><span class="chip">боёв со статусами: ${rows.length}</span></span></div>
+    <div class="bd">
+      <div class="muted arena-matrix-note" style="margin:0 0 6px">Показаны все уникальные статусы, которые реально висели на моём персонаже в бою (снимки <b>ICON_STATE_NOTIFY</b>, команда 125). Наведите на иконку — будет название и суммарное время.</div>
+      <div class="arena-status-matches">${rows
+        .map(({ m, mi, data }) => {
+          const date = m.started_at ? mskTime(m.started_at) : m.session;
+          const title = `${m.teams[0] || "Команда 1"} vs ${m.teams[1] || "Команда 2"}`;
+          const icons = data.stats.map((s) => statusIconSpan(s.id, statusTooltip(s.id, fmtClock(s.total)))).join("");
+          return `<div class="arena-status-match">
+            <div class="arena-status-match-hd">
+              <b>${esc(date)}</b> <span class="muted">· ${esc(title)} · ${esc(m.session)} · поток ${m.stream}</span>
+              <button class="btn sm" data-arena-open="${mi}" title="Открыть бой">Открыть бой</button>
+            </div>
+            <div class="arena-status-icons">${icons}</div>
+            <details class="arena-details"><summary>Названия статусов · ${data.stats.length}</summary>
+              <div class="status-pills">${data.stats.map((s) => statusPillHtml(s.id, fmtClock(s.total))).join("")}</div>
+            </details>
+          </div>`;
+        })
+        .join("")}</div>
+    </div>
+  </div>`;
+}
+
+/** Карточка активных статусов выбранного персонажа: таймлайн по снимкам 125. */
+function statusTimelineHtml(m: ArenaMatch, idx: number): string {
+  const snaps = statusSnapshotsFor(m, idx);
+  const name = m.participants[idx]?.name ?? "";
+  if (!snaps.length) {
+    if (!m.participants[idx]?.local) return "";
+    return `<div class="card effect-card"><div class="hd"><span class="t">Активные статусы (иконки, пакет 125) · ${esc(name)}</span><span class="right"><span class="chip">снимков 0</span></span></div>
+      <div class="bd muted arena-matrix-note">Снимков команды 125 по этому персонажу в записи нет.</div></div>`;
+  }
+  const stats = statusStats(snaps, m.duration);
+  const changes = statusChanges(snaps);
+  const ts = snaps.map((s) => s.t).filter((x): x is number => x != null);
+  const maxT = Math.max(0.1, m.duration || 0, ...ts);
+  const first = snaps[0];
+  const current = (first.states ?? []).map((s) => statusPillHtml(s.id, undefined, `с ${fmtClock(first.t)}`)).join("");
+  return `<div class="card effect-card" data-status-card="${idx}">
+    <div class="hd"><span class="t">Активные статусы (иконки, пакет 125) · ${esc(name)}</span>
+      <span class="right"><span class="chip">снимков 125: ${snaps.length}</span><span class="chip" data-status-clock>${fmtClock(maxT)}</span></span></div>
+    <div class="bd">
+      <div class="effect-slider-row"><span class="muted">Время:</span><input type="range" min="0" max="${maxT.toFixed(2)}" step="0.5" value="${maxT.toFixed(2)}" data-status-slider /></div>
+      <div class="status-current" data-status-current>${current || `<span class="muted">нет активных статусов</span>`}</div>
+      <div class="status-all-title">Что было на персонаже за бой <span class="muted">· видов ${stats.length}</span></div>
+      ${stats.length
+        ? `<div class="status-pills">${stats
+            .map((s) => statusPillHtml(s.id, `${fmtClock(s.first)}–${fmtClock(s.last)} · ${fmtClock(s.total)}`, `был ${fmtClock(s.total)}`))
+            .join("")}</div>`
+        : `<div class="muted">За бой статусов не было.</div>`}
+      <div class="muted arena-matrix-note">Снимки 125 — полный список иконок персонажа, который сервер присылает при изменении. В отличие от событий 139, это не применения навыков, а фактический набор активных статусов на момент пакета.</div>
+      <details class="arena-details"><summary>Описания статусов (${stats.filter((s) => teamStateDesc(s.id)).length} из ${stats.length})</summary>
+        <div class="status-desc-list">${stats
+          .map(
+            (s) =>
+              `<div class="status-desc-row">${statusIconSpan(s.id)}<b>${esc(teamStateName(s.id))}</b> <span class="muted">#${s.id}</span> — ${
+                teamStateDesc(s.id) ? esc(teamStateDesc(s.id)) : `<span class="muted">описания нет в клиентских файлах</span>`
+              }</div>`,
+          )
+          .join("")}</div>
+      </details>
+      <details class="arena-details"><summary>Изменения статусов по времени (${changes.length})</summary>
+        <div class="status-log" data-status-log>${renderStatusLogHtml(changes)}</div>
+      </details>
+    </div>
+  </div>`;
+}
+
+function renderStatusLogHtml(changes: StatusChange[]): string {
+  if (!changes.length) return `<div class="muted">Изменений нет.</div>`;
+  const items = (ids: number[], removed: boolean) =>
+    ids
+      .map(
+        (id) =>
+          `<span class="status-change-item${removed ? " status-removed" : ""}" title="${esc(statusTooltip(id))}">${statusIconSpan(id)}${esc(teamStateName(id))}</span>`,
+      )
+      .join(" ");
+  return changes
+    .map(
+      (c) => `<div class="status-log-row"><span class="num muted">${fmtClock(c.t)}</span> ${
+        c.added.length ? `<span class="muted">+</span> ${items(c.added, false)}` : ""
+      }${c.added.length && c.removed.length ? " " : ""}${
+        c.removed.length ? `<span class="muted">−</span> ${items(c.removed, true)}` : ""
+      }</div>`,
+    )
+    .join("");
+}
+
+function renderStatusAt(root: HTMLElement, snaps: ArenaStatusSnapshot[], t: number): void {
+  const cur = root.querySelector<HTMLElement>("[data-status-current]");
+  const clock = root.querySelector<HTMLElement>("[data-status-clock]");
+  if (clock) clock.textContent = fmtClock(t);
+  if (!cur) return;
+  let last: ArenaStatusSnapshot | undefined;
+  for (const s of snaps) {
+    if ((s.t ?? 0) <= t + 0.001) last = s;
+  }
+  if (!last) {
+    cur.innerHTML = `<span class="muted">До первого снимка 125 статусов нет.</span>`;
+    return;
+  }
+  cur.innerHTML = last.states.length
+    ? last.states.map((s) => statusPillHtml(s.id, undefined, `с ${fmtClock(last?.t)}`)).join("")
+    : `<span class="muted">На ${fmtClock(last.t)} активных статусов нет (снимок 125 пустой).</span>`;
+}
+
+function bindStatusTimeline(container: HTMLElement, m: ArenaMatch, idx: number): void {
+  const card = container.querySelector<HTMLElement>("[data-status-card]");
+  if (!card) return;
+  const slider = card.querySelector<HTMLInputElement>("[data-status-slider]");
+  if (!slider) return;
+  const snaps = statusSnapshotsFor(m, idx);
+  const apply = () => renderStatusAt(card, snaps, Number(slider.value) || 0);
+  slider.oninput = apply;
+  apply();
 }
 
 function timelineHtml(m: ArenaMatch): string {
@@ -534,7 +770,7 @@ function effectTimelineHtml(m: ArenaMatch, idx: number): string {
   const all = (m.effects ?? []).filter((e) => e.target === idx);
   if (!all.length) {
     return `<div class="card effect-card"><div class="hd"><span class="t">Бафы и дебафы · ${esc(m.participants[idx]?.name ?? "")}</span><span class="right"><span class="chip">событий 0</span></span></div>
-      <div class="bd muted arena-matrix-note">Событий эффектов (команда 139) по этому персонажу в записи нет. Сервер не присылает активный список статусов; показаны только подтверждённые применения эффектов.</div></div>`;
+      <div class="bd muted arena-matrix-note">Событий эффектов (команда 139) по этому персонажу в записи нет. Активные статусы с иконками показаны в карточке команды 125 выше; здесь — только подтверждённые применения эффектов.</div></div>`;
   }
   const ts = all.map((e) => e.t).filter((x): x is number => x != null);
   const dur = Math.max(m.duration || 0, ...ts, 0);
@@ -545,7 +781,7 @@ function effectTimelineHtml(m: ArenaMatch, idx: number): string {
     <div class="bd">
       <div class="effect-slider-row"><span class="muted">Время:</span><input type="range" min="0" max="${Math.max(0.1, maxT).toFixed(2)}" step="0.5" value="${maxT.toFixed(2)}" data-effect-slider /></div>
       <div class="effect-status" data-effect-status></div>
-      <div class="muted arena-matrix-note">События — команда 139. Длительность взята из описания навыка; при неизвестной длительности эффект остаётся в последнем состоянии (в том числе если персонаж пропал из обзора наблюдателя). Очищение/рассеивание/лечение показаны в журнале событий.</div>
+      <div class="muted arena-matrix-note">События — команда 139 (применения навыков). Фактический список активных иконок — в карточке команды 125 выше. Здесь длительность взята из описания навыка; при неизвестной длительности эффект остаётся в последнем состоянии (в том числе если персонаж пропал из обзора наблюдателя). Очищение/рассеивание/лечение показаны в журнале событий.</div>
       <details class="arena-details"><summary>Все полученные эффекты до выбранного времени</summary>
         <div class="effect-log" data-effect-log></div>
       </details>
@@ -642,6 +878,7 @@ function selectedDamagePanel(m: ArenaMatch, idx: number): string {
          </div>
          <div class="muted arena-matrix-note">Нажмите на строку цели/источника лечения, чтобы раскрыть время событий 602 и применений 85.</div>`
       : ""}
+    ${statusTimelineHtml(m, idx)}
     ${effectTimelineHtml(m, idx)}
   </div>`;
 }
@@ -889,6 +1126,7 @@ function matchCoreHtml(m: ArenaMatch, forExport = false): string {
     ${timelineHtml(m)}
     <div class="arena-parts">${teamPanel(m, 1)}${teamPanel(m, 2)}</div>
     ${localNote}
+    ${localStatusStripHtml(m)}
     ${summonSummaryHtml(m)}
     ${forExport
       ? ""
@@ -1075,6 +1313,7 @@ function bindArenaClicks(container: HTMLElement, matches: ArenaMatch[]): void {
     tr.classList.add("arena-pick-selected");
     tr.querySelectorAll<HTMLElement>("td").forEach((td) => (td.style.background = "rgba(106,160,240,.22)"));
     detail.innerHTML = selectedDamagePanel(m, idx);
+    bindStatusTimeline(detail, m, idx);
     bindEffectTimeline(detail, m.effects ?? []);
   });
 }
@@ -1282,6 +1521,26 @@ h1{font-size:21px;color:var(--heading);margin:0 0 4px}
 .skill-lines{display:flex;flex-direction:column;gap:1px;align-items:flex-start}
 .skill-line{display:block;white-space:nowrap}
 .skill-ico{display:inline-block;width:16px;height:16px;margin-right:4px;border-radius:3px;vertical-align:-3px;background-repeat:no-repeat;image-rendering:pixelated}
+.state-ico{display:inline-block;width:16px;height:16px;margin-right:4px;border-radius:3px;vertical-align:-3px;background-repeat:no-repeat;image-rendering:pixelated}
+.effect-card{margin-top:8px}
+.arena-status-match{border:1px solid var(--border);border-radius:8px;padding:5px 7px;background:var(--tile);margin-bottom:6px;break-inside:avoid}
+.arena-status-match-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--heading);margin-bottom:4px}
+.arena-status-strip{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:4px 0 8px;padding:5px 7px;background:var(--tile);border:1px solid var(--border);border-radius:8px;font-size:11px;break-inside:avoid}
+.arena-status-strip-label{color:var(--muted);font-size:11px}
+.arena-status-icons{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px}
+.arena-status-icons .state-ico,.status-pills .state-ico,.status-change-item .state-ico{margin-right:0}
+.status-current{min-height:34px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;background:var(--tile);border:1px solid var(--border);border-radius:8px;padding:5px 7px;margin-bottom:6px}
+.status-all-title{font-size:11.5px;color:var(--heading);margin:7px 0 3px}
+.status-pills{display:flex;flex-wrap:wrap;gap:4px 5px;margin:3px 0 5px}
+.status-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px 1px 3px;border:1px solid var(--border);border-radius:10px;background:var(--nav);font-size:10.5px;line-height:1.35;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.status-pill .state-ico{margin-right:0;flex:none}
+.status-log{max-height:260px;overflow:auto;margin-top:4px;font-size:10.5px}
+.status-log-row{padding:2px 0;border-bottom:1px solid rgba(255,255,255,.05);white-space:normal;overflow-wrap:anywhere}
+.status-desc-list{max-height:260px;overflow:auto;margin-top:4px;font-size:10.5px;line-height:1.4}
+.status-desc-row{padding:3px 0;border-bottom:1px solid rgba(255,255,255,.05);white-space:normal;overflow-wrap:anywhere}
+.status-change-item{display:inline-flex;align-items:center;gap:2px;margin:1px 3px 1px 0}
+.status-removed{opacity:.62;text-decoration:line-through}
+.state-missing{display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border:1px solid var(--border);border-radius:3px;font-size:10px;color:var(--muted);vertical-align:-3px}
 .effect-card{margin-top:8px}
 .effect-slider-row{display:flex;align-items:center;gap:8px;margin-bottom:6px}
 .effect-slider-row input[type=range]{flex:1;min-width:120px;accent-color:var(--accent)}
@@ -1492,12 +1751,14 @@ function exportMatchBlock(m: ArenaMatch, mi: number, forPdf: boolean): string {
   </div></div>`;
 }
 
-function exportArenaHtml(matches: ArenaMatch[], title: string, forPdf = false, atlasUrl = ""): string {
+function exportArenaHtml(matches: ArenaMatch[], title: string, forPdf = false, atlasUrl = "", stateAtlasUrl = ""): string {
   const finished = matches.filter((m) => m.status === "finished");
   const totalDamage = finished.reduce((s, m) => s + (m.team_damage[0] ?? 0) + (m.team_damage[1] ?? 0), 0);
-  const iconCss = atlasUrl
+  const iconCss = `${atlasUrl
     ? `.skill-ico{background-image:url("${atlasUrl}")}`
-    : ".skill-ico{display:none}";
+    : ".skill-ico{display:none}"}${stateAtlasUrl
+    ? `.state-ico{background-image:url("${stateAtlasUrl}")}`
+    : ".state-ico{display:none}"}`;
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title><style>${EXPORT_CSS}${iconCss}</style></head><body>
     <h1>${esc(title)}</h1>
     <div class="muted" style="font-size:12px">Сформировано ${esc(mskTime(Date.now() / 1000))} МСК · боёв: ${matches.length} (завершённых ${finished.length}) · суммарный урон по игрокам: ${num(totalDamage)}</div>
@@ -1533,28 +1794,38 @@ async function exportPdf(html: string, name: string): Promise<void> {
 }
 
 let skillAtlasDataUrl: string | undefined;
+let stateAtlasDataUrl: string | undefined;
 
-/** Атлас навыков как data URL для автономного HTML/PDF-экспорта. */
-async function loadSkillAtlasDataUrl(): Promise<string> {
-  if (skillAtlasDataUrl !== undefined) return skillAtlasDataUrl;
+/** Атлас (skill.webp/state.webp) как data URL для автономного HTML/PDF-экспорта. */
+async function loadAtlasDataUrl(path: string, cached: string | undefined): Promise<string> {
+  if (cached !== undefined) return cached;
   try {
-    const r = await fetch("/atlases/skill.webp");
+    const r = await fetch(path);
     if (!r.ok) throw new Error(String(r.status));
     const blob = await r.blob();
-    skillAtlasDataUrl = await new Promise<string>((resolve, reject) => {
+    return await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
     });
   } catch {
-    skillAtlasDataUrl = "";
+    return "";
   }
+}
+
+async function loadSkillAtlasDataUrl(): Promise<string> {
+  if (skillAtlasDataUrl === undefined) skillAtlasDataUrl = await loadAtlasDataUrl("/atlases/skill.webp", undefined);
   return skillAtlasDataUrl;
 }
 
+async function loadStateAtlasDataUrl(): Promise<string> {
+  if (stateAtlasDataUrl === undefined) stateAtlasDataUrl = await loadAtlasDataUrl("/atlases/state.webp", undefined);
+  return stateAtlasDataUrl;
+}
+
 async function exportArenaReport(matches: ArenaMatch[], title: string, forPdf: boolean): Promise<void> {
-  const html = exportArenaHtml(matches, title, forPdf, await loadSkillAtlasDataUrl());
+  const html = exportArenaHtml(matches, title, forPdf, await loadSkillAtlasDataUrl(), await loadStateAtlasDataUrl());
   const name = fileStem(title);
   if (forPdf) await exportPdf(html, name);
   else await exportHtml(html, name);
@@ -1801,7 +2072,8 @@ export async function renderArena(): Promise<PageResult> {
           ? visible.map(({ m, mi }) => matchCard(m, mi)).join("")
           : `<div class="card"><div class="hd"><span class="t">${matches.length ? "По фильтру боёв нет" : "Боёв Арены Авроры пока нет"}</span></div><div class="bd muted">${matches.length ? "Измените команду, период или тип шмота." : "В расшифрованных записях не найдено пакетов старта/итогов арены. Запишите бой и переразберите запись."}</div></div>`;
 
-        content.innerHTML = `${tiles}${charHtml}${savedTeamsHtml}${teamHtml}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
+        const statusOverview = arenaStatusOverviewHtml(visible);
+        content.innerHTML = `${tiles}${charHtml}${savedTeamsHtml}${teamHtml}${statusOverview}${periodHtml}${weekHtml}<div class="arena-list">${body}</div>`;
       };
 
       bindArenaClicks(content, matches);
