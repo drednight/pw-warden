@@ -3,9 +3,13 @@
 //! Владелец записи определяется по `WID` наблюдателя из пакета `92`
 //! (те же байты, что использует разбор урона). Сами самоцветы лежат в
 //! контейнере инвентаря `cmd 43`; его парсер — `parse::containers`.
+//!
+//! Если в одной записи несколько соединений (несколько окон клиента), у
+//! каждого свой файл `s2c_N.bin`; снимки строятся по каждому персонажу.
+//! Копии одного соединения (VPN/два адаптера) отсеиваются по первым 64 КБ.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -44,15 +48,44 @@ fn observer_id(data: &[u8], packets: &[frame::Pkt]) -> u32 {
     0
 }
 
-fn stream_path(dir: &Path) -> Option<std::path::PathBuf> {
+/// Все уникальные серверные потоки записи: номер потока и файл.
+fn stream_paths(dir: &Path) -> Vec<(usize, PathBuf)> {
     let base = dir.join("расшифровка");
-    for name in ["s2c.bin", "s2c_1.bin"] {
-        let p = base.join(name);
-        if p.is_file() {
-            return Some(p);
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut by_prefix: BTreeMap<Vec<u8>, (u64, usize, PathBuf)> = BTreeMap::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (idx, path) = if name == "s2c.bin" {
+            (1usize, entry.path())
+        } else if let Some(rest) = name.strip_prefix("s2c_").and_then(|s| s.strip_suffix(".bin")) {
+            let Ok(idx) = rest.parse::<usize>() else { continue };
+            (idx, entry.path())
+        } else {
+            continue;
+        };
+        let Ok(f) = std::fs::File::open(&path) else { continue };
+        use std::io::Read;
+        let mut prefix = Vec::new();
+        let _ = f.take(64 * 1024).read_to_end(&mut prefix);
+        if prefix.is_empty() {
+            continue;
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match by_prefix.get(&prefix) {
+            Some((old_size, _, _)) if *old_size >= size => {}
+            _ => {
+                by_prefix.insert(prefix, (size, idx, path));
+            }
         }
     }
-    None
+    let mut out: Vec<(usize, PathBuf)> = by_prefix
+        .into_values()
+        .map(|(_, idx, path)| (idx, path))
+        .collect();
+    out.sort_by_key(|(idx, _)| *idx);
+    out
 }
 
 fn gem_counts(entries: &[containers::Entry]) -> (bool, [Option<u64>; 3]) {
@@ -78,21 +111,15 @@ fn gem_counts(entries: &[containers::Entry]) -> (bool, [Option<u64>; 3]) {
     }
 }
 
-fn scan_recording(
-    dir: &Path,
+fn scan_stream(
+    data: &[u8],
+    packets: &[frame::Pkt],
+    observer: u32,
     nickname: &str,
     started: i64,
     session: &str,
 ) -> Option<GemSnapshot> {
-    let stream = stream_path(dir)?;
-    let data = std::fs::read(&stream).ok()?;
-    let times = PacketTimes::default();
-    let (_scan, packets) = frame::expand(&data, &mut times.cursor("s2c"));
-    let observer = observer_id(&data, &packets);
-    if observer == 0 {
-        return None;
-    }
-    let entries = containers::extract(&data, &packets);
+    let entries = containers::extract(data, packets);
     let (has_inventory, counts) = gem_counts(&entries);
     let character = if nickname.trim().is_empty() {
         format!("#{observer}")
@@ -117,12 +144,7 @@ pub fn report(nicknames: &HashMap<u32, String>) -> Vec<GemSnapshot> {
     let incoming = crate::paths::incoming_root();
     let mut out = Vec::new();
     for dir in crate::recording_folders() {
-        if dir.starts_with(&incoming) {
-            continue;
-        }
-        // В своих записях лежат и вложенные папки по дням; берём только
-        // папки с расшифрованным потоком.
-        if !dir.starts_with(&own_root) {
+        if dir.starts_with(&incoming) || !dir.starts_with(&own_root) {
             continue;
         }
         let name = dir
@@ -131,50 +153,43 @@ pub fn report(nicknames: &HashMap<u32, String>) -> Vec<GemSnapshot> {
             .unwrap_or_default();
         let started = crate::store::recording_started_at(&dir, &name);
         let session = crate::recording_label(&dir);
-        let stream = stream_path(&dir);
-        let Some(stream) = stream else { continue };
-        let data = match std::fs::read(&stream) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let times = PacketTimes::default();
-        let (_scan, packets) = frame::expand(&data, &mut times.cursor("s2c"));
-        let observer = observer_id(&data, &packets);
-        if observer == 0 {
-            continue;
-        }
-        let nickname = nicknames.get(&observer).cloned().unwrap_or_default();
-        let entries = containers::extract(&data, &packets);
-        let (has_inventory, counts) = gem_counts(&entries);
-        out.push(GemSnapshot {
-            character_id: observer,
-            character: if nickname.trim().is_empty() {
-                format!("#{observer}")
+        let streams = stream_paths(&dir);
+        let stream_count = streams.len();
+        // Если один персонаж в записи переподключался, оставляем один снимок
+        // (предпочитаем тот, где есть инвентарь).
+        let mut per_char: BTreeMap<u32, GemSnapshot> = BTreeMap::new();
+        for (idx, path) in streams {
+            let Ok(data) = std::fs::read(&path) else { continue };
+            let times = PacketTimes::default();
+            let (_scan, packets) = frame::expand(&data, &mut times.cursor("s2c"));
+            let observer = observer_id(&data, &packets);
+            if observer == 0 {
+                continue;
+            }
+            let nickname = nicknames.get(&observer).cloned().unwrap_or_default();
+            let label = if stream_count > 1 {
+                format!("{session} · поток {idx}")
             } else {
-                nickname
-            },
-            session,
-            started,
-            has_inventory,
-            weapon: counts[0],
-            relic: counts[1],
-            armor: counts[2],
-        });
+                session.clone()
+            };
+            let Some(snap) = scan_stream(&data, &packets, observer, &nickname, started, &label) else {
+                continue;
+            };
+            match per_char.get(&observer) {
+                Some(old) if old.has_inventory && !snap.has_inventory => {}
+                _ => {
+                    per_char.insert(observer, snap);
+                }
+            }
+        }
+        out.extend(per_char.into_values());
     }
-    out.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.session.cmp(&b.session)));
+    out.sort_by(|a, b| {
+        b.started
+            .cmp(&a.started)
+            .then_with(|| a.session.cmp(&b.session))
+    });
     out
-}
-
-/// Резервный разбор одной записи без списка ников (для тестов/утилит).
-#[allow(dead_code)]
-pub fn scan_one(dir: &Path) -> Option<GemSnapshot> {
-    let name = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let started = crate::store::recording_started_at(dir, &name);
-    let session = crate::recording_label(dir);
-    scan_recording(dir, "", started, &session)
 }
 
 #[cfg(test)]
