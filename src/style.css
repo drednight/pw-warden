@@ -636,7 +636,7 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
   color: transparent;
 }
 .chr-hero-sub { max-width: 660px; color: #a9bcdc; font-size: 13px; line-height: 1.55; }
-.chr-hero-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 15px; }
+.chr-hero-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 0; margin-top: 15px; }
 .chr-chip {
   display: inline-flex;
   align-items: center;
@@ -650,6 +650,9 @@ table.grid { border-collapse: separate; border-spacing: 0; width: max-content; m
   white-space: nowrap;
 }
 .chr-chip-live { color: #8bf1df; border-color: rgba(110, 231, 208, .35); background: rgba(110, 231, 208, .08); }
+.chr-hero-chips .chr-chip { padding: 0; border: 0; border-radius: 0; background: none; color: #b9c9e4; font-size: 11px; }
+.chr-hero-chips .chr-chip + .chr-chip::before { content: "·"; color: #5f7394; margin: 0 8px; }
+.chr-hero-chips .chr-chip.chr-chip-live { color: #8bf1df; }
 .chr-select-label, .chr-speed-label { display: flex; flex-direction: column; gap: 4px; font-size: 10px; color: var(--chr-muted); letter-spacing: .04em; text-transform: uppercase; font-weight: 600; }
 .chr-speed-label { flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; }
 .chr-select {
@@ -1120,6 +1123,7 @@ body.chr-modal-open { overflow: hidden; }
 .chr-notes b { color: #dbe8fb; }
 .chr-death-details summary { cursor: pointer; color: #8bf1df; font-size: 10px; white-space: nowrap; }
 .chr-death-dmg { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; min-width: 230px; }
+.chr-death-dmg-head { color: #8bf1df; font-size: 10px; white-space: nowrap; }
 .chr-death-dmg > div { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(100px, 1fr) auto; gap: 6px; font-size: 10px; color: #c8d6ee; align-items: center; }
 .chr-death-dmg i { color: var(--chr-faint); font-style: normal; }
 .chr-death-dmg b { font-family: Consolas, monospace; color: #ffe1a0; }

@@ -3494,8 +3494,9 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
     }
     dst.mass = mass.into_values().collect();
     dst.mass.sort_by(|a, b| {
-        b.deadly
-            .cmp(&a.deadly)
+        a.at.partial_cmp(&b.at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.deadly.cmp(&a.deadly))
             .then_with(|| b.burst.cmp(&a.burst))
             .then_with(|| b.targets.cmp(&a.targets))
             .then_with(|| a.nick.cmp(&b.nick))
@@ -5312,13 +5313,14 @@ fn dragon_extras(
             on_dragon,
             burst,
             source: source.to_string(),
-            at: (evs.first().map(|(t, _)| *t).unwrap_or(first) - first).max(0.0),
+            at: evs.first().map(|(t, _)| *t).unwrap_or(first) - first,
             deadly,
         });
     }
     mass.sort_by(|a, b| {
-        b.deadly
-            .cmp(&a.deadly)
+        a.at.partial_cmp(&b.at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.deadly.cmp(&a.deadly))
             .then_with(|| b.burst.cmp(&a.burst))
             .then_with(|| b.targets.cmp(&a.targets))
             .then_with(|| a.nick.cmp(&b.nick))
@@ -12499,6 +12501,10 @@ mod tests {
         assert!(!d.mass.iter().any(|x| x.skill == 0));
         // Контроль без массовости в таблицу массовых не попадает.
         assert!(!d.mass.iter().any(|x| x.skill == 1826));
+        // Массовые навыки идут по времени дракона (от минуса к плюсу).
+        let ats: Vec<f64> = d.mass.iter().map(|x| x.at).collect();
+        assert!(ats.windows(2).all(|w| w[0] <= w[1]), "{ats:?}");
+        assert_eq!(d.mass.first().map(|x| x.skill), Some(3568));
         // CSV + Markdown содержат обе новые таблицы.
         let files = export(&db, "/rec", &dir.join("отчёты")).unwrap();
         let names: Vec<String> = files

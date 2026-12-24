@@ -1,5 +1,6 @@
 /** Экспорт «Хроники ГВГ»: Markdown, печатный HTML → PDF, PNG-постер. */
 import { esc } from "../util";
+import { skillIconCss, skillIconHtml } from "../skill-icons";
 import {
   chronicleClans,
   chronicleDragonClans,
@@ -34,6 +35,13 @@ function mdTable(header: string[], rows: (string | number)[][]): string {
 
 function mdClock(sec: number): string {
   return fmtClock(sec);
+}
+
+/** Время относительно дракона: ноль — первый удар, минус — до боя. */
+function relativeDragonTime(t?: number | null): string {
+  if (t == null) return "—";
+  const sign = t < 0 ? "-" : "+";
+  return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
 }
 
 export function buildChronicleMarkdown(data: ChronicleData): string {
@@ -141,23 +149,24 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
   if (detailDragons.length) {
     out.push("## Дракон подробно");
     out.push("");
-    // Ноль — первый удар по дракону; точность до миллисекунд.
-    const timeLabel = (t?: number | null): string => {
-      if (t == null) return "—";
-      const sign = t < 0 ? "-" : "+";
-      return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
-    };
     for (const d of detailDragons) {
       out.push(`### ${d.title || d.name}`);
       out.push("");
-      if (d.casualties?.length) {
+      const casualties = (d.casualties ?? [])
+        .slice()
+        .sort(
+          (a, b) =>
+            (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY) ||
+            (a.nick || "").localeCompare(b.nick || "", "ru"),
+        );
+      if (casualties.length) {
         out.push("#### Не смогли бить дракона");
         out.push("");
         out.push(
           mdTable(
             ["Время", "Игрок", "Класс · клан", "Убийца", "Урон по дракону", "Контроль"],
-            d.casualties.map((x) => [
-              timeLabel(x.t),
+            casualties.map((x) => [
+              relativeDragonTime(x.t),
               x.nick || `#${x.id}`,
               [x.class, x.clan].filter(Boolean).join(" · "),
               x.killer_nick,
@@ -168,52 +177,60 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
         );
         out.push("");
       }
-      if (d.controls?.length) {
+      const controls = (d.controls ?? []).slice().sort((a, b) => a.from - b.from);
+      if (controls.length) {
         out.push("#### Контроль");
         out.push("");
         out.push(
           mdTable(
             ["От", "По", "Навык", "Контроль", "С", "До", "Длит."],
-            d.controls.map((c) => [
+            controls.map((c) => [
               c.source_nick || `#${c.source}`,
               c.target_nick || `#${c.target}`,
               c.skill_name || `#${c.skill}`,
               c.control,
-              timeLabel(c.from),
-              timeLabel(c.to),
+              relativeDragonTime(c.from),
+              relativeDragonTime(c.to),
               c.duration.toFixed(3),
             ]),
           ),
         );
         out.push("");
       }
-      const links = (d.mass ?? []).filter((x) => x.deadly);
+      const links = (d.mass ?? [])
+        .filter((x) => x.deadly)
+        .slice()
+        .sort((a, b) => a.at - b.at || (a.nick || "").localeCompare(b.nick || "", "ru") || a.skill - b.skill);
       if (links.length) {
         out.push("#### Смертельная связь");
         out.push("");
         out.push(
           mdTable(
-            ["Убийца", "Класс · клан", "Навык", "Целей", "По дракону", "Секунда"],
+            ["Секунда", "Убийца", "Класс · клан", "Навык", "Целей", "По дракону"],
             links.map((x) => [
+              relativeDragonTime(x.at),
               x.nick || `#${x.id}`,
               [x.class, x.clan].filter(Boolean).join(" · "),
               x.skill_name || `#${x.skill}`,
               x.targets,
               x.on_dragon ? "да" : "нет",
-              timeLabel(x.at),
             ]),
           ),
         );
         out.push("");
       }
-      const mass = (d.mass ?? []).filter((x) => !x.deadly);
+      const mass = (d.mass ?? [])
+        .filter((x) => !x.deadly)
+        .slice()
+        .sort((a, b) => a.at - b.at || (a.nick || "").localeCompare(b.nick || "", "ru") || a.skill - b.skill);
       if (mass.length) {
         out.push("#### Массовые навыки");
         out.push("");
         out.push(
           mdTable(
-            ["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда"],
+            ["Секунда", "Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник"],
             mass.map((x) => [
+              relativeDragonTime(x.at),
               x.nick || `#${x.id}`,
               [x.class, x.clan].filter(Boolean).join(" · "),
               x.skill_name || `#${x.skill}`,
@@ -221,7 +238,6 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
               x.burst,
               x.on_dragon ? "да" : "нет",
               x.source,
-              timeLabel(x.at),
             ]),
           ),
         );
@@ -373,8 +389,9 @@ export const PRINT_CSS = `
   .kicker { font-size: 9px; letter-spacing: .22em; color: #6ee7d0; font-weight: 700; }
   h1 { margin: 7px 0 4px; font-size: 27px; line-height: 1.1; color: #fff; }
   .sub { color: #98a8c4; font-size: 11px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-  .chip { font-size: 10px; padding: 3px 8px; border-radius: 20px; border: 1px solid #31456d; background: rgba(255,255,255,.04); color: #c3d1e8; }
+  .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; margin-top: 10px; }
+  .chip { font-size: 10px; padding: 0; border: 0; border-radius: 0; background: none; color: #c3d1e8; }
+  .chip + .chip::before { content: '·'; color: #5f7394; margin: 0 6px; }
   .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0 14px; }
   .kpi { background: linear-gradient(160deg, #101e39, #0c172c); border: 1px solid #26395d; border-radius: 11px; padding: 9px 11px; }
   .kpi .k { font-size: 9px; color: #8395b5; text-transform: uppercase; letter-spacing: .06em; }
@@ -404,6 +421,13 @@ export const PRINT_CSS = `
   .note { color: #7f92b2; font-size: 10px; margin-top: 6px; }
   .pill { display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 9px; background: rgba(110,231,208,.1); border: 1px solid rgba(110,231,208,.28); color: #a9f3e4; }
   .cols { display: grid; grid-template-columns: 1.15fr 1fr; gap: 10px; }
+  .dragon-detail { border: 1px solid #26395d; border-radius: 11px; padding: 9px 11px; margin-bottom: 10px; background: #0c172c; break-inside: auto; }
+  .dragon-detail h3 { margin: 0 0 6px; font-size: 12px; color: #ffe1a0; }
+  .dragon-detail h4 { margin: 9px 0 4px; font-size: 9px; color: #9fb3d9; text-transform: uppercase; letter-spacing: .06em; }
+  .detail-table { font-size: 8px; margin: 0 0 5px; }
+  .detail-table th, .detail-table td { padding: 2px 4px; }
+  .detail-table tr { break-inside: avoid; }
+  .detail-empty { color: #7f92b2; font-size: 9px; }
   @media print { .page { max-width: none; } }
 `;
 
@@ -425,6 +449,7 @@ export type ChronicleSection =
   | "dragons"
   | "dragon_clans"
   | "links"
+  | "dragon_details"
   | "players"
   | "heal"
   | "map"
@@ -439,6 +464,7 @@ export const CHRONICLE_SECTIONS: { id: ChronicleSection; label: string }[] = [
   { id: "dragons", label: "Драконы · дуэли за урон" },
   { id: "dragon_clans", label: "Драконы · урон по кланам" },
   { id: "links", label: "Смертельная связь · по драконам" },
+  { id: "dragon_details", label: "Дракон подробно · павшие, контроль, массовые навыки" },
   { id: "players", label: "Игроки · топ по урону" },
   { id: "heal", label: "Лечение и поддержка" },
   { id: "map", label: "Карта ГВГ" },
@@ -451,6 +477,7 @@ export function buildChroniclePrintHtml(
   data: ChronicleData,
   mapPngBase64?: string,
   sections?: Iterable<ChronicleSection>,
+  skillAtlasUrl = "",
 ): string {
   const chosen = sections ? new Set(sections) : null;
   const on = (id: ChronicleSection) => !chosen || chosen.has(id);
@@ -533,7 +560,7 @@ export function buildChroniclePrintHtml(
 
   const journalRows = journal
     .map(
-      (r) => `<tr><td><span class="pill" style="border-color:${journalKindColor(r.kind)}55;color:${journalKindColor(r.kind)}">${esc(r.kind)}</span></td><td>${esc(r.skill_name || `#${r.skill}`)}</td><td class="num">${r.actors}</td><td class="num">${r.targets}</td><td class="num">${r.hits}</td><td class="num">${r.amount ? esc(exactNum(r.amount)) : "—"}</td><td class="num">${esc(fmtClock(r.first))}–${esc(fmtClock(r.last))}</td></tr>`,
+      (r) => `<tr><td><span class="pill" style="border-color:${journalKindColor(r.kind)}55;color:${journalKindColor(r.kind)}">${esc(r.kind)}</span></td><td>${skillIconHtml(r.skill)}${esc(r.skill_name || `#${r.skill}`)}</td><td class="num">${r.actors}</td><td class="num">${r.targets}</td><td class="num">${r.hits}</td><td class="num">${r.amount ? esc(exactNum(r.amount)) : "—"}</td><td class="num">${esc(fmtClock(r.first))}–${esc(fmtClock(r.last))}</td></tr>`,
     )
     .join("");
 
@@ -544,6 +571,156 @@ export function buildChroniclePrintHtml(
         ? `${assists.length}: ${assists.slice(0, 3).map((a) => a.nick).join(", ")}${assists.length > 3 ? "…" : ""}`
         : "—";
       return `<tr><td class="num">${esc(fmtClock(d.time - range.t0))}</td><td>${esc(d.killer_nick || `#${d.killer}`)}</td><td>${esc(d.victim_nick || `#${d.victim}`)}</td><td>${esc(d.victim_clan || "—")}</td><td>${esc(assistText)}</td></tr>`;
+    })
+    .join("");
+
+  // Дракон подробно: павшие, контроль по парам и массовые навыки (кто масил).
+  const detailTable = (
+    headers: { label: string; num?: boolean }[],
+    rows: string[][],
+    empty: string,
+  ): string => `<table class="detail-table"><thead><tr>${headers
+    .map((h) => `<th class="${h.num ? "num" : ""}">${esc(h.label)}</th>`)
+    .join("")}</tr></thead><tbody>${
+    rows.length
+      ? rows
+          .map(
+            (r) =>
+              `<tr>${r
+                .map((cell, i) => `<td class="${headers[i]?.num ? "num" : ""}">${cell}</td>`)
+                .join("")}</tr>`,
+          )
+          .join("")
+      : `<tr><td class="detail-empty" colspan="${headers.length}">${esc(empty)}</td></tr>`
+  }</tbody></table>`;
+
+  const detailDragons = (data.report?.events ?? [])
+    .flatMap((e) => e.dragons ?? [])
+    .filter((d) => d.casualties?.length || d.controls?.length || d.mass?.length);
+  const dragonDetailsHtml = detailDragons
+    .map((d) => {
+      const chunks: string[] = [];
+      const casualties = (d.casualties ?? [])
+        .slice()
+        .sort(
+          (a, b) =>
+            (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY) ||
+            (a.nick || "").localeCompare(b.nick || "", "ru"),
+        );
+      if (casualties.length) {
+        const rows = casualties.map((x) => [
+          esc(relativeDragonTime(x.t)),
+          esc(x.nick || `#${x.id}`),
+          esc([x.class, x.clan].filter(Boolean).join(" · ") || "—"),
+          esc([x.killer_nick, x.killer_class, x.killer_clan].filter(Boolean).join(" · ") || "—"),
+          esc(exactNum(x.damage)),
+          esc(exactNum(x.hits)),
+          esc(x.control || "—"),
+        ]);
+        chunks.push(
+          `<h4>Не смогли бить дракона</h4>${detailTable(
+            [
+              { label: "Время" },
+              { label: "Игрок" },
+              { label: "Класс · клан" },
+              { label: "Убийца" },
+              { label: "Урон по дракону", num: true },
+              { label: "Ударов", num: true },
+              { label: "Контроль" },
+            ],
+            rows,
+            "Нет павших и контрольных.",
+          )}`,
+        );
+      }
+      const controls = (d.controls ?? []).slice().sort((a, b) => a.from - b.from);
+      if (controls.length) {
+        const rows = controls.map((c) => [
+          esc(c.source_nick || `#${c.source}`),
+          esc(c.target_nick || `#${c.target}`),
+          `${skillIconHtml(c.skill)}${esc(c.skill_name || `#${c.skill}`)}`,
+          esc(c.control || "—"),
+          esc(relativeDragonTime(c.from)),
+          esc(relativeDragonTime(c.to)),
+          esc(c.duration.toFixed(3)),
+        ]);
+        chunks.push(
+          `<h4>Контроль</h4>${detailTable(
+            [
+              { label: "От" },
+              { label: "По" },
+              { label: "Навык" },
+              { label: "Контроль" },
+              { label: "С", num: true },
+              { label: "До", num: true },
+              { label: "Длит.", num: true },
+            ],
+            rows,
+            "Нет контроля.",
+          )}`,
+        );
+      }
+      const links = (d.mass ?? [])
+        .filter((x) => x.deadly)
+        .slice()
+        .sort((a, b) => a.at - b.at || (a.nick || "").localeCompare(b.nick || "", "ru") || a.skill - b.skill);
+      if (links.length) {
+        const rows = links.map((x) => [
+          esc(relativeDragonTime(x.at)),
+          esc(x.nick || `#${x.id}`),
+          esc([x.class, x.clan].filter(Boolean).join(" · ") || "—"),
+          `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
+          esc(exactNum(x.targets)),
+          esc(x.on_dragon ? "да" : "нет"),
+        ]);
+        chunks.push(
+          `<h4>Смертельная связь</h4>${detailTable(
+            [
+              { label: "Время", num: true },
+              { label: "Убийца" },
+              { label: "Класс · клан" },
+              { label: "Навык" },
+              { label: "Целей", num: true },
+              { label: "По дракону" },
+            ],
+            rows,
+            "Нет строк.",
+          )}`,
+        );
+      }
+      const mass = (d.mass ?? [])
+        .filter((x) => !x.deadly)
+        .slice()
+        .sort((a, b) => a.at - b.at || (a.nick || "").localeCompare(b.nick || "", "ru") || a.skill - b.skill);
+      if (mass.length) {
+        const rows = mass.map((x) => [
+          esc(relativeDragonTime(x.at)),
+          esc(x.nick || `#${x.id}`),
+          esc([x.class, x.clan].filter(Boolean).join(" · ") || "—"),
+          `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
+          esc(exactNum(x.targets)),
+          esc(exactNum(x.burst)),
+          esc(x.on_dragon ? "да" : "нет"),
+          esc(x.source || "—"),
+        ]);
+        chunks.push(
+          `<h4>Массовые навыки · кто масил</h4>${detailTable(
+            [
+              { label: "Время", num: true },
+              { label: "Игрок" },
+              { label: "Класс · клан" },
+              { label: "Навык" },
+              { label: "Целей", num: true },
+              { label: "Всплеск 2 с", num: true },
+              { label: "По дракону" },
+              { label: "Источник" },
+            ],
+            rows,
+            "Нет массовых навыков.",
+          )}`,
+        );
+      }
+      return `<div class="dragon-detail"><h3>${esc(d.title || d.name)}</h3>${chunks.join("")}</div>`;
     })
     .join("");
 
@@ -581,13 +758,18 @@ export function buildChroniclePrintHtml(
     const rows = links
       .map(
         (x) =>
-          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${esc(x.skill)}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
+          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${skillIconHtml(x.skillId)}${esc(x.skill)}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
       )
       .join("");
     blocks.push(`<div class="section"><h2>Смертельная связь · по драконам</h2><div class="card" style="padding:0;overflow:hidden">
       <table><thead><tr><th>Дракон</th><th>Убийца</th><th>Класс · клан</th><th>Навык</th><th class="num">Секунда</th></tr></thead>
       <tbody>${rows || `<tr><td colspan="5">Связь не применялась.</td></tr>`}</tbody></table>
     </div></div>`);
+  }
+  if (on("dragon_details")) {
+    blocks.push(`<div class="section"><h2>Дракон подробно · павшие, контроль и массовые навыки</h2>${
+      dragonDetailsHtml || `<div class="card note">Подробностей по драконам нет.</div>`
+    }</div>`);
   }
   if (on("players")) {
     blocks.push(`<div class="section">
@@ -626,7 +808,7 @@ export function buildChroniclePrintHtml(
   );
 
   const html = `<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>ГВГ · Хроника — ${esc(eventHeading(ev))}</title><style>${PRINT_CSS}</style></head>
+<html lang="ru"><head><meta charset="utf-8"><title>ГВГ · Хроника — ${esc(eventHeading(ev))}</title><style>${PRINT_CSS}${skillIconCss(skillAtlasUrl)}</style></head>
 <body><div class="page">
   <div class="hero">
     <div class="kicker">PW WARDEN · ГВГ · ХРОНИКА СРАЖЕНИЯ</div>
@@ -648,9 +830,9 @@ ${blocks.join("\n")}
 }
 
 /** Печатный HTML одной или нескольких таблиц в едином стиле хроники. */
-export function buildTablePrintHtml(title: string, sub: string, body: string, foot = ""): string {
+export function buildTablePrintHtml(title: string, sub: string, body: string, foot = "", skillAtlasUrl = ""): string {
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
-<style>${PRINT_CSS}
+<style>${PRINT_CSS}${skillIconCss(skillAtlasUrl)}
   .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; }
   .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
   .chr-table-title span { font-size: 10px; color: #7f92b2; }

@@ -555,6 +555,7 @@ export interface ChronicleLink {
   nick: string;
   class: string;
   clan: string;
+  skillId: number;
   skill: string;
   /** Секунда от первого удара по дракону. */
   at: number;
@@ -572,6 +573,7 @@ export function chronicleLinks(data: ChronicleData): ChronicleLink[] {
           nick: m.nick,
           class: m.class,
           clan: m.clan,
+          skillId: m.skill,
           skill: m.skill_name,
           at: m.at,
         });

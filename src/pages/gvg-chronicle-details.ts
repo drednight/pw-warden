@@ -60,8 +60,6 @@ export interface ChronicleDrillContext {
   focus?: GvgFocus;
   focusLoading?: boolean;
   journalPairs?: ChronicleJournalPairsState;
-  /** Фильтр таблиц массовых навыков в «Дракон подробно». */
-  massFilter?: { dragonOnly: boolean; clan: string; class: string };
 }
 
 interface HeadCell {
@@ -85,7 +83,7 @@ function tbl(headers: HeadCell[], rows: string[][], empty = "Нет данных
           .join("")}</tr>`,
     )
     .join("");
-  return `<div class="chr-table-block"><div class="chr-table-tools"><label class="chr-table-pick" title="Включить таблицу в общую выгрузку"><input type="checkbox" data-chr-table-pick /> выбрать</label><button class="chr-btn chr-btn-ghost" data-chr-table-pdf title="Сохранить эту таблицу в PDF">PDF</button></div><div class="chr-table-wrap"><table class="chr-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
+  return `<div class="chr-table-block"><div class="chr-table-tools"><button class="chr-btn chr-btn-ghost" data-chr-table-pdf title="Сохранить эту таблицу в PDF">PDF</button></div><div class="chr-table-wrap"><table class="chr-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
 }
 
 function section(title: string, body: string, hint = ""): string {
@@ -644,22 +642,17 @@ function renderDragons(ctx: ChronicleDrillContext): string {
     `<button class="chr-link" data-chr-pick-player="${id}" title="Открыть досье игрока">${esc(nick || `#${id}`)}</button>`;
   const sideCell = (clan: string, cls: string): string =>
     `${clan ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>` : ""}${esc([cls, clan].filter(Boolean).join(" · ") || "—")}`;
-  const fold = (title: string, hint: string, count: number, body: string, open = false): string =>
-    `<details class="chr-drill-section chr-fold"${open ? " open" : ""}><summary><b>${esc(title)}</b><span>${esc(hint)} · ${count}</span></summary>${body}</details>`;
-  const filter = ctx.massFilter ?? { dragonOnly: false, clan: "", class: "" };
-  const massAll = raw.flatMap((d) => d.mass ?? []);
-  const massClans = [...new Set(massAll.map((m) => m.clan).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
-  const massClasses = [...new Set(massAll.map((m) => m.class).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
-  const massFilterBar = massAll.length
-    ? `<div class="chr-drill-filters" data-chr-mass-filter>
-        <label class="chr-check"><input type="checkbox" data-chr-mass-dragon${filter.dragonOnly ? " checked" : ""}/> только по дракону</label>
-        <select data-chr-mass-clan><option value="">все кланы</option>${massClans.map((c) => `<option value="${esc(c)}"${filter.clan === c ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
-        <select data-chr-mass-class><option value="">все классы</option>${massClasses.map((c) => `<option value="${esc(c)}"${filter.class === c ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
-      </div>`
-    : "";
+  const block = (title: string, hint: string, count: number, body: string): string =>
+    section(title, body, `${hint} · ${count}`);
   const detailSections = raw.flatMap((d) => {
     const out: string[] = [];
-    const casualties = d.casualties ?? [];
+    const casualties = (d.casualties ?? [])
+      .slice()
+      .sort(
+        (a, b) =>
+          (a.t ?? Number.POSITIVE_INFINITY) - (b.t ?? Number.POSITIVE_INFINITY) ||
+          a.nick.localeCompare(b.nick, "ru"),
+      );
     if (casualties.length) {
       const rows = casualties.map((x) => [
         esc(dragonTime(x.t)),
@@ -671,7 +664,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         esc(x.control || "—"),
       ]);
       out.push(
-        fold(
+        block(
           `Не смогли бить · ${d.title || d.name}`,
           "радиус 300; контроль по 139 приблизительный",
           casualties.length,
@@ -688,11 +681,10 @@ function renderDragons(ctx: ChronicleDrillContext): string {
             rows,
             "Нет павших и контрольных.",
           ),
-          true,
         ),
       );
     }
-    const controls = d.controls ?? [];
+    const controls = (d.controls ?? []).slice().sort((a, b) => a.from - b.from);
     if (controls.length) {
       const rows = controls.map((c) => [
         playerCell(c.source, c.source_nick),
@@ -704,7 +696,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         esc(c.duration.toFixed(3)),
       ]);
       out.push(
-        fold(
+        block(
           `Контроль · ${d.title || d.name}`,
           "конец контроля — смерть, следующее действие цели или конец боя",
           controls.length,
@@ -721,50 +713,46 @@ function renderDragons(ctx: ChronicleDrillContext): string {
             rows,
             "Нет контроля.",
           ),
-          true,
         ),
       );
     }
-    const mass = (d.mass ?? []).filter(
-      (x) =>
-        (!filter.dragonOnly || x.on_dragon) &&
-        (!filter.clan || x.clan === filter.clan) &&
-        (!filter.class || x.class === filter.class),
-    );
+    const mass = (d.mass ?? [])
+      .slice()
+      .sort((a, b) => a.at - b.at || a.nick.localeCompare(b.nick, "ru") || a.skill - b.skill);
     const links = mass.filter((x) => x.deadly);
     if (links.length) {
       const rows = links.map((x) => [
+        esc(dragonTime(x.at)),
         playerCell(x.id, x.nick),
         sideCell(x.clan, x.class),
         `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
         esc(exactNum(x.targets)),
         esc(x.on_dragon ? "да" : "нет"),
-        esc(dragonTime(x.at)),
       ]);
       out.push(
-        fold(
+        block(
           `Смертельная связь · ${d.title || d.name}`,
           "self-бафф Убийцы: «на драконе» значит, что игрок участвовал в бою с драконом",
           links.length,
           tbl(
             [
+              { label: "Секунда", num: true },
               { label: "Убийца" },
               { label: "Класс · клан" },
               { label: "Навык" },
               { label: "Целей", num: true },
               { label: "По дракону" },
-              { label: "Секунда", num: true },
             ],
             rows,
-            "Нет строк под фильтром.",
+            "Нет строк.",
           ),
-          true,
         ),
       );
     }
     const rest = mass.filter((x) => !x.deadly);
-    if (rest.length || (d.mass?.length && massFilterBar)) {
+    if (rest.length) {
       const rows = rest.map((x) => [
+        esc(dragonTime(x.at)),
         playerCell(x.id, x.nick),
         sideCell(x.clan, x.class),
         `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
@@ -772,15 +760,15 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         esc(exactNum(x.burst)),
         esc(x.on_dragon ? "да" : "нет"),
         esc(x.source || "—"),
-        esc(dragonTime(x.at)),
       ]);
       out.push(
-        fold(
+        block(
           `Массовые навыки · ${d.title || d.name}`,
           "только враждебные цели: автоатака и баффы своей пати не считаются",
           rest.length,
           tbl(
             [
+              { label: "Секунда", num: true },
               { label: "Игрок" },
               { label: "Класс · клан" },
               { label: "Навык" },
@@ -788,10 +776,9 @@ function renderDragons(ctx: ChronicleDrillContext): string {
               { label: "Всплеск 2 с", num: true },
               { label: "По дракону" },
               { label: "Источник" },
-              { label: "Секунда", num: true },
             ],
             rows,
-            "Нет строк под фильтром.",
+            "Нет строк.",
           ),
         ),
       );
@@ -881,7 +868,6 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       "Покров света по кланам",
       tbl([{ label: "Дракон" }, { label: "Клан" }, { label: "Игроков", num: true }], godRows, "Нет данных о «Покрове света»."),
     ),
-    massFilterBar,
     ...detailSections,
   ].join("");
 }
@@ -1076,12 +1062,12 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
   const deathRows = deaths.map((d) => {
     const dmg = d.damage ?? [];
     const breakdown = dmg.length
-      ? `<details class="chr-death-details"><summary>${dmg.length} ист. · ${exactNum(d.damage_total ?? dmg.reduce((n, x) => n + x.damage, 0))}</summary><div class="chr-death-dmg">${dmg
+      ? `<div class="chr-death-dmg"><div class="chr-death-dmg-head">${dmg.length} ист. · ${exactNum(d.damage_total ?? dmg.reduce((n, x) => n + x.damage, 0))}</div>${dmg
           .map(
             (x) =>
               `<div><span>${esc(x.nick)}${x.class ? ` <i>${esc(x.class)}</i>` : ""}</span><span>${skillIconHtml(x.skill_id ?? 0)}${esc(x.skill)}</span><b>${esc(exactNum(x.damage))}</b></div>`,
           )
-          .join("")}</div></details>`
+          .join("")}</div>`
       : "—";
     return [
       esc(fmtClock(d.time - range.t0)),

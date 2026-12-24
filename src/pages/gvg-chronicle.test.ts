@@ -144,6 +144,7 @@ const data: ChronicleData = {
             ],
             mass: [
               { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 3568, skill_name: "Великое рассеивание", targets: 3, on_dragon: true, burst: 3, source: "данные+список", at: 5.2, deadly: false },
+              { id: 5, nick: "Враг2", class: "Маг", clan: "Aura", skill: 3754, skill_name: "Великое изгнание", targets: 2, on_dragon: false, burst: 2, source: "список", at: -3.5, deadly: false },
             ],
           },
         ],
@@ -485,28 +486,55 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(md).toContain("Великое рассеивание");
     expect(md).toContain("| Герой |");
     expect(md).toContain("| 00:12 | Герой | Враг | Aura |");
+    // Массовые навыки отсортированы по времени дракона: от минуса к плюсу.
+    const massMd = md.slice(md.indexOf("#### Массовые навыки"));
+    expect(massMd.indexOf("-03.500")).toBeGreaterThan(-1);
+    expect(massMd.indexOf("-03.500")).toBeLessThan(massMd.indexOf("+05.200"));
   });
 
   it("собирает печатный HTML для PDF", () => {
-    const html = buildChroniclePrintHtml(data, "AAAA");
+    const html = buildChroniclePrintHtml(data, "AAAA", undefined, "data:image/webp;base64,ICON");
     expect(html).toContain("<!doctype html>");
     expect(html).toContain("ХРОНИКА СРАЖЕНИЯ");
     expect(html).toContain("17.12.2026 · 20:00–22:00");
     expect(html).toContain('src="data:image/png;base64,AAAA"');
     expect(html).toContain("Великий дракон");
     expect(html).toContain("Герой");
+    // Полный PDF раскрывает, кто применял массовые навыки, и сортирует по времени дракона.
+    expect(html).toContain("Дракон подробно · павшие, контроль и массовые навыки");
+    expect(html).toContain("Массовые навыки · кто масил");
+    expect(html).toContain("Великое изгнание");
+    expect(html).toContain("Великое рассеивание");
+    expect(html).toContain("Враг2");
+    const massHtml = html.slice(html.indexOf("Массовые навыки · кто масил"));
+    expect(massHtml.indexOf("-03.500")).toBeGreaterThan(-1);
+    expect(massHtml.indexOf("-03.500")).toBeLessThan(massHtml.indexOf("+05.200"));
+    // Иконки навыков в PDF: атлас встроен в CSS, а не потерян.
+    expect(html).toContain('background-image:url("data:image/webp;base64,ICON")');
+    expect(massHtml).toContain('<span class="skill-ico"');
+    // Прежние «кружки»-чипы в шапке заменены плоским списком.
+    expect(html).not.toContain(".chip { font-size: 10px; padding: 3px 8px; border-radius: 20px");
+  });
+
+  it("печатный HTML умеет выгрузить только дракона подробно", () => {
+    const html = buildChroniclePrintHtml(data, undefined, ["dragon_details"]);
+    expect(html).toContain("Дракон подробно");
+    expect(html).toContain("кто масил");
+    expect(html).not.toContain("Игроки · топ по урону");
   });
 
   it("одиночная таблица выгружается тем же шаблоном", () => {
     const html = buildTablePrintHtml(
       "Массовые навыки",
       "13.12.2026 · 20:00–22:00",
-      "<table><tbody><tr><td>1</td></tr></tbody></table>",
+      '<table><tbody><tr><td><span class="skill-ico"></span>1</td></tr></tbody></table>',
       "Сформировано PW Warden",
+      "data:image/webp;base64,ICON",
     );
     expect(html).toContain("PW WARDEN · ГВГ · ХРОНИКА");
     expect(html).toContain("Массовые навыки");
-    expect(html).toContain("<table><tbody><tr><td>1</td></tr></tbody></table>");
+    expect(html).toContain('<span class="skill-ico"></span>1');
+    expect(html).toContain('background-image:url("data:image/webp;base64,ICON")');
     expect(html).toContain("Сформировано PW Warden");
     expect(html).toContain("@page");
   });
@@ -545,26 +573,22 @@ describe("ГВГ · Хроника: экспорт", () => {
 
 });
 
-describe("Дракон подробно: фильтры", () => {
+describe("Дракон подробно: без скрытий, чекбоксов и фильтров", () => {
   const range = mapRange(map);
-  it("фильтрует массовые навыки по клану, классу и попаданию по дракону", () => {
+  it("показывает все таблицы раскрытыми и сортирует массовые навыки по времени", () => {
     const all = renderDrill("dragons", { data, range });
     expect(all).toContain("Массовые навыки");
     expect(all).toContain("Великое рассеивание");
-    // У каждой таблицы есть выбор для общей выгрузки.
-    expect(all).toContain("data-chr-table-pick");
-    const aura = renderDrill("dragons", {
-      data,
-      range,
-      massFilter: { dragonOnly: true, clan: "Aura", class: "Маг" },
-    });
-    expect(aura).toContain("Великое рассеивание");
-    const other = renderDrill("dragons", {
-      data,
-      range,
-      massFilter: { dragonOnly: true, clan: "Eternals", class: "" },
-    });
-    expect(other).not.toContain("Великое рассеивание");
-    expect(other).toContain("Нет строк под фильтром");
+    expect(all).toContain("Великое изгнание");
+    expect(all).not.toContain("<details");
+    expect(all).not.toContain('type="checkbox"');
+    expect(all).not.toContain("все кланы");
+    expect(all).not.toContain("все классы");
+    expect(all).not.toContain("data-chr-table-pick");
+    expect(all).not.toContain("data-chr-mass-filter");
+    // В таблице «Дракон подробно» массовые навыки идут от минуса к плюсу.
+    const massHtml = all.slice(all.indexOf("Массовые навыки ·"));
+    expect(massHtml.indexOf("-03.500")).toBeGreaterThan(-1);
+    expect(massHtml.indexOf("-03.500")).toBeLessThan(massHtml.indexOf("+05.200"));
   });
 });

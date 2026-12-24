@@ -188,9 +188,11 @@ describe("ГВГ · Хроника: страница", () => {
     expect(root.querySelector("#chr-kpis")?.textContent).toContain("100,0K");
     expect(root.querySelector("#chr-constellation")?.textContent).toContain("Герой");
     expect(root.querySelector("#chr-beats")?.children.length).toBeGreaterThan(0);
-    const playerSelect = root.querySelector<HTMLSelectElement>("#chr-map-player")!;
-    playerSelect.value = "1";
-    playerSelect.dispatchEvent(new Event("change"));
+    // Чекбоксов и фильтров в хронике больше нет.
+    expect(root.querySelectorAll('input[type="checkbox"]').length).toBe(0);
+    expect(root.querySelector("#chr-map-player")).toBeNull();
+    expect(root.querySelector("#chr-class")).toBeNull();
+    root.querySelector<SVGElement>('[data-chr-player="1"]')?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(root.querySelector("#chr-dossier")?.textContent).toContain("Герой");
 
     // Детализация: таблица игроков открывается в модальном окне.

@@ -32,6 +32,7 @@ import {
 import type { ChronicleData, ChronicleRange } from "./gvg-chronicle-core";
 import { blobToBase64, recordChronicleMapVideo } from "./gvg-chronicle-map";
 import type { ChronicleMapLayers } from "./gvg-chronicle-map";
+import { loadSkillAtlasDataUrl } from "../skill-icons";
 import {
   buildChronicleMarkdown,
   buildChroniclePrintHtml,
@@ -180,7 +181,8 @@ export async function exportVariantMd(data: ChronicleData): Promise<string> {
 
 export async function exportVariantPdf(data: ChronicleData, mapCanvas: HTMLCanvasElement): Promise<string> {
   const mapPng = mapCanvas.toDataURL("image/png").split(",")[1] ?? "";
-  const html = buildChroniclePrintHtml(data, mapPng);
+  const atlas = await loadSkillAtlasDataUrl();
+  const html = buildChroniclePrintHtml(data, mapPng, undefined, atlas);
   return saveHtmlPdf(html, chronicleStem(data.event));
 }
 

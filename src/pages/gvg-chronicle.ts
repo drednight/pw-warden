@@ -33,7 +33,7 @@ import type {
   GvgWindowSpan,
 } from "../types";
 import { esc } from "../util";
-import { skillIconHtml } from "../skill-icons";
+import { loadSkillAtlasDataUrl, skillIconHtml } from "../skill-icons";
 import {
   buildChronicleBeats,
   buildChronicleRhythm,
@@ -73,10 +73,8 @@ import {
   buildChronicleMarkdown,
   buildChroniclePrintHtml,
   buildTablePrintHtml,
-  CHRONICLE_SECTIONS,
   renderChroniclePosterPng,
 } from "./gvg-chronicle-export";
-import type { ChronicleSection } from "./gvg-chronicle-export";
 import {
   drillMeta,
   renderDrill,
@@ -117,15 +115,12 @@ interface ChronicleState {
   lastTs: number;
   lastMapDraw: number;
   selectedPlayer: number | null;
-  /** Фильтр по классу: пусто — все классы. */
-  classFilter: string;
   /** Приближение карты и сдвиг (в пикселях канвы). */
   mapZoom: number;
   mapPanX: number;
   mapPanY: number;
   focus?: GvgFocus;
   focusLoadingId: number | null;
-  journalKind: string;
   activeBeatId: string;
   recording: boolean;
   structures?: StructuresReport;
@@ -133,8 +128,6 @@ interface ChronicleState {
   structuresPromise?: Promise<StructuresReport | undefined>;
   modalKind: ChronicleDrillKind | null;
   modalJournalPairs?: ChronicleJournalPairsState;
-  /** Фильтр массовых навыков в «Дракон подробно». */
-  modalMassFilter?: { dragonOnly: boolean; clan: string; class: string };
 }
 
 const chronicleCache = new Map<string, ChronicleData>();
@@ -778,18 +771,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
             </select>
           </label>
           <div class="chr-export-row">
-            <div class="chr-pdf-wrap">
-              <button class="chr-btn chr-btn-gold" id="chr-pdf" title="Скачать отчёт в PDF">PDF</button>
-              <button class="chr-btn chr-btn-gold chr-pdf-caret" id="chr-pdf-select" title="Выбрать разделы для PDF" aria-expanded="false">▾</button>
-              <div class="chr-pdf-panel" id="chr-pdf-panel" hidden>
-                <div class="chr-pdf-panel-head">Разделы в PDF</div>
-                ${CHRONICLE_SECTIONS.map((s) => `<label class="chr-pdf-opt"><input type="checkbox" data-chr-sec="${s.id}" checked /> ${esc(s.label)}</label>`).join("")}
-                <div class="chr-pdf-panel-foot">
-                  <button class="chr-btn chr-btn-ghost" id="chr-pdf-all">все</button>
-                  <button class="chr-btn chr-btn-ghost" id="chr-pdf-none">ничего</button>
-                </div>
-              </div>
-            </div>
+            <button class="chr-btn chr-btn-gold" id="chr-pdf" title="Скачать полный отчёт в PDF">PDF</button>
             <button class="chr-btn chr-btn-teal" id="chr-png" title="Скачать постер текущей хроники в PNG">PNG</button>
             <button class="chr-btn chr-btn-ghost" id="chr-md" title="Скачать полный отчёт в Markdown">Markdown</button>
             <button class="chr-btn chr-btn-ghost" id="chr-reload" title="Перечитать данные выбранного события">↻</button>
@@ -867,15 +849,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           <div class="chr-panel chr-map-panel">
             <div class="chr-panel-head">
               <div><div class="chr-eyebrow">ТАКТИЧЕСКАЯ СЦЕНА</div><h2>Карта боя</h2></div>
-              <div class="chr-map-tools">
-                <select id="chr-class" class="chr-select chr-select-sm" title="Показать только один класс"></select>
-                <select id="chr-map-player" class="chr-select chr-select-sm" title="Подсветить игрока на карте"></select>
-                <label class="chr-check"><input type="checkbox" data-chr-layer="heat" checked /> тепло</label>
-                <label class="chr-check"><input type="checkbox" data-chr-layer="tracks" checked /> треки</label>
-                <label class="chr-check"><input type="checkbox" data-chr-layer="dragons" checked /> драконы</label>
-                <label class="chr-check"><input type="checkbox" data-chr-layer="machines" checked /> машины</label>
-                <label class="chr-check"><input type="checkbox" data-chr-layer="deaths" checked /> смерти</label>
-              </div>
             </div>
             <div class="chr-drill-row">
               <button class="chr-drill-btn" data-chr-open="map">Таблица карты и треков →</button>
@@ -899,7 +872,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
                 <button class="chr-btn chr-btn-gold" id="chr-map-video" title="Записать мини-видео карты в WebM">⏺ Записать видео</button>
               </div>
             </div>
-            <div class="chr-class-monitor" id="chr-class-monitor"></div>
             <div class="chr-video-progress"><i id="chr-video-progress"></i></div>
           </div>
 
@@ -962,7 +934,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
                 <button class="chr-drill-btn" data-chr-open="journal">Весь журнал →</button>
               </div>
             </div>
-            <div class="chr-kind-chips" id="chr-kind-chips"></div>
             <div class="chr-journal-list" id="chr-journal-list"></div>
           </div>
 
@@ -992,7 +963,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
               <button class="chr-btn chr-btn-ghost" id="chr-modal-csv" title="Сохранить таблицы в CSV">CSV</button>
               <button class="chr-btn chr-btn-ghost" id="chr-modal-md" title="Сохранить таблицы в Markdown">MD</button>
               <button class="chr-btn chr-btn-ghost" id="chr-modal-pdf" title="Сохранить все таблицы раздела в PDF">PDF раздела</button>
-              <button class="chr-btn chr-btn-ghost" id="chr-modal-pdf-pick" title="Сохранить только отмеченные таблицы в PDF">PDF выбранных</button>
               <button class="chr-modal-close" data-chr-modal-close title="Закрыть (Esc)">✕</button>
             </div>
           </header>
@@ -1034,12 +1004,10 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         lastTs: 0,
         lastMapDraw: 0,
         selectedPlayer: null,
-        classFilter: "",
         mapZoom: 1,
         mapPanX: 0,
         mapPanY: 0,
         focusLoadingId: null,
-        journalKind: "",
         activeBeatId: "",
         recording: false,
         structures: undefined,
@@ -1047,7 +1015,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         structuresPromise: undefined,
         modalKind: null,
         modalJournalPairs: undefined,
-        modalMassFilter: undefined,
       };
 
       const el = <T extends Element>(sel: string): T => root.querySelector<T>(sel)!;
@@ -1059,12 +1026,8 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const timeLabel = el<HTMLElement>("#chr-time");
       const speedSelect = el<HTMLSelectElement>("#chr-speed");
       const eventSelect = el<HTMLSelectElement>("#chr-event");
-      const journalRoot = el<HTMLElement>("#chr-journal");
       const constellationRoot = el<HTMLElement>("#chr-constellation");
       const dossierRoot = el<HTMLElement>("#chr-dossier");
-      const playerSelect = el<HTMLSelectElement>("#chr-map-player");
-      const classSelect = el<HTMLSelectElement>("#chr-class");
-      const classMonitor = el<HTMLElement>("#chr-class-monitor");
       const mapStatus = el<HTMLElement>("#chr-map-status");
       const videoBtn = el<HTMLButtonElement>("#chr-map-video");
       const videoDuration = el<HTMLSelectElement>("#chr-video-duration");
@@ -1081,7 +1044,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       const modalCsv = el<HTMLButtonElement>("#chr-modal-csv");
       const modalMd = el<HTMLButtonElement>("#chr-modal-md");
       const modalPdf = el<HTMLButtonElement>("#chr-modal-pdf");
-      const modalPdfPick = el<HTMLButtonElement>("#chr-modal-pdf-pick");
 
       const stopPlayback = () => {
         state.playing = false;
@@ -1130,9 +1092,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
 
       const drawMapNow = () => {
         if (!state.data) return;
-        const map = mapForClass();
-        if (!map) return;
-        drawChronicleMap(mapCanvas, map, {
+        drawChronicleMap(mapCanvas, state.data.map, {
           cutoff: cutoffNow(),
           range: state.range,
           title: eventHeading(state.data.event),
@@ -1209,7 +1169,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         const selected = state.data.map.tracks.find((t) => t.id === state.selectedPlayer);
         const parts = [
           selected ? `в фокусе: ${selected.nick || `#${selected.id}`}` : "все игроки на карте",
-          state.classFilter ? `класс: ${state.classFilter}` : "",
           `точек ${state.data.map.points ?? 0}`,
           `драконов ${state.data.map.dragons?.length ?? 0}`,
         ].filter(Boolean);
@@ -1256,92 +1215,9 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         }
       };
 
-      /** Классы, встречающиеся в событии. */
-      function classesOf(data: ChronicleData): string[] {
-        const set = new Set<string>();
-        for (const p of data.players.players) if (p.class) set.add(p.class);
-        for (const t of data.map.tracks) if (t.class) set.add(t.class);
-        return [...set].sort((a, b) => a.localeCompare(b, "ru"));
-      }
-
-      /** Карта только с треками выбранного класса. */
-      let filteredMap: { src: GvgMap; cls: string; map: GvgMap } | undefined;
-      function mapForClass(): GvgMap | undefined {
-        if (!state.data) return undefined;
-        if (!state.classFilter) return state.data.map;
-        if (filteredMap && filteredMap.src === state.data.map && filteredMap.cls === state.classFilter) {
-          return filteredMap.map;
-        }
-        const map: GvgMap = {
-          ...state.data.map,
-          tracks: state.data.map.tracks.filter((t) => t.class === state.classFilter),
-        };
-        filteredMap = { src: state.data.map, cls: state.classFilter, map };
-        return map;
-      }
-
-      function renderClassSelect(): void {
-        if (!state.data) return;
-        const classes = classesOf(state.data);
-        if (state.classFilter && !classes.includes(state.classFilter)) state.classFilter = "";
-        classSelect.innerHTML =
-          `<option value="">все классы</option>` +
-          classes.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
-        classSelect.value = state.classFilter;
-      }
-
-      function renderPlayerSelect(): void {
-        if (!state.data) return;
-        const trackPlayers = (mapForClass()?.tracks ?? [])
-          .slice()
-          .sort((a, b) => b.points.length - a.points.length || a.nick.localeCompare(b.nick, "ru"));
-        const seen = new Set<number>();
-        const opts = [`<option value="">все игроки</option>`];
-        for (const t of trackPlayers) {
-          if (seen.has(t.id)) continue;
-          seen.add(t.id);
-          opts.push(
-            `<option value="${t.id}">${esc(t.nick || `#${t.id}`)}${t.guild ? ` · ${esc(t.guild)}` : ""}</option>`,
-          );
-        }
-        playerSelect.innerHTML = opts.join("");
-        playerSelect.value = state.selectedPlayer == null ? "" : String(state.selectedPlayer);
-      }
-
-      /** Сводка по выбранному классу: игроки, урон, лечение, K/D и топ-5. */
-      function renderClassMonitor(): void {
-        if (!state.data) return;
-        const list = state.classFilter
-          ? state.data.players.players.filter((p) => p.class === state.classFilter)
-          : state.data.players.players;
-        const sum = (f: (p: PlayerSummary) => number) =>
-          list.reduce((n, p) => n + (Number(f(p)) || 0), 0);
-        const top = list
-          .slice()
-          .sort((a, b) => b.damage_out - a.damage_out)
-          .slice(0, 5);
-        const chip = (k: string, v: string) =>
-          `<span class="chr-cm-chip"><span>${k}</span><b>${v}</b></span>`;
-        classMonitor.innerHTML = [
-          chip("класс", state.classFilter ? esc(state.classFilter) : "все"),
-          chip("игроков", String(list.length)),
-          chip("урон", shortNum(sum((p) => p.damage_out))),
-          chip("лечение", shortNum(sum((p) => p.heal_out))),
-          chip("убил / умер", `${sum((p) => p.kills)} / ${sum((p) => p.deaths)}`),
-          top.length
-            ? `<span class="chr-cm-top">${top
-                .map(
-                  (p) =>
-                    `<span class="chr-cm-chip">${esc(p.nick || `#${p.id}`)}<b>${shortNum(p.damage_out)}</b></span>`,
-                )
-                .join("")}</span>`
-            : "",
-        ].join("");
-      }
-
       const renderConstellation = () => {
         if (!state.data) return;
-        const list = constellationPlayers(state.data, state.classFilter);
+        const list = constellationPlayers(state.data);
         constellationRoot.innerHTML = constellationSvg(list, state.selectedPlayer);
       };
 
@@ -1420,7 +1296,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         state.selectedPlayer = id;
         state.focus = undefined;
         state.focusLoadingId = null;
-        playerSelect.value = id == null ? "" : String(id);
         if (id != null) {
           const cached = focusCache.get(focusCacheKey(state.data.event, id));
           if (cached) state.focus = cached;
@@ -1451,7 +1326,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         focus: state.focus,
         focusLoading: state.focusLoadingId === state.selectedPlayer,
         journalPairs: state.modalJournalPairs,
-        massFilter: state.modalMassFilter,
       });
 
       /** Включить оконную отрисовку в длинных таблицах модального окна. */
@@ -1506,7 +1380,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         modalRoot.hidden = true;
         state.modalKind = null;
         state.modalJournalPairs = undefined;
-        state.modalMassFilter = undefined;
         state.structuresLoading = false;
         document.body.classList.remove("chr-modal-open");
       };
@@ -1672,7 +1545,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           });
       };
 
-      const exportModalPdf = () => {
+      const exportModalPdf = async () => {
         if (!state.data || !state.modalKind) return;
         const title = modalTitle.textContent || "Таблица";
         // В PDF должны попасть все строки, а не только окно прокрутки.
@@ -1688,61 +1561,17 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         clone.querySelectorAll(".chr-table-tools").forEach((x) => x.remove());
         const body = clone.innerHTML.replace(/ hidden/g, ' style="display:none"');
         expandedNow.forEach((v) => v.collapse());
-        void saveHtmlPdf(
-          buildTablePrintHtml(title, modalSub.textContent || "", body, "Сформировано PW Warden"),
-          modalStem(),
-        )
-          .then((path) => {
-            modalPdf.textContent = path ? "PDF ✓" : "PDF";
-          })
-          .catch(() => {
-            modalPdf.textContent = "PDF";
-          });
-      };
-
-      // PDF по нескольким отмеченным таблицам одним файлом.
-      modalPdfPick.addEventListener("click", () => {
-        if (!state.data || !state.modalKind) return;
-        const blocks = Array.from(modalBody.querySelectorAll<HTMLElement>(".chr-table-block")).filter(
-          (b) => b.querySelector<HTMLInputElement>("[data-chr-table-pick]")?.checked,
-        );
-        if (!blocks.length) {
-          modalPdfPick.textContent = "выбери таблицы";
-          window.setTimeout(() => (modalPdfPick.textContent = "PDF выбранных"), 1500);
-          return;
+        const atlas = await loadSkillAtlasDataUrl();
+        try {
+          const path = await saveHtmlPdf(
+            buildTablePrintHtml(title, modalSub.textContent || "", body, "Сформировано PW Warden", atlas),
+            modalStem(),
+          );
+          modalPdf.textContent = path ? "PDF ✓" : "PDF";
+        } catch {
+          modalPdf.textContent = "PDF";
         }
-        const expandedNow: VTable[] = [];
-        const parts: string[] = [];
-        blocks.forEach((block, i) => {
-          const table = block.querySelector<HTMLTableElement>("table.chr-table");
-          if (!table) return;
-          const vt = vTables.get(table);
-          if (vt && !vt.expanded) {
-            vt.expand();
-            expandedNow.push(vt);
-          }
-          const title =
-            block.closest(".chr-drill-section")?.querySelector(".chr-table-title b")?.textContent?.trim() ||
-            `Таблица ${i + 1}`;
-          parts.push(`<div class="chr-table-title"><b>${esc(title)}</b></div>${table.outerHTML}`);
-        });
-        expandedNow.forEach((v) => v.collapse());
-        void saveHtmlPdf(
-          buildTablePrintHtml(
-            modalTitle.textContent || "Таблица",
-            modalSub.textContent || "",
-            parts.join(""),
-            "Сформировано PW Warden",
-          ),
-          `${modalStem()}_выбранные`,
-        )
-          .then((path) => {
-            modalPdfPick.textContent = path ? "PDF ✓" : "PDF выбранных";
-          })
-          .catch(() => {
-            modalPdfPick.textContent = "PDF выбранных";
-          });
-      });
+      };
 
       // PDF по одной таблице: кнопка в блоке каждой таблицы.
       modalBody.addEventListener("click", (ev) => {
@@ -1762,10 +1591,15 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         const title = sectionTitle
           ? `${sectionTitle}${inSection.length > 1 ? ` · таблица ${n}` : ""}`
           : modalTitle.textContent || "Таблица";
-        const html = buildTablePrintHtml(title, modalSub.textContent || "", table.outerHTML, "Сформировано PW Warden");
+        const tableHtml = table.outerHTML;
         if (vt && !wasExpanded) vt.collapse();
         const idx = Array.from(modalBody.querySelectorAll(".chr-table-block")).indexOf(block as HTMLElement) + 1;
-        void saveHtmlPdf(html, `${modalStem()}_таблица_${idx}`);
+        void loadSkillAtlasDataUrl().then((atlas) =>
+          saveHtmlPdf(
+            buildTablePrintHtml(title, modalSub.textContent || "", tableHtml, "Сформировано PW Warden", atlas),
+            `${modalStem()}_таблица_${idx}`,
+          ),
+        );
       });
 
       const openModal = (kind: ChronicleDrillKind) => {
@@ -1776,7 +1610,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         modalCsv.textContent = "CSV";
         modalMd.textContent = "MD";
         modalPdf.textContent = "PDF раздела";
-        modalPdfPick.textContent = "PDF выбранных";
         modalRoot.hidden = false;
         document.body.classList.add("chr-modal-open");
         if (kind === "structures") {
@@ -1786,24 +1619,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           ensureFocus(state.selectedPlayer);
         }
         renderModal();
-      };
-
-      const renderJournal = () => {
-        if (!state.data) return;
-        const kinds = state.data.journal.kinds ?? [];
-        const chips = [`<button class="chr-kind-chip${state.journalKind === "" ? " on" : ""}" data-chr-kind="">все</button>`]
-          .concat(
-            kinds.map(
-              (k) =>
-                `<button class="chr-kind-chip${state.journalKind === k ? " on" : ""}" data-chr-kind="${esc(k)}" style="--c:${journalKindColor(k)}">${esc(k)}</button>`,
-            ),
-          )
-          .join("");
-        el<HTMLElement>("#chr-kind-chips").innerHTML = chips;
-        el<HTMLElement>("#chr-journal-list").innerHTML = journalRowsHtml(
-          state.data.journal.rows ?? [],
-          state.journalKind,
-        );
       };
 
       const applyData = (data: ChronicleData, span?: GvgWindowSpan) => {
@@ -1830,7 +1645,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         state.mapPanY = 0;
         state.focus = undefined;
         state.focusLoadingId = null;
-        state.journalKind = "";
         state.activeBeatId = "";
         state.structures = undefined;
         state.structuresPromise = undefined;
@@ -1851,12 +1665,7 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         );
         el<HTMLElement>("#chr-dragons").innerHTML = dragonsHtml(data);
         el<HTMLElement>("#chr-deaths").innerHTML = deathsHtml(data, state.range);
-        renderJournal();
-
-        // Игроки в селекте карты: сначала заметные, затем остальные треки.
-        renderClassSelect();
-        renderPlayerSelect();
-        renderClassMonitor();
+        el<HTMLElement>("#chr-journal-list").innerHTML = journalRowsHtml(data.journal.rows ?? [], "");
 
         renderConstellation();
         renderDossier();
@@ -1977,23 +1786,9 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         }
       });
       modalSearch.addEventListener("input", applyModalFilter);
-      // Фильтры таблиц массовых навыков: перерисовываем детализацию.
-      modalRoot.addEventListener("change", (e) => {
-        const target = e.target as HTMLElement;
-        if (!target.closest("[data-chr-mass-filter]")) return;
-        const dragon = modalBody.querySelector<HTMLInputElement>("[data-chr-mass-dragon]");
-        const clan = modalBody.querySelector<HTMLSelectElement>("[data-chr-mass-clan]");
-        const cls = modalBody.querySelector<HTMLSelectElement>("[data-chr-mass-class]");
-        state.modalMassFilter = {
-          dragonOnly: dragon?.checked ?? false,
-          clan: clan?.value ?? "",
-          class: cls?.value ?? "",
-        };
-        renderModal();
-      });
       modalCsv.addEventListener("click", exportModalCsv);
       modalMd.addEventListener("click", exportModalMd);
-      modalPdf.addEventListener("click", exportModalPdf);
+      modalPdf.addEventListener("click", () => void exportModalPdf());
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape" && !modalRoot.hidden) {
           closeModal();
@@ -2077,32 +1872,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
         updateAllTimeUi();
       });
 
-      // Карта: слои и выбор игрока.
-      root.querySelectorAll<HTMLInputElement>("[data-chr-layer]").forEach((cb) => {
-        cb.checked = state.layers[cb.dataset.chrLayer as keyof ChronicleMapLayers];
-        cb.addEventListener("change", () => {
-          state.layers[cb.dataset.chrLayer as keyof ChronicleMapLayers] = cb.checked;
-          drawMapNow();
-        });
-      });
-      playerSelect.addEventListener("change", () => {
-        const id = Number(playerSelect.value);
-        selectPlayer(Number.isFinite(id) && id > 0 ? id : null);
-      });
-      classSelect.addEventListener("change", () => {
-        state.classFilter = classSelect.value;
-        // Фокус мог остаться на игроке другого класса.
-        const focused = state.data?.map.tracks.find((t) => t.id === state.selectedPlayer);
-        if (focused && state.classFilter && focused.class !== state.classFilter) {
-          selectPlayer(null);
-        }
-        renderPlayerSelect();
-        renderConstellation();
-        renderClassMonitor();
-        updateMapMeta();
-        drawMapNow();
-      });
-
       // Созвездие и досье.
       constellationRoot.addEventListener("click", (e) => {
         const node = (e.target as HTMLElement).closest<SVGElement>("[data-chr-player]");
@@ -2118,14 +1887,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       });
       dossierRoot.addEventListener("click", (e) => {
         if ((e.target as HTMLElement).closest("[data-chr-clear-player]")) selectPlayer(null);
-      });
-
-      // Журнал: фильтр по типу.
-      journalRoot.addEventListener("click", (e) => {
-        const chip = (e.target as HTMLElement).closest<HTMLElement>("[data-chr-kind]");
-        if (!chip) return;
-        state.journalKind = chip.dataset.chrKind || "";
-        renderJournal();
       });
 
       // Смена события и перезагрузка.
@@ -2193,48 +1954,6 @@ export async function renderGvgChronicle(): Promise<PageResult> {
           });
       });
 
-      // Выбор разделов для PDF: запоминается между запусками.
-      const PDF_SECTIONS_KEY = "pw-chronicle-pdf-sections";
-      const pdfPanel = el<HTMLElement>("#chr-pdf-panel");
-      const pdfSelect = el<HTMLButtonElement>("#chr-pdf-select");
-      const pdfChecks = Array.from(root.querySelectorAll<HTMLInputElement>("[data-chr-sec]"));
-      const pdfSections = (): ChronicleSection[] | undefined => {
-        const on = pdfChecks.filter((c) => c.checked).map((c) => c.dataset.chrSec as ChronicleSection);
-        return on.length === pdfChecks.length ? undefined : on;
-      };
-      const savePdfSections = () => {
-        try {
-          localStorage.setItem(
-            PDF_SECTIONS_KEY,
-            JSON.stringify(pdfChecks.filter((c) => c.checked).map((c) => c.dataset.chrSec)),
-          );
-        } catch {
-          /* приватный режим — не критично */
-        }
-      };
-      try {
-        const raw = localStorage.getItem(PDF_SECTIONS_KEY);
-        if (raw) {
-          const saved: string[] = JSON.parse(raw);
-          for (const c of pdfChecks) c.checked = saved.includes(c.dataset.chrSec ?? "");
-        }
-      } catch {
-        /* повреждённое значение — оставляем все разделы */
-      }
-      pdfSelect.addEventListener("click", () => {
-        pdfPanel.hidden = !pdfPanel.hidden;
-        pdfSelect.setAttribute("aria-expanded", String(!pdfPanel.hidden));
-      });
-      pdfChecks.forEach((c) => c.addEventListener("change", savePdfSections));
-      el<HTMLElement>("#chr-pdf-all").addEventListener("click", () => {
-        pdfChecks.forEach((c) => (c.checked = true));
-        savePdfSections();
-      });
-      el<HTMLElement>("#chr-pdf-none").addEventListener("click", () => {
-        pdfChecks.forEach((c) => (c.checked = false));
-        savePdfSections();
-      });
-
       // Экспорт всей хроники.
       el<HTMLElement>("#chr-md").addEventListener("click", () => {
         if (!state.data) return;
@@ -2252,23 +1971,19 @@ export async function renderGvgChronicle(): Promise<PageResult> {
       });
       el<HTMLElement>("#chr-pdf").addEventListener("click", () => {
         if (!state.data) return;
-        try {
-          const sel = pdfSections();
-          if (sel && sel.length === 0) {
-            downloadStatus(root, "выбери хотя бы один раздел для PDF", "err");
-            return;
+        void (async () => {
+          try {
+            const data = state.data!;
+            const mapPng = mapCanvas.toDataURL("image/png").split(",")[1] ?? "";
+            const atlas = await loadSkillAtlasDataUrl();
+            const html = buildChroniclePrintHtml(data, mapPng, undefined, atlas);
+            downloadStatus(root, "готовлю PDF…");
+            const path = await saveHtmlPdf(html, chronicleStem(data.event));
+            downloadStatus(root, path ? `PDF готов: ${path}` : "PDF доступен только в приложении PW Warden", path ? "ok" : "");
+          } catch (e) {
+            downloadStatus(root, String(e), "err");
           }
-          const mapPng = mapCanvas.toDataURL("image/png").split(",")[1] ?? "";
-          const html = buildChroniclePrintHtml(state.data, mapPng, sel);
-          downloadStatus(root, "готовлю PDF…");
-          void saveHtmlPdf(html, chronicleStem(state.data.event))
-            .then((path) => {
-              downloadStatus(root, path ? `PDF готов: ${path}` : "PDF доступен только в приложении PW Warden", path ? "ok" : "");
-            })
-            .catch((e) => downloadStatus(root, String(e), "err"));
-        } catch (e) {
-          downloadStatus(root, String(e), "err");
-        }
+        })();
       });
       el<HTMLElement>("#chr-png").addEventListener("click", () => {
         if (!state.data) return;
