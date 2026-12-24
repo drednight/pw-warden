@@ -428,6 +428,13 @@ export const PRINT_CSS = `
   .detail-table th, .detail-table td { padding: 2px 4px; }
   .detail-table tr { break-inside: avoid; }
   .detail-empty { color: #7f92b2; font-size: 9px; }
+  .chr-table-tools { display: none !important; }
+  .chr-link { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: default; }
+  .chr-clan-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--c, #7c8ba3); margin-right: 5px; vertical-align: middle; }
+  .chr-death-dmg { display: flex; flex-direction: column; gap: 2px; margin-top: 3px; }
+  .chr-death-dmg-head { color: #8bf1df; font-size: 8px; }
+  .chr-death-dmg > div { display: grid; grid-template-columns: minmax(70px, 1fr) minmax(80px, 1fr) auto; gap: 4px; font-size: 8px; color: #c8d6ee; }
+  .chr-death-dmg b { color: #ffe1a0; }
   @media print { .page { max-width: none; } }
 `;
 
@@ -831,6 +838,8 @@ ${blocks.join("\n")}
 
 /** Печатный HTML одной или нескольких таблиц в едином стиле хроники. */
 export function buildTablePrintHtml(title: string, sub: string, body: string, foot = "", skillAtlasUrl = ""): string {
+  // Кнопки «PDF» и служебные подписи таблиц не должны попадать в сам PDF.
+  const cleanBody = body.replace(/<div class="chr-table-tools">[\s\S]*?<\/div>/g, "");
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
 <style>${PRINT_CSS}${skillIconCss(skillAtlasUrl)}
   .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; }
@@ -848,7 +857,7 @@ export function buildTablePrintHtml(title: string, sub: string, body: string, fo
     <h1>${esc(title)}</h1>
     <div class="sub">${esc(sub)}</div>
   </div>
-${body}
+${cleanBody}
   ${foot ? `<div class="page-foot">${esc(foot)}</div>` : ""}
 </div></body></html>`;
 }

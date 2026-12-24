@@ -567,7 +567,10 @@ function renderClans(ctx: ChronicleDrillContext): string {
 }
 
 function renderDragons(ctx: ChronicleDrillContext): string {
-  const raw = (ctx.data.report.events ?? []).flatMap((e) => e.dragons ?? []);
+  const raw = (ctx.data.report.events ?? [])
+    .flatMap((e) => e.dragons ?? [])
+    .slice()
+    .sort((a, b) => a.n - b.n);
   if (!raw.length) {
     const fallback = chronicleDragons(ctx.data);
     if (!fallback.length) return `<div class="chr-empty-mini">Драконов в событии нет.</div>`;
@@ -579,6 +582,22 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       ),
     );
   }
+  const clanCell = (clan: string): string =>
+    clan
+      ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>${esc(clan)}`
+      : "—";
+  const sideCell = (clan: string, cls: string): string =>
+    `${clan ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>` : ""}${esc([cls, clan].filter(Boolean).join(" · ") || "—")}`;
+  const playerCell = (id: number, nick: string): string =>
+    `<button class="chr-link" data-chr-pick-player="${id}" title="Открыть досье игрока">${esc(nick || `#${id}`)}</button>`;
+  const block = (title: string, hint: string, count: number, body: string): string =>
+    section(title, body, `${hint} · ${count}`);
+  // Ноль — первый удар по дракону; точность до миллисекунд.
+  const dragonTime = (t?: number | null): string => {
+    if (t == null) return "—";
+    const sign = t < 0 ? "-" : "+";
+    return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
+  };
   const mainRows = raw.map((d) => [
     esc(d.title || `Дракон ${d.n}`),
     esc(d.name),
@@ -595,22 +614,12 @@ function renderDragons(ctx: ChronicleDrillContext): string {
     esc(d.killer || "—"),
     esc(d.location ? `${d.location.label}` : "—"),
   ]);
-  const clanRows = raw.flatMap((d) =>
-    (d.clans ?? []).map((c) => [
-      esc(d.title || d.name),
-      `<span class="chr-clan-dot" style="--c:${clanColor(c.name)}"></span>${esc(c.name)}`,
-      esc(exactNum(c.damage)),
-      esc(exactNum(c.hits)),
-      esc(String(c.players)),
-      esc(pct(c.share)),
-    ]),
-  );
-  const playerRowsOf = (d: typeof raw[number]) =>
+  const playerRowsOf = (d: (typeof raw)[number]) =>
     (d.all_players?.length ? d.all_players : d.top_players ?? []).map((p) => [
       esc(String(p.rank)),
       esc(p.nick || `#${p.id}`),
       esc(p.class || "—"),
-      esc(p.clan || "—"),
+      clanCell(p.clan),
       esc(exactNum(p.damage)),
       esc(pct(p.share)),
       esc(exactNum(p.recs)),
@@ -619,35 +628,9 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       esc(exactNum(p.caps)),
       `<span class="chr-skills-cell">${esc(p.skills || "—")}</span>`,
     ]);
-  const skillRows = raw.flatMap((d) =>
-    (d.skills ?? []).map((s) => [
-      esc(d.title || d.name),
-      skillIconHtml(s.id),
-      esc(s.name || `#${s.id}`),
-      esc(exactNum(s.hits)),
-      esc(exactNum(s.damage)),
-      esc(exactNum(s.avg)),
-      esc(pct(s.share)),
-    ]),
-  );
-  const godRows = raw.flatMap((d) =>
-    (d.gods ?? []).map((g) => [esc(d.title || d.name), esc(g.clan), esc(String(g.players))]),
-  );
-  // Подробности дракона: павшие/в контроле и массовые навыки.
-  // Ноль — первый удар по дракону; точность до миллисекунд.
-  const dragonTime = (t?: number | null): string => {
-    if (t == null) return "—";
-    const sign = t < 0 ? "-" : "+";
-    return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
-  };
-  const playerCell = (id: number, nick: string): string =>
-    `<button class="chr-link" data-chr-pick-player="${id}" title="Открыть досье игрока">${esc(nick || `#${id}`)}</button>`;
-  const sideCell = (clan: string, cls: string): string =>
-    `${clan ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>` : ""}${esc([cls, clan].filter(Boolean).join(" · ") || "—")}`;
-  const block = (title: string, hint: string, count: number, body: string): string =>
-    section(title, body, `${hint} · ${count}`);
-  const detailSections = raw.flatMap((d) => {
+  const detailSectionsFor = (d: (typeof raw)[number]): string[] => {
     const out: string[] = [];
+    const title = d.title || d.name || `Дракон ${d.n}`;
     const casualties = (d.casualties ?? [])
       .slice()
       .sort(
@@ -667,7 +650,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       ]);
       out.push(
         block(
-          `Не смогли бить · ${d.title || d.name}`,
+          `Не смогли бить · ${title}`,
           "радиус 300; контроль по 139 приблизительный",
           casualties.length,
           tbl(
@@ -699,7 +682,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       ]);
       out.push(
         block(
-          `Контроль · ${d.title || d.name}`,
+          `Контроль · ${title}`,
           "конец контроля — смерть, следующее действие цели или конец боя",
           controls.length,
           tbl(
@@ -733,7 +716,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       ]);
       out.push(
         block(
-          `Смертельная связь · ${d.title || d.name}`,
+          `Смертельная связь · ${title}`,
           "self-бафф Убийцы: «на драконе» значит, что игрок участвовал в бою с драконом",
           links.length,
           tbl(
@@ -765,7 +748,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       ]);
       out.push(
         block(
-          `Массовые навыки · ${d.title || d.name}`,
+          `Массовые навыки · ${title}`,
           "только враждебные цели: автоатака и баффы своей пати не считаются",
           rest.length,
           tbl(
@@ -786,10 +769,13 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       );
     }
     return out;
-  });
-  return [
+  };
+
+  const sections: string[] = [];
+  // Сначала общая информация по всем драконам и цветам (кланам).
+  sections.push(
     section(
-      "Драконы",
+      "Драконы · общая информация",
       tbl(
         [
           { label: "Дракон" },
@@ -810,41 +796,60 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         mainRows,
       ),
     ),
-    (() => {
-      const summary = chronicleDragonClans(ctx.data);
-      return summary.length
-        ? section(
-            "Драконы · урон по кланам",
-            tbl(
-              [{ label: "Клан" }, { label: "Урон", num: true }, { label: "Драконов", num: true }, { label: "Доля", num: true }],
-              summary.map((c) => [
-                `<span class="chr-clan-dot" style="--c:${c.color}"></span>${esc(c.name)}`,
-                esc(exactNum(c.damage)),
-                esc(String(c.dragons)),
-                esc(pct(c.share)),
-              ]),
-              "Нет урона по драконам.",
-            ),
-          )
-        : "";
-    })(),
-    section(
-      "Кланы по драконам",
-      tbl(
-        [{ label: "Дракон" }, { label: "Клан" }, { label: "Урон", num: true }, { label: "Срабатываний", num: true }, { label: "Игроков", num: true }, { label: "Доля", num: true }],
-        clanRows,
-        "Нет разбивки по кланам.",
-      ),
-    ),
-    ...raw.map((d) =>
+  );
+  const summary = chronicleDragonClans(ctx.data);
+  if (summary.length) {
+    sections.push(
       section(
-        `Все игроки · ${d.title || d.name}`,
+        "Драконы · урон по цветам (кланам)",
+        tbl(
+          [{ label: "Цвет · клан" }, { label: "Урон", num: true }, { label: "Драконов", num: true }, { label: "Доля", num: true }],
+          summary.map((c) => [
+            `<span class="chr-clan-dot" style="--c:${c.color}"></span>${esc(c.name)}`,
+            esc(exactNum(c.damage)),
+            esc(String(c.dragons)),
+            esc(pct(c.share)),
+          ]),
+          "Нет урона по драконам.",
+        ),
+        "общая информация",
+      ),
+    );
+  }
+  // Затем последовательно: дракон 1 целиком, дракон 2 целиком и так далее.
+  for (const d of raw) {
+    const title = d.title || d.name || `Дракон ${d.n}`;
+    const clans = (d.clans ?? [])
+      .slice()
+      .sort((a, b) => b.damage - a.damage)
+      .map((c) => [
+        clanCell(c.name),
+        esc(exactNum(c.damage)),
+        esc(exactNum(c.hits)),
+        esc(String(c.players)),
+        esc(pct(c.share)),
+      ]);
+    if (clans.length) {
+      sections.push(
+        section(
+          `Кланы по цветам · ${title}`,
+          tbl(
+            [{ label: "Цвет · клан" }, { label: "Урон", num: true }, { label: "Срабатываний", num: true }, { label: "Игроков", num: true }, { label: "Доля", num: true }],
+            clans,
+            "Нет разбивки по кланам.",
+          ),
+        ),
+      );
+    }
+    sections.push(
+      section(
+        `Все игроки · ${title}`,
         tbl(
           [
             { label: "Ранг", num: true },
             { label: "Игрок" },
             { label: "Класс" },
-            { label: "Клан" },
+            { label: "Цвет · клан" },
             { label: "Урон", num: true },
             { label: "Доля", num: true },
             { label: "Записей", num: true },
@@ -857,21 +862,42 @@ function renderDragons(ctx: ChronicleDrillContext): string {
           "Нет игроков по этому дракону.",
         ),
       ),
-    ),
-    section(
-      "Навыки по драконам",
-      tbl(
-        [{ label: "Дракон" }, { label: "Иконка" }, { label: "Навык" }, { label: "Ударов", num: true }, { label: "Урон", num: true }, { label: "Средний", num: true }, { label: "Доля", num: true }],
-        skillRows,
-        "Навыки по драконам отсутствуют.",
-      ),
-    ),
-    section(
-      "Покров света по кланам",
-      tbl([{ label: "Дракон" }, { label: "Клан" }, { label: "Игроков", num: true }], godRows, "Нет данных о «Покрове света»."),
-    ),
-    ...detailSections,
-  ].join("");
+    );
+    const skills = (d.skills ?? [])
+      .slice()
+      .sort((a, b) => b.damage - a.damage)
+      .map((s) => [
+        skillIconHtml(s.id),
+        esc(s.name || `#${s.id}`),
+        esc(exactNum(s.hits)),
+        esc(exactNum(s.damage)),
+        esc(exactNum(s.avg)),
+        esc(pct(s.share)),
+      ]);
+    if (skills.length) {
+      sections.push(
+        section(
+          `Навыки · ${title}`,
+          tbl(
+            [{ label: "Иконка" }, { label: "Навык" }, { label: "Ударов", num: true }, { label: "Урон", num: true }, { label: "Средний", num: true }, { label: "Доля", num: true }],
+            skills,
+            "Навыки по дракону отсутствуют.",
+          ),
+        ),
+      );
+    }
+    const gods = (d.gods ?? []).map((g) => [clanCell(g.clan), esc(String(g.players))]);
+    if (gods.length) {
+      sections.push(
+        section(
+          `Покров света · ${title}`,
+          tbl([{ label: "Цвет · клан" }, { label: "Игроков", num: true }], gods, "Нет данных о «Покрове света»."),
+        ),
+      );
+    }
+    sections.push(...detailSectionsFor(d));
+  }
+  return sections.join("");
 }
 
 function renderHeal(ctx: ChronicleDrillContext): string {
@@ -1060,6 +1086,12 @@ function renderJournal(ctx: ChronicleDrillContext): string {
 
 function renderDeaths(ctx: ChronicleDrillContext): string {
   const { data, range } = ctx;
+  const clanCell = (clan: string): string =>
+    clan
+      ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>${esc(clan)}`
+      : "—";
+  const sideCell = (clan: string, cls: string): string =>
+    `${clan ? `<span class="chr-clan-dot" style="--c:${clanColor(clan)}"></span>` : ""}${esc([cls, clan].filter(Boolean).join(" · ") || "—")}`;
   // Отчёт по убийствам: только смерти от игроков (известный клан убийцы),
   // без «прочих смертей» от мобов/неизвестных источников.
   const isPlayerKill = (d: (typeof data.deaths.deaths)[number]): boolean =>
@@ -1082,9 +1114,9 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
       esc(fmtClock(d.time - range.t0)),
       esc(wall(d.time)),
       esc(d.killer_nick || `#${d.killer}`),
-      esc([d.killer_class, d.killer_clan].filter(Boolean).join(" · ") || "—"),
+      sideCell(d.killer_clan, d.killer_class),
       esc(d.victim_nick || `#${d.victim}`),
-      esc([d.victim_class, d.victim_clan].filter(Boolean).join(" · ") || "—"),
+      sideCell(d.victim_clan, d.victim_class),
       esc(d.x != null && d.z != null ? `${Math.round(d.x)}; ${Math.round(d.z)}` : "—"),
       breakdown,
     ];
@@ -1096,7 +1128,7 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
       esc(String(i + 1)),
       esc(p.nick || `#${p.id}`),
       esc(p.class || "—"),
-      esc(p.clan || "—"),
+      clanCell(p.clan),
       esc(String(p.kills)),
       esc(String(p.deaths)),
       esc(p.kd.toFixed(2)),
@@ -1105,7 +1137,7 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
     .slice()
     .sort((a, b) => b.kills - a.kills || b.kd - a.kd)
     .map((c) => [
-      esc(c.name),
+      clanCell(c.name),
       esc(String(c.players)),
       esc(String(c.kills)),
       esc(String(c.deaths)),
@@ -1125,6 +1157,15 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
         ].map(([a, b]) => [esc(a), esc(b)]),
       ),
       "отфильтровано по убийствам игроков",
+    ),
+    section(
+      "Убийства и смерти по цветам (кланам)",
+      tbl(
+        [{ label: "Цвет · клан" }, { label: "Игроков", num: true }, { label: "Убийства", num: true }, { label: "Смерти", num: true }, { label: "K/D", num: true }],
+        clanRows,
+        "Нет данных по кланам.",
+      ),
+      "общая информация",
     ),
     section(
       "Убийства игроков",
@@ -1150,7 +1191,7 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
           { label: "№", num: true },
           { label: "Игрок" },
           { label: "Класс" },
-          { label: "Клан" },
+          { label: "Цвет · клан" },
           { label: "Убийства", num: true },
           { label: "Смерти", num: true },
           { label: "K/D", num: true },
@@ -1159,14 +1200,6 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
         "Нет игроков с убийствами.",
       ),
       "только игроки с убийствами; колонки раздельные",
-    ),
-    section(
-      "Кланы: убийства и смерти",
-      tbl(
-        [{ label: "Клан" }, { label: "Игроков", num: true }, { label: "Убийства", num: true }, { label: "Смерти", num: true }, { label: "K/D", num: true }],
-        clanRows,
-        "Нет данных по кланам.",
-      ),
     ),
   ].join("");
 }

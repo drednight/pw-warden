@@ -527,7 +527,7 @@ describe("ГВГ · Хроника: экспорт", () => {
     const html = buildTablePrintHtml(
       "Массовые навыки",
       "13.12.2026 · 20:00–22:00",
-      '<table><tbody><tr><td><span class="skill-ico"></span>1</td></tr></tbody></table>',
+      '<div class="chr-table-block"><div class="chr-table-tools"><button data-chr-table-pdf>PDF</button></div><table><tbody><tr><td><span class="chr-clan-dot" style="--c:#ff7a70"></span><span class="skill-ico"></span>1</td></tr></tbody></table></div>',
       "Сформировано PW Warden",
       "data:image/webp;base64,ICON",
     );
@@ -535,6 +535,9 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(html).toContain("Массовые навыки");
     expect(html).toContain('<span class="skill-ico"></span>1');
     expect(html).toContain('background-image:url("data:image/webp;base64,ICON")');
+    expect(html).toContain(".chr-clan-dot");
+    expect(html).not.toContain("data-chr-table-pdf");
+    expect(html).not.toContain(">PDF<");
     expect(html).toContain("Сформировано PW Warden");
     expect(html).toContain("@page");
   });
@@ -628,6 +631,11 @@ describe("Дракон подробно: без скрытий, чекбоксо
     expect(all).not.toContain("все классы");
     expect(all).not.toContain("data-chr-table-pick");
     expect(all).not.toContain("data-chr-mass-filter");
+    // Сначала общая информация, затем данные по дракону.
+    expect(all.indexOf("Драконы · общая информация")).toBeGreaterThan(-1);
+    expect(all.indexOf("Драконы · общая информация")).toBeLessThan(all.indexOf("Кланы по цветам ·"));
+    expect(all.indexOf("Кланы по цветам ·")).toBeLessThan(all.indexOf("Все игроки ·"));
+    expect(all.indexOf("Все игроки ·")).toBeLessThan(all.indexOf("Массовые навыки ·"));
     // В таблице «Дракон подробно» массовые навыки идут от минуса к плюсу.
     const massHtml = all.slice(all.indexOf("Массовые навыки ·"));
     expect(massHtml.indexOf("-03.500")).toBeGreaterThan(-1);
