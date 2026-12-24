@@ -573,6 +573,48 @@ describe("ГВГ · Хроника: экспорт", () => {
 
 });
 
+describe("Убийства и смерти: фильтр по убийствам", () => {
+  it("оставляет только убийства игроков и разделяет убийства и смерти", () => {
+    const range = mapRange(map);
+    const deathsData: ChronicleData = {
+      ...data,
+      deaths: {
+        ...data.deaths,
+        deaths: [
+          ...data.deaths.deaths,
+          {
+            time: 1015,
+            time_text: "00:00:15",
+            killer: 0xffffffff,
+            killer_nick: "моб/не игрок",
+            killer_class: "",
+            killer_clan: "",
+            victim: 99,
+            victim_nick: "Мирный",
+            victim_class: "Маг",
+            victim_clan: "Aura",
+            x: 1,
+            z: 2,
+          },
+        ],
+        players: [
+          { id: 1, nick: "Герой", class: "Воин", clan: "Eternals", kills: 2, deaths: 1, kd: 2, assists: 0, dead_seconds: 0, rank: 1 },
+          { id: 2, nick: "БезУбийств", class: "Маг", clan: "Aura", kills: 0, deaths: 3, kd: 0, assists: 0, dead_seconds: 0, rank: 2 },
+        ],
+      },
+    };
+    const html = renderDrill("deaths", { data: deathsData, range });
+    expect(html).toContain("Убийства игроков");
+    expect(html).toContain("Убийства");
+    expect(html).toContain("Смерти");
+    expect(html).not.toContain("моб/не игрок");
+    expect(html).not.toContain("Мирный");
+    const playersHtml = html.slice(html.indexOf("Игроки: убийства и смерти"));
+    expect(playersHtml).toContain("Герой");
+    expect(playersHtml).not.toContain("БезУбийств");
+  });
+});
+
 describe("Дракон подробно: без скрытий, чекбоксов и фильтров", () => {
   const range = mapRange(map);
   it("показывает все таблицы раскрытыми и сортирует массовые навыки по времени", () => {

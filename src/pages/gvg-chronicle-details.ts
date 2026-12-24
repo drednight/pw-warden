@@ -140,8 +140,10 @@ export function drillMeta(kind: ChronicleDrillKind, ctx: ChronicleDrillContext):
       return { eyebrow: "ПОТОКИ ПОДДЕРЖКИ", title: "Лечение и пары «кто → кого»", sub: `${data.heal.players.length} целителей · ${data.heal.pairs.length} пар · очищение, рассеивание, спасение и контроль` };
     case "journal":
       return { eyebrow: "ПОТОК НАВЫКОВ", title: "Полный журнал событий", sub: `${data.journal.rows.length} строк · нажмите «пары», чтобы увидеть, кто применял навык и по кому` };
-    case "deaths":
-      return { eyebrow: "ЛЕНТА ПАДЕНИЙ", title: "Все смерти и K/D", sub: `${data.deaths.deaths.length} смертей · убийцы, жертвы и входящий урон за 30 секунд` };
+    case "deaths": {
+      const kills = data.deaths.deaths.filter((d) => (d.killer_clan || "").trim()).length;
+      return { eyebrow: "ЛЕНТА ПАДЕНИЙ", title: "Убийства и смерти игроков", sub: `${kills} убийств игроков · ${data.deaths.deaths.length} смертей всего · отфильтровано по убийствам · убийства и смерти — отдельные колонки` };
+    }
     case "map":
       return { eyebrow: "ТАКТИЧЕСКАЯ СЦЕНА", title: "Карта: треки и объекты", sub: `${data.map.tracks.length} треков игроков · ${data.map.dragons.length} драконов · ${data.map.machines.length} машин` };
     case "structures":
@@ -1058,7 +1060,14 @@ function renderJournal(ctx: ChronicleDrillContext): string {
 
 function renderDeaths(ctx: ChronicleDrillContext): string {
   const { data, range } = ctx;
-  const deaths = data.deaths.deaths.slice().sort((a, b) => b.time - a.time);
+  // Отчёт по убийствам: только смерти от игроков (известный клан убийцы),
+  // без «прочих смертей» от мобов/неизвестных источников.
+  const isPlayerKill = (d: (typeof data.deaths.deaths)[number]): boolean =>
+    Boolean((d.killer_clan || "").trim()) && d.killer !== 0 && d.killer !== 0xffffffff;
+  const deaths = data.deaths.deaths
+    .filter(isPlayerKill)
+    .slice()
+    .sort((a, b) => b.time - a.time);
   const deathRows = deaths.map((d) => {
     const dmg = d.damage ?? [];
     const breakdown = dmg.length
@@ -1081,10 +1090,10 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
     ];
   });
   const playerRows = data.deaths.players
-    .slice()
-    .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.kd - a.kd)
-    .map((p) => [
-      esc(String(p.rank)),
+    .filter((p) => p.kills > 0 && (p.clan || "").trim() !== "")
+    .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || b.kd - a.kd || a.nick.localeCompare(b.nick, "ru"))
+    .map((p, i) => [
+      esc(String(i + 1)),
       esc(p.nick || `#${p.id}`),
       esc(p.class || "—"),
       esc(p.clan || "—"),
@@ -1094,23 +1103,31 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
     ]);
   const clanRows = data.deaths.clan_stats
     .slice()
-    .sort((a, b) => b.kd - a.kd)
-    .map((c) => [esc(c.name), esc(String(c.players)), esc(String(c.kills)), esc(String(c.deaths)), esc(c.kd.toFixed(2))]);
+    .sort((a, b) => b.kills - a.kills || b.kd - a.kd)
+    .map((c) => [
+      esc(c.name),
+      esc(String(c.players)),
+      esc(String(c.kills)),
+      esc(String(c.deaths)),
+      esc(c.kd.toFixed(2)),
+    ]);
   return [
     section(
-      "Итоги смертей",
+      "Итоги убийств и смертей",
       tbl(
         [{ label: "Показатель" }, { label: "Значение", num: true }],
         [
-          ["Смертей", String(deaths.length)],
+          ["Убийств игроков", String(deaths.length)],
+          ["Смертей всего", String(data.deaths.deaths.length)],
           ["Прочих смертей (мобы/неизвестные)", String(data.deaths.other_kills)],
           ["Классов в замесе", String(data.deaths.classes.length)],
           ["Кланов в замесе", String(data.deaths.clans.length)],
         ].map(([a, b]) => [esc(a), esc(b)]),
       ),
+      "отфильтровано по убийствам игроков",
     ),
     section(
-      "Все смерти",
+      "Убийства игроков",
       tbl(
         [
           { label: "От старта" },
@@ -1123,21 +1140,30 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
           { label: "Урон за 30 с" },
         ],
         deathRows,
-        "Смертей в событии нет.",
+        "Убийств игроков в событии нет.",
       ),
     ),
     section(
       "Игроки: убийства и смерти",
       tbl(
-        [{ label: "Ранг", num: true }, { label: "Игрок" }, { label: "Класс" }, { label: "Клан" }, { label: "Убил", num: true }, { label: "Умер", num: true }, { label: "K/D", num: true }],
+        [
+          { label: "№", num: true },
+          { label: "Игрок" },
+          { label: "Класс" },
+          { label: "Клан" },
+          { label: "Убийства", num: true },
+          { label: "Смерти", num: true },
+          { label: "K/D", num: true },
+        ],
         playerRows,
-        "Нет данных по игрокам.",
+        "Нет игроков с убийствами.",
       ),
+      "только игроки с убийствами; колонки раздельные",
     ),
     section(
-      "Кланы: K/D",
+      "Кланы: убийства и смерти",
       tbl(
-        [{ label: "Клан" }, { label: "Игроков", num: true }, { label: "Убил", num: true }, { label: "Умер", num: true }, { label: "K/D", num: true }],
+        [{ label: "Клан" }, { label: "Игроков", num: true }, { label: "Убийства", num: true }, { label: "Смерти", num: true }, { label: "K/D", num: true }],
         clanRows,
         "Нет данных по кланам.",
       ),
