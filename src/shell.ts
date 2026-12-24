@@ -3,6 +3,7 @@ import type { PageResult } from "./types";
 import { renderAnalysis } from "./pages/analysis";
 import { renderGvgChronicle } from "./pages/gvg-chronicle";
 import { renderArena } from "./pages/arena";
+import { renderArenaLive } from "./pages/arena-live";
 import { renderBase } from "./pages/base";
 import { renderChat } from "./pages/chat";
 import { renderMerit } from "./pages/merit";
@@ -59,6 +60,7 @@ export const NAV: NavGroup[] = [
     title: "Арена",
     items: [
       { id: "arena", icon: "⚔", title: "Арена", hint: "бои Арены Авроры", render: renderArena },
+      { id: "arena_live", icon: "⚡", title: "Арена · Live", hint: "компактно: команды, счёт, рейтинг и K/D", render: renderArenaLive },
     ],
   },
   {
@@ -77,7 +79,7 @@ export const NAV: NavGroup[] = [
 const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
   gvg: "ГВГ", gvg_chronicle: "ГВГ · Хроника",
-  arena: "Арена",
+  arena: "Арена", arena_live: "Арена · Live",
   base: "База", chat: "Чат", merit: "Доблесть", gems: "Самоцветы", assets: "Игровые ресурсы", settings: "Настройки",
 };
 

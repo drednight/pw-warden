@@ -138,6 +138,123 @@ fn scan_stream(
     })
 }
 
+/// Ник из таблиц самого потока: нужен для только что запущенного персонажа,
+/// которого ещё нет в базе (запись идёт, разбор в базу ещё не попал).
+fn nick_from_tables(data: &[u8], packets: &[frame::Pkt], observer: u32) -> Option<String> {
+    let tables = crate::parse::tables::extract(packets, data);
+    let wanted = observer.to_string();
+    for table in tables {
+        let Some(id_col) = table
+            .header
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case("id"))
+        else {
+            continue;
+        };
+        let Some(nick_col) = table
+            .header
+            .iter()
+            .position(|h| *h == "Никнейм" || *h == "Ник")
+        else {
+            continue;
+        };
+        for row in &table.rows {
+            if row.cells.get(id_col).map(|c| c.text.as_str()) != Some(wanted.as_str()) {
+                continue;
+            }
+            let name = row
+                .cells
+                .get(nick_col)
+                .map(|c| c.text.trim())
+                .unwrap_or("");
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn nickname_for(
+    data: &[u8],
+    packets: &[frame::Pkt],
+    observer: u32,
+    nicknames: &HashMap<u32, String>,
+) -> Option<String> {
+    if let Some(name) = nicknames.get(&observer) {
+        if !name.trim().is_empty() {
+            return Some(name.clone());
+        }
+    }
+    nick_from_tables(data, packets, observer)
+}
+
+fn read_stream(path: &Path, limit: Option<u64>) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    match limit {
+        Some(lim) => {
+            let mut r = f.take(lim);
+            r.read_to_end(&mut data).ok()?;
+        }
+        None => {
+            let mut r = f.take(u64::MAX);
+            r.read_to_end(&mut data).ok()?;
+        }
+    }
+    Some(data)
+}
+
+fn scan_dir(
+    dir: &Path,
+    nicknames: &HashMap<u32, String>,
+    read_limit: Option<u64>,
+) -> Vec<GemSnapshot> {
+    let name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let started = crate::store::recording_started_at(dir, &name);
+    let session = crate::recording_label(dir);
+    let streams = stream_paths(dir);
+    let stream_count = streams.len();
+    // Если один персонаж в записи переподключался, оставляем один снимок
+    // (предпочитаем тот, где есть инвентарь).
+    let mut per_char: BTreeMap<u32, GemSnapshot> = BTreeMap::new();
+    for (idx, path) in streams {
+        let Some(data) = read_stream(&path, read_limit) else {
+            continue;
+        };
+        let times = PacketTimes::default();
+        let (_scan, packets) = frame::expand(&data, &mut times.cursor("s2c"));
+        let observer = observer_id(&data, &packets);
+        if observer == 0 {
+            continue;
+        }
+        let label = if stream_count > 1 {
+            format!("{session} · поток {idx}")
+        } else {
+            session.clone()
+        };
+        // Потоки арены/боя могут давать служебные runtime-ID без ника —
+        // это не отдельный персонаж, их в учёт не берём.
+        let Some(character) = nickname_for(&data, &packets, observer, nicknames) else {
+            continue;
+        };
+        let Some(snap) = scan_stream(&data, &packets, observer, &character, started, &label) else {
+            continue;
+        };
+        match per_char.get(&observer) {
+            Some(old) if old.has_inventory && !snap.has_inventory => {}
+            _ => {
+                per_char.insert(observer, snap);
+            }
+        }
+    }
+    per_char.into_values().collect()
+}
+
 /// Снимки по всем своим записям (без «Присланных» и архивов `_*`).
 pub fn report(nicknames: &HashMap<u32, String>) -> Vec<GemSnapshot> {
     let own_root = crate::paths::recordings_root();
@@ -147,48 +264,24 @@ pub fn report(nicknames: &HashMap<u32, String>) -> Vec<GemSnapshot> {
         if dir.starts_with(&incoming) || !dir.starts_with(&own_root) {
             continue;
         }
-        let name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let started = crate::store::recording_started_at(&dir, &name);
-        let session = crate::recording_label(&dir);
-        let streams = stream_paths(&dir);
-        let stream_count = streams.len();
-        // Если один персонаж в записи переподключался, оставляем один снимок
-        // (предпочитаем тот, где есть инвентарь).
-        let mut per_char: BTreeMap<u32, GemSnapshot> = BTreeMap::new();
-        for (idx, path) in streams {
-            let Ok(data) = std::fs::read(&path) else { continue };
-            let times = PacketTimes::default();
-            let (_scan, packets) = frame::expand(&data, &mut times.cursor("s2c"));
-            let observer = observer_id(&data, &packets);
-            if observer == 0 {
-                continue;
-            }
-            let nickname = nicknames.get(&observer).cloned().unwrap_or_default();
-            let label = if stream_count > 1 {
-                format!("{session} · поток {idx}")
-            } else {
-                session.clone()
-            };
-            let Some(snap) = scan_stream(&data, &packets, observer, &nickname, started, &label) else {
-                continue;
-            };
-            match per_char.get(&observer) {
-                Some(old) if old.has_inventory && !snap.has_inventory => {}
-                _ => {
-                    per_char.insert(observer, snap);
-                }
-            }
-        }
-        out.extend(per_char.into_values());
+        out.extend(scan_dir(&dir, nicknames, None));
     }
     out.sort_by(|a, b| {
         b.started
             .cmp(&a.started)
             .then_with(|| a.session.cmp(&b.session))
     });
+    out
+}
+
+/// Быстрый снимок для идущей записи: читаем только начало потоков, где
+/// приходят рукопожатие, снимок инвентаря и данные персонажа.
+pub fn live_report(dir: &Path, nicknames: &HashMap<u32, String>) -> Vec<GemSnapshot> {
+    let mut out = scan_dir(dir, nicknames, Some(2 * 1024 * 1024));
+    out.sort_by(|a, b| a.character.cmp(&b.character));
+    for s in &mut out {
+        s.session = "идёт запись".into();
+    }
     out
 }
 

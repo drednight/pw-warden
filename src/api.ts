@@ -242,6 +242,11 @@ export async function gemsReport(): Promise<GemSnapshot[]> {
   return inTauri() ? invoke<GemSnapshot[]>("gems_report") : [];
 }
 
+/** Персонажи и самоцветы в идущей прямо сейчас записи. */
+export async function liveCharacters(): Promise<GemSnapshot[]> {
+  return inTauri() ? invoke<GemSnapshot[]>("live_characters") : [];
+}
+
 /** Чат, слитый из нескольких записей, с колонкой «Запись». */
 export async function chatMany(sessions: string[]): Promise<TableData> {
   return inTauri() ? invoke<TableData>("chat_many", { sessions }) : DEMO_CHAT;

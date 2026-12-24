@@ -1,6 +1,7 @@
 /** «Захват»: папка сохранения, адаптер, старт и остановка записи. */
-import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, isAdmin, pickFolder, restartAsAdmin, startCapture, stopCapture } from "../api";
-import type { PageResult } from "../types";
+import { captureStatus, decodePcap, defaultCaptureDir, devices, inTauri, isAdmin, liveCharacters, pickFolder, restartAsAdmin, startCapture, stopCapture } from "../api";
+import type { GemSnapshot, PageResult } from "../types";
+import { esc } from "../util";
 
 export function renderCapture(): PageResult {
   return {
@@ -34,6 +35,9 @@ export function renderCapture(): PageResult {
           </div>
         </div>
       </div>
+      <div class="card"><div class="hd"><span class="t">Персонажи в записи</span><span class="right"><span class="chip" id="cap-chars-count">0</span><span class="muted" style="font-size:11px">самоцветы грёз из инвентаря</span></span></div>
+        <div class="bd"><div id="cap-live-chars" class="muted" style="font-size:12px">запись не идёт</div></div>
+      </div>
       <div class="card"><div class="hd"><span class="t">Живой лог</span></div>
         <div class="bd"><div class="log" id="cap-log">готово</div></div>
       </div>`,
@@ -44,8 +48,47 @@ export function renderCapture(): PageResult {
         logEl.scrollTop = logEl.scrollHeight;
       };
       const statusEl = root.querySelector<HTMLElement>("#cap-status")!;
+      const charsBox = root.querySelector<HTMLElement>("#cap-live-chars")!;
+      const charsCount = root.querySelector<HTMLElement>("#cap-chars-count")!;
+      const drawLiveChars = (chars: GemSnapshot[]) => {
+        charsCount.textContent = String(chars.length);
+        if (!chars.length) {
+          charsBox.innerHTML = `<div class="muted" style="font-size:12px">ждём данные персонажей…</div>`;
+          return;
+        }
+        charsBox.innerHTML = `<div class="arena-scroll"><table class="gvg-table arena-table">
+          <thead><tr><th>Ник</th><th>Оружие</th><th>Доспех</th><th>Реликвия</th></tr></thead>
+          <tbody>${chars
+            .map((c) => {
+              const value = (n: number | null) => (c.has_inventory ? String(n ?? 0) : "—");
+              return `<tr><td class="nm">${esc(c.character)}</td>
+                <td class="num">${value(c.weapon)}</td>
+                <td class="num">${value(c.armor)}</td>
+                <td class="num">${value(c.relic)}</td></tr>`;
+            })
+            .join("")}</tbody>
+        </table></div>`;
+      };
       let timer: number | undefined;
       let adminUser = false;
+      let charsBusy = false;
+      let tick = 0;
+      const refreshLiveChars = async (running: boolean) => {
+        if (!running) {
+          charsCount.textContent = "0";
+          charsBox.innerHTML = `<div class="muted" style="font-size:12px">запись не идёт</div>`;
+          return;
+        }
+        if (charsBusy) return;
+        charsBusy = true;
+        try {
+          drawLiveChars(await liveCharacters());
+        } catch {
+          // обновление статуса не должно ломать страницу
+        } finally {
+          charsBusy = false;
+        }
+      };
       const updateStatus = async () => {
         if (!root.isConnected) {
           if (timer) window.clearInterval(timer);
@@ -67,6 +110,8 @@ export function renderCapture(): PageResult {
             statusEl.textContent = "запись не идёт";
             statusEl.className = "muted";
           }
+          if (tick % 2 === 0 || !st.running) void refreshLiveChars(st.running);
+          tick += 1;
           const caught = st.running && st.handshakes > 0;
           if (hs) hs.className = "dot " + (caught ? "ok" : "bad");
           if (kl) kl.className = "dot " + (st.keys > 0 ? "ok" : "bad");
