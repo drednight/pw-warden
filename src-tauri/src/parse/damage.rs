@@ -1,8 +1,12 @@
-//! Урон: маркеры `22 18 17 78 00` и `22 1d 1c 8f 00` в s2c.
+//! Урон: маркеры `22 18 17 78 00` (120) и `22 1d 1c 8f 00` (143) в s2c.
 //!
 //! 0x78: атакующий (+5), цель-WID (+9), урон (+13), без ID навыка.
-//! 0x8f: атакующий (+5), цель-WID (+9), навык (+13), урон (+17).
+//! 0x8f: атакующий (+5), цель-WID (+9), навык u32 (+13), урон (+17).
 //! Все числа little-endian. Цель — runtime-WID; имя появится со снимком клиента.
+//! В хвосте после урона у 0x78 9 байт, у 0x8f — 10:
+//! `+4` флаг, `+5` дополнительный признак (`0x10` — дополнительный удар,
+//! в том числе перенос «Смертельной связи»), `+8` вариант урона
+//! (у перенесённого удара совпадает с вариантом входящего удара).
 
 use super::frame::Pkt;
 
@@ -75,7 +79,7 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
     let mut out = Vec::new();
     for (marker, with_skill) in [(AUTO_HIT, false), (SKILL_HIT, true)] {
         for k in find_all(s2c, &marker) {
-            let need = if with_skill { 21 } else { 17 };
+            let need = if with_skill { 31 } else { 26 };
             if k + need > s2c.len() {
                 continue;
             }
@@ -83,10 +87,22 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
             // Старший бит атакующего — флаг события, а не часть ID.
             let attacker = read_u32(s2c, k + 5) & 0x7FFF_FFFF;
             let target = read_u32(s2c, k + 9);
-            let (skill, damage) = if with_skill {
-                (read_u16(s2c, k + 13) as u32, read_u32(s2c, k + 17))
+            let (skill, damage, flag, extra, variant) = if with_skill {
+                (
+                    read_u16(s2c, k + 13) as u32,
+                    read_u32(s2c, k + 17),
+                    s2c[k + 25],
+                    s2c[k + 26],
+                    s2c[k + 29],
+                )
             } else {
-                (0, read_u32(s2c, k + 13))
+                (
+                    0,
+                    read_u32(s2c, k + 13),
+                    s2c[k + 21],
+                    s2c[k + 22],
+                    s2c[k + 25],
+                )
             };
             if attacker == 0 || damage == 0 {
                 continue;
@@ -99,9 +115,9 @@ pub fn extract(s2c: &[u8], packets: &[Pkt]) -> Vec<Hit> {
                 packet_target: target,
                 skill,
                 damage,
-                flag: 0,
-                extra: 0,
-                variant: 0,
+                flag,
+                extra,
+                variant,
                 // Направление требует привязки WID к игроку; без снимка — 2.
                 direction: 2,
                 packet: packet.opcode,
@@ -259,6 +275,57 @@ mod tests {
         b.extend_from_slice(&100000u32.to_le_bytes());
         let h = extract(&b, &[]);
         assert!(h.is_empty(), "без пакета маркер не считается");
+    }
+
+    #[test]
+    fn reads_damage_tail_fields() {
+        // 0x78: 9 байт после урона, перенесённый удар — extra=0x10.
+        let mut auto = Vec::new();
+        auto.extend_from_slice(&AUTO_HIT);
+        auto.extend_from_slice(&0x7c28ca50u32.to_le_bytes());
+        auto.extend_from_slice(&0x87f0438eu32.to_le_bytes());
+        auto.extend_from_slice(&30421u32.to_le_bytes());
+        auto.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0, 0x14]);
+        let len = auto.len() as u32;
+        let pkt = Pkt {
+            offset: 0,
+            opcode: 0,
+            body: 0,
+            len: len as usize,
+            ts: Some(1.5),
+            depth: 0,
+        };
+        let hits = extract(&auto, &[pkt]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].damage, 30421);
+        assert_eq!(hits[0].flag, 0);
+        assert_eq!(hits[0].extra, 0x10);
+        assert_eq!(hits[0].variant, 0x14);
+
+        // 0x8f: 10 байт после урона, вариант входящего удара.
+        let mut skill = Vec::new();
+        skill.extend_from_slice(&SKILL_HIT);
+        skill.extend_from_slice(&0x7c28ca50u32.to_le_bytes());
+        skill.extend_from_slice(&0x87f0438eu32.to_le_bytes());
+        skill.extend_from_slice(&6067u32.to_le_bytes());
+        skill.extend_from_slice(&5213u32.to_le_bytes());
+        skill.extend_from_slice(&[0, 0, 0, 0, 0, 8, 0, 0, 0x14, 0]);
+        let len = skill.len() as u32;
+        let pkt = Pkt {
+            offset: 0,
+            opcode: 0,
+            body: 0,
+            len: len as usize,
+            ts: Some(2.5),
+            depth: 0,
+        };
+        let hits = extract(&skill, &[pkt]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].skill, 6067);
+        assert_eq!(hits[0].damage, 5213);
+        assert_eq!(hits[0].flag, 0);
+        assert_eq!(hits[0].extra, 8);
+        assert_eq!(hits[0].variant, 0x14);
     }
 
     fn observer_packet(cmd: u16, other: u32, skill: u32, damage: u32) -> (Vec<u8>, Pkt) {

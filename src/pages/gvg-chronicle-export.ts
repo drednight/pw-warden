@@ -128,12 +128,14 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
     out.push("");
     out.push(
       mdTable(
-        ["Дракон", "Убийца", "Класс · клан", "Навык", "Секунда"],
+        ["Дракон", "Убийца", "Класс · клан", "Навык", "Получено", "Перенесено", "Секунда"],
         links.map((x) => [
           x.dragon,
           x.nick,
           [x.class, x.clan].filter(Boolean).join(" · "),
           x.skill,
+          exactNum(x.received),
+          exactNum(x.transferred),
           x.at.toFixed(1),
         ]),
       ),
@@ -206,12 +208,14 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
         out.push("");
         out.push(
           mdTable(
-            ["Секунда", "Убийца", "Класс · клан", "Навык", "Целей", "По дракону"],
+            ["Секунда", "Убийца", "Класс · клан", "Навык", "Получено", "Перенесено", "Целей", "По дракону"],
             links.map((x) => [
               relativeDragonTime(x.at),
               x.nick || `#${x.id}`,
               [x.class, x.clan].filter(Boolean).join(" · "),
               x.skill_name || `#${x.skill}`,
+              exactNum(x.link_received ?? 0),
+              exactNum(x.link_damage ?? 0),
               x.targets,
               x.on_dragon ? "да" : "нет",
             ]),
@@ -677,6 +681,8 @@ export function buildChroniclePrintHtml(
           esc(x.nick || `#${x.id}`),
           esc([x.class, x.clan].filter(Boolean).join(" · ") || "—"),
           `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
+          esc(exactNum(x.link_received ?? 0)),
+          esc(exactNum(x.link_damage ?? 0)),
           esc(exactNum(x.targets)),
           esc(x.on_dragon ? "да" : "нет"),
         ]);
@@ -687,6 +693,8 @@ export function buildChroniclePrintHtml(
               { label: "Убийца" },
               { label: "Класс · клан" },
               { label: "Навык" },
+              { label: "Получено", num: true },
+              { label: "Перенесено", num: true },
               { label: "Целей", num: true },
               { label: "По дракону" },
             ],
@@ -765,12 +773,12 @@ export function buildChroniclePrintHtml(
     const rows = links
       .map(
         (x) =>
-          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${skillIconHtml(x.skillId)}${esc(x.skill)}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
+          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${skillIconHtml(x.skillId)}${esc(x.skill)}</td><td class="num">${esc(exactNum(x.received))}</td><td class="num">${esc(exactNum(x.transferred))}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
       )
       .join("");
     blocks.push(`<div class="section"><h2>Смертельная связь · по драконам</h2><div class="card" style="padding:0;overflow:hidden">
-      <table><thead><tr><th>Дракон</th><th>Убийца</th><th>Класс · клан</th><th>Навык</th><th class="num">Секунда</th></tr></thead>
-      <tbody>${rows || `<tr><td colspan="5">Связь не применялась.</td></tr>`}</tbody></table>
+      <table><thead><tr><th>Дракон</th><th>Убийца</th><th>Класс · клан</th><th>Навык</th><th class="num">Получено</th><th class="num">Перенесено</th><th class="num">Секунда</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="7">Связь не применялась.</td></tr>`}</tbody></table>
     </div></div>`);
   }
   if (on("dragon_details")) {

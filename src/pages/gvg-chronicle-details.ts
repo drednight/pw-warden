@@ -711,13 +711,15 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         playerCell(x.id, x.nick),
         sideCell(x.clan, x.class),
         `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
+        esc(exactNum(x.link_received ?? 0)),
+        esc(exactNum(x.link_damage ?? 0)),
         esc(exactNum(x.targets)),
         esc(x.on_dragon ? "да" : "нет"),
       ]);
       out.push(
         block(
           `Смертельная связь · ${title}`,
-          "self-бафф Убийцы: «на драконе» значит, что игрок участвовал в бою с драконом",
+          "self-бафф Убийцы: получено — урон по убийце за время связи, перенесено — доп. удары по дракону",
           links.length,
           tbl(
             [
@@ -725,6 +727,8 @@ function renderDragons(ctx: ChronicleDrillContext): string {
               { label: "Убийца" },
               { label: "Класс · клан" },
               { label: "Навык" },
+              { label: "Получено", num: true },
+              { label: "Перенесено", num: true },
               { label: "Целей", num: true },
               { label: "По дракону" },
             ],

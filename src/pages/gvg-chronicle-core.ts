@@ -559,6 +559,12 @@ export interface ChronicleLink {
   skill: string;
   /** Секунда от первого удара по дракону. */
   at: number;
+  /** Урон, полученный убийцей за время связи. */
+  received: number;
+  /** Урон, перенесённый связью на дракона. */
+  transferred: number;
+  /** Число перенесённых ударов. */
+  hits: number;
 }
 
 /** Применения «Смертельной связи» Убийцами по драконам. */
@@ -576,6 +582,9 @@ export function chronicleLinks(data: ChronicleData): ChronicleLink[] {
           skillId: m.skill,
           skill: m.skill_name,
           at: m.at,
+          received: m.link_received ?? 0,
+          transferred: m.link_damage ?? 0,
+          hits: m.link_hits ?? 0,
         });
       }
     }

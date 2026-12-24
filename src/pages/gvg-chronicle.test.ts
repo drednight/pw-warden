@@ -146,6 +146,7 @@ const data: ChronicleData = {
               { source: 2, source_nick: "Враг", source_class: "Маг", source_clan: "Aura", target: 3, target_nick: "Упавший", target_class: "Маг", target_clan: "Eternals", skill: 1826, skill_name: "Колдовство", control: "Колдовство", from: -2.201, to: 3.35, duration: 5.551 },
             ],
             mass: [
+              { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 1839, skill_name: "Яньфу - Смертельная связь", targets: 1, on_dragon: true, burst: 1, source: "связь", at: 2.1, deadly: true, link_received: 987, link_damage: 654, link_hits: 2 },
               { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 3568, skill_name: "Великое рассеивание", targets: 3, on_dragon: true, burst: 3, source: "данные+список", at: 5.2, deadly: false },
               { id: 5, nick: "Враг2", class: "Маг", clan: "Aura", skill: 3754, skill_name: "Великое изгнание", targets: 2, on_dragon: false, burst: 2, source: "список", at: -3.5, deadly: false },
             ],
@@ -486,6 +487,9 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(md).toContain("| -12.000 |");
     expect(md).toContain("#### Контроль");
     expect(md).toContain("| -02.201 |");
+    expect(md).toContain("#### Смертельная связь");
+    expect(md).toContain("| Получено | Перенесено |");
+    expect(md).toContain("| 987 | 654 |");
     expect(md).toContain("Великое рассеивание");
     expect(md).toContain("| Герой |");
     expect(md).toContain("| 00:12 | Герой | Враг | Aura |");
@@ -506,6 +510,11 @@ describe("ГВГ · Хроника: экспорт", () => {
     // Полный PDF раскрывает, кто применял массовые навыки, и сортирует по времени дракона.
     expect(html).toContain("Дракон подробно · павшие, контроль и массовые навыки");
     expect(html).toContain("Массовые навыки · кто масил");
+    expect(html).toContain("Смертельная связь");
+    expect(html).toContain("Получено");
+    expect(html).toContain("Перенесено");
+    expect(html).toContain("987");
+    expect(html).toContain("654");
     expect(html).toContain("Великое изгнание");
     expect(html).toContain("Великое рассеивание");
     expect(html).toContain("Враг2");
@@ -556,6 +565,8 @@ describe("ГВГ · Хроника: экспорт", () => {
   it("печатный HTML умеет добавлять смертельную связь", () => {
     const html = buildChroniclePrintHtml(data, undefined, ["links"]);
     expect(html).toContain("Смертельная связь · по драконам");
+    expect(html).toContain("Получено");
+    expect(html).toContain("Перенесено");
     expect(html).not.toContain("Игроки · топ по урону");
   });
 

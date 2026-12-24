@@ -749,6 +749,12 @@ export interface GvgDragonMass {
   source: string;
   at: number;
   deadly: boolean;
+  /** Урон, полученный убийцей за время «Смертельной связи». */
+  link_received?: number;
+  /** Урон, перенесённый связью на дракона. */
+  link_damage?: number;
+  /** Число перенесённых ударов по дракону. */
+  link_hits?: number;
 }
 
 export interface GvgDragon {

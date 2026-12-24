@@ -148,6 +148,12 @@ pub struct GvgDragonMass {
     pub at: f64,
     /// «Смертельная связь» применена на дракона (Убийца).
     pub deadly: bool,
+    /// Урон, полученный убийцей за время связи (без урона от цели-дракона).
+    pub link_received: u64,
+    /// Урон, перенесённый связью на дракона (доп. удары с extra=0x10).
+    pub link_damage: u64,
+    /// Число перенесённых ударов по дракону.
+    pub link_hits: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -655,6 +661,9 @@ pub fn deaths(db: &Db, sessions: &[String], period: &str) -> Result<GvgDeaths, S
                     offset: r.get::<_, i64>(5)?,
                     stream: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                     script: r.get::<_, Option<i64>>(8)?.unwrap_or(0) == 603,
+                    flag: 0,
+                    extra: 0,
+                    variant: 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -3478,6 +3487,9 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
                 e.burst = e.burst.max(m.burst);
                 e.on_dragon |= m.on_dragon;
                 e.deadly |= m.deadly;
+                e.link_received = e.link_received.max(m.link_received);
+                e.link_damage = e.link_damage.max(m.link_damage);
+                e.link_hits = e.link_hits.max(m.link_hits);
                 e.at = e.at.min(m.at);
                 if e.source != m.source {
                     e.source = if e.source == "связь" || m.source == "связь" {
@@ -3567,6 +3579,10 @@ struct Hit {
     stream: i64,
     /// Удар из скриптовой команды 603 (а не обычного маркера 0x78/0x8f).
     script: bool,
+    /// Поля хвоста пакета урона: флаг, доп. признак, вариант урона.
+    flag: u8,
+    extra: u8,
+    variant: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -4185,7 +4201,7 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
     {
         let mut stmt = conn
             .prepare(
-                "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner,packet FROM damage_hits WHERE session_id=?1",
+                "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner,packet,flag,extra,variant FROM damage_hits WHERE session_id=?1",
             )
             .map_err(|e| e.to_string())?;
         let it = stmt
@@ -4202,6 +4218,9 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
                     offset: r.get::<_, i64>(5)?,
                     stream: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                     script: r.get::<_, Option<i64>>(8)?.unwrap_or(0) == 603,
+                    flag: r.get::<_, i64>(9)?.clamp(0, 255) as u8,
+                    extra: r.get::<_, i64>(10)?.clamp(0, 255) as u8,
+                    variant: r.get::<_, i64>(11)?.clamp(0, 255) as u8,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -4413,7 +4432,7 @@ fn dedup_stream_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
         })
     }));
     let norm = |stream: i64, t: f64| t - shifts.get(&(0usize, stream)).copied().unwrap_or(0.0);
-    let mut recent: HashMap<(u32, u32, u32, u64), Vec<(f64, i64)>> = HashMap::new();
+    let mut recent: HashMap<(u32, u32, u32, u64, u8, u8, u8), Vec<(f64, i64)>> = HashMap::new();
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
         let Some(t) = h.time else {
@@ -4421,7 +4440,15 @@ fn dedup_stream_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
             continue;
         };
         let nt = norm(h.stream, t);
-        let key = (h.attacker, h.target, h.skill, h.damage);
+        let key = (
+            h.attacker,
+            h.target,
+            h.skill,
+            h.damage,
+            h.flag,
+            h.extra,
+            h.variant,
+        );
         let entries = recent.entry(key).or_default();
         entries.retain(|(et, _)| t - *et <= 15.0);
         let duplicate = entries
@@ -4864,6 +4891,39 @@ const MASS_SKILLS: &[u32] = &[3568, 3754, 4061];
 /// «Затмение»/«Блуждающий призрак» из общего списка `CONTROL_SKILLS`.
 const HARD_CC_SKILLS: &[u32] = &[1826, 1929, 1930, 2252, 2253, 3218];
 
+/// Навыки-провокации Оборотня («Дразнящий шлепок», «Призывный рык» и
+/// варианты): цель не может бить никого, кроме наложившего эффект.
+const TAUNT_SKILLS: &[u32] = &[1830, 185, 534, 535, 3877, 3878, 3879, 3880, 3881, 3882];
+
+/// Длительность провокации по умолчанию: 8 с; «Великий дразнящий шлепок»
+/// с сапфировой руной (ID 3880) — 4 с.
+fn taunt_duration(skill: u32) -> f64 {
+    if skill == 3880 { 4.0 } else { 8.0 }
+}
+
+fn is_taunt_skill(skill: u32, skill_names: &HashMap<u32, String>) -> bool {
+    if TAUNT_SKILLS.contains(&skill) {
+        return true;
+    }
+    skill_names
+        .get(&skill)
+        .map(|name| {
+            let n = name.to_lowercase();
+            (n.contains("дразнящ") && n.contains("шлеп")) || n.contains("призывный рык")
+        })
+        .unwrap_or(false)
+}
+
+/// Жёсткий контроль или провокация: оба попадают в таблицу «Контроль».
+fn is_control_skill(skill: u32, skill_names: &HashMap<u32, String>) -> bool {
+    HARD_CC_SKILLS.contains(&skill) || is_taunt_skill(skill, skill_names)
+}
+
+/// Время действия «Смертельной связи»: 15 с у «Яньфу», 10 с у базовой.
+fn deadly_link_duration(skill: u32) -> f64 {
+    if skill == 1876 { 10.0 } else { 15.0 }
+}
+
 /// Навык известен как массовый: по списку или по названию в справочнике.
 fn known_mass_skill(skill: u32, skill_names: &HashMap<u32, String>) -> bool {
     if MASS_SKILLS.contains(&skill) {
@@ -4948,6 +5008,13 @@ fn dragon_extras(
             clan_map.get(&id).cloned().unwrap_or_default()
         }
     };
+    // Свои для правила «не урон по своим»: та же гильдия/сторона.
+    let is_ally = |a: u32, b: u32| -> bool {
+        matches!(
+            (clan_map.get(&a), clan_map.get(&b)),
+            (Some(x), Some(y)) if x == y
+        )
+    };
     let damage_until = |pid: u32, cutoff: f64| -> (u64, usize) {
         windowed
             .iter()
@@ -4968,18 +5035,23 @@ fn dragon_extras(
         })
         .collect();
 
-    // Контроль: только чужой, известными контроль-навыками.
+    // Контроль: только чужой, известными контроль-навыками и провокацией.
     let mut control: Vec<(f64, u32, u32, u32)> = Vec::new();
     for e in effects {
         // «Проклятие небес»/«Затмение» на себе — пассивный щит или бафф.
         if e.time < pre_start
             || e.time > end
-            || !HARD_CC_SKILLS.contains(&e.skill)
+            || !is_control_skill(e.skill, skill_names)
             || e.source == e.target
         {
             continue;
         }
-        if e.target == 0 || is_nonplayer(e.target) || !side(e.target) || !side(e.source) {
+        if e.target == 0
+            || is_nonplayer(e.target)
+            || !side(e.target)
+            || !side(e.source)
+            || is_ally(e.source, e.target)
+        {
             continue;
         }
         control.push((e.time, e.source, e.target, e.skill));
@@ -5167,9 +5239,17 @@ fn dragon_extras(
     let mut controls: Vec<GvgDragonControl> = control
         .iter()
         .map(|(time, source, target, skill)| {
-            let to = death_after(*target, *time)
-                .min(action_after(*target, *time))
-                .min(end);
+            let to = if is_taunt_skill(*skill, skill_names) {
+                // Провокация длится фиксированное время; удар по самому
+                // оборотню/провокатору разрешён и не обрывает эффект.
+                (*time + taunt_duration(*skill))
+                    .min(death_after(*target, *time))
+                    .min(end)
+            } else {
+                death_after(*target, *time)
+                    .min(action_after(*target, *time))
+                    .min(end)
+            };
             let name = control_name(*skill, skill_names);
             GvgDragonControl {
                 source: *source,
@@ -5208,13 +5288,6 @@ fn dragon_extras(
     }
     let controls = dedup;
 
-    // Свои для правила «не урон по своим»: та же гильдия/сторона.
-    let is_ally = |a: u32, b: u32| -> bool {
-        matches!(
-            (clan_map.get(&a), clan_map.get(&b)),
-            (Some(x), Some(y)) if x == y
-        )
-    };
     // Кто бил дракона: по этому признаку «Смертельная связь» (self-бафф)
     // считается использованной на драконе, хотя цель у неё всегда своя.
     let dragon_attackers: BTreeSet<u32> = windowed
@@ -5295,6 +5368,64 @@ fn dragon_extras(
             (false, true) => "список",
             (false, false) => "связь",
         };
+        // «Смертельная связь»: сколько урона получил убийца за время
+        // действия эффекта и сколько из него перенеслось на дракона.
+        // Перенесённые удары приходят обычной автоатакой (skill=0) с
+        // дополнительным признаком 0x10 в хвосте пакета урона.
+        let (link_received, link_damage, link_hits) = if deadly {
+            let mut starts: Vec<f64> = effects
+                .iter()
+                .filter(|e| e.source == src && e.target == src && e.skill == skill)
+                .filter_map(|e| {
+                    (e.time >= first - 2.0 && e.time <= end + 2.0).then_some(e.time)
+                })
+                .collect();
+            if starts.is_empty() {
+                starts = casts
+                    .iter()
+                    .filter(|c| c.source == src && c.target == src && c.skill == skill)
+                    .filter_map(|c| {
+                        (c.time >= first - 2.0 && c.time <= end + 2.0).then_some(c.time)
+                    })
+                    .collect();
+            }
+            let duration = deadly_link_duration(skill);
+            let active = |t: f64| {
+                t <= end
+                    && starts
+                        .iter()
+                        .any(|start| t >= *start && t <= *start + duration)
+            };
+            // Урон от самой цели-дракона не переносится (и в «получено» для
+            // таблицы не учитывается). В Hit атакующий уже без старшего бита.
+            let target_attacker = mob & 0x7FFF_FFFF;
+            let received = session_hits
+                .iter()
+                .filter(|h| {
+                    h.target == src
+                        && h.attacker != target_attacker
+                        && h.damage > 0
+                })
+                .filter(|h| h.time.map(active).unwrap_or(false))
+                .map(|h| h.damage)
+                .sum::<u64>();
+            let mut transferred = 0u64;
+            let mut hits = 0usize;
+            for h in session_hits {
+                if h.attacker == src
+                    && h.target == mob
+                    && h.extra == 0x10
+                    && h.damage > 0
+                    && h.time.map(active).unwrap_or(false)
+                {
+                    transferred += h.damage;
+                    hits += 1;
+                }
+            }
+            (received, transferred, hits)
+        } else {
+            (0, 0, 0)
+        };
         mass.push(GvgDragonMass {
             id: src,
             nick: nick_of(src),
@@ -5315,6 +5446,9 @@ fn dragon_extras(
             source: source.to_string(),
             at: evs.first().map(|(t, _)| *t).unwrap_or(first) - first,
             deadly,
+            link_received,
+            link_damage,
+            link_hits,
         });
     }
     mass.sort_by(|a, b| {
@@ -7715,6 +7849,7 @@ fn export_report(
             "Событие", "Дракон", "Таблица", "Игрок", "ID", "Класс", "Клан", "Цель",
             "Секунда", "До", "Длит.", "Убийца", "Урон по дракону", "Контроль", "Навык",
             "ID навыка", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Связь",
+            "Получено", "Перенесено",
         ]
         .into_iter()
         .map(String::from)
@@ -7747,6 +7882,8 @@ fn export_report(
                         empty(),
                         empty(),
                         empty(),
+                        empty(),
+                        empty(),
                     ]);
                 }
                 for c in &d.controls {
@@ -7767,6 +7904,8 @@ fn export_report(
                         c.control.clone(),
                         c.skill_name.clone(),
                         c.skill.to_string(),
+                        empty(),
+                        empty(),
                         empty(),
                         empty(),
                         empty(),
@@ -7797,6 +7936,8 @@ fn export_report(
                         if x.on_dragon { "да" } else { "нет" }.to_string(),
                         x.source.clone(),
                         if x.deadly { "да" } else { "нет" }.to_string(),
+                        x.link_received.to_string(),
+                        x.link_damage.to_string(),
                     ]);
                 }
             }
@@ -8142,6 +8283,8 @@ fn export_report(
                             x.source.clone(),
                             dragon_time_text(x.at),
                             if x.deadly { "да" } else { "нет" }.to_string(),
+                            x.link_received.to_string(),
+                            x.link_damage.to_string(),
                         ]
                     })
                     .collect::<Vec<_>>();
@@ -8149,7 +8292,7 @@ fn export_report(
                     md,
                     "\n#### Массовые навыки\n\n{}",
                     md_table(
-                        &["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Смертельная связь"],
+                        &["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Смертельная связь", "Получено", "Перенесено"],
                         &rows
                     )
                 );
@@ -8424,6 +8567,9 @@ pub fn players(db: &Db, session_path: &str, period: &str) -> Result<PlayersRepor
                 offset: 0,
                 stream: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 script: r.get::<_, Option<i64>>(7)?.unwrap_or(0) == 603,
+                flag: 0,
+                extra: 0,
+                variant: 0,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -9090,7 +9236,7 @@ fn load_merged_hits(
     let mut per_session: Vec<(usize, usize, usize, Vec<Hit>)> = Vec::new();
     let mut stmt = conn
         .prepare(
-            "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner,packet FROM damage_hits
+            "SELECT attacker,target,skill,damage,time,\"offset\",stream,owner,packet,flag,extra,variant FROM damage_hits
              WHERE session_id=?1
                AND (?2 IS NULL OR attacker=?2 OR target=?2 OR owner=?2)",
         )
@@ -9110,6 +9256,9 @@ fn load_merged_hits(
                     offset: r.get::<_, i64>(5)?,
                     stream: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                     script: r.get::<_, Option<i64>>(8)?.unwrap_or(0) == 603,
+                    flag: r.get::<_, i64>(9)?.clamp(0, 255) as u8,
+                    extra: r.get::<_, i64>(10)?.clamp(0, 255) as u8,
+                    variant: r.get::<_, i64>(11)?.clamp(0, 255) as u8,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -11533,6 +11682,9 @@ mod tests {
             offset: 0,
             stream,
             script: false,
+            flag: 0,
+            extra: 0,
+            variant: 0,
         };
         // Второй наблюдатель увидел тот же удар на 1,7 с позже.
         let out = dedup_stream_hits(vec![hit(10.0, 3), hit(11.7, 9)]);
@@ -12438,6 +12590,17 @@ mod tests {
             [],
         )
         .unwrap();
+        // Полученный убийцей урон за время связи и перенесённый на дракона
+        // дополнительный удар (extra=0x10, вариант входящего удара).
+        c.execute(
+            &format!(
+                "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,flag,extra,variant,stream) VALUES
+                 (1,206,1796577447.0,50,20,1002,400,0,0,0,0),
+                 (1,207,1796577447.0,20,{mob},0,300,0,16,1,0)"
+            ),
+            [],
+        )
+        .unwrap();
         let r = build(&db, "/rec").unwrap();
         let d = &r.events[0].dragons[0];
         assert_eq!(d.name, "Древний дракон");
@@ -12490,6 +12653,9 @@ mod tests {
         assert!(deadly.deadly);
         assert!(deadly.on_dragon);
         assert_eq!(deadly.source, "связь");
+        assert_eq!(deadly.link_received, 400);
+        assert_eq!(deadly.link_damage, 300);
+        assert_eq!(deadly.link_hits, 1);
         // Известный массовый навык из списка по врагу.
         assert!(d
             .mass
@@ -12525,6 +12691,104 @@ mod tests {
             .unwrap_or_default();
         assert!(md.contains("#### Не смогли бить дракона"), "{md}");
         assert!(md.contains("#### Массовые навыки"), "{md}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragon_details_include_taunt_control_duration() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-warden-dragon-taunt-{}-{}",
+            std::process::id(),
+            crate::now_uniq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_at(&dir.join("test.db")).unwrap();
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO sessions(id,path,started_at) VALUES(1,'/rec',1796577430)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guilds(id,name) VALUES(5,'Eternals'),(6,'Aura')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO characters(id,nickname,class,guild_id) VALUES
+             (10,'Цель','Воин',5),(20,'Танк','Оборотень',6),
+             (30,'ВтораяЦель','Маг',5),(40,'Союзник','Маг',6)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
+             (10,5,'',1,''),(20,6,'',1,''),(30,5,'',1,''),(40,6,'',1,'')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO skill_names(id,name,status,priority) VALUES
+             (534,'Светлый призывный рык','точно',3),
+             (3880,'Великий дразнящий шлепок','точно',3)",
+            [],
+        )
+        .unwrap();
+        let mob: u32 = 0x8000_0000 | 54321;
+        for i in 0..20 {
+            c.execute(
+                "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream)
+                 VALUES(1,?1,?2,20,?3,1001,100000,0)",
+                params![100 + i, 1796577440.0 + i as f64, mob as i64],
+            )
+            .unwrap();
+        }
+        c.execute(
+            &format!(
+                "INSERT INTO effect_events(session_id,\"offset\",time,source,target,skill,flags,stream) VALUES
+                 (1,10,1796577446.0,20,10,534,'',0),
+                 (1,11,1796577450.0,20,30,3880,'',0),
+                 (1,12,1796577448.0,20,40,534,'',0)"
+            ),
+            [],
+        )
+        .unwrap();
+        // Цель провокации бьёт самого оборотня: это разрешено и не обрывает
+        // действие контроля.
+        c.execute(
+            "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
+             (1,200,1796577447.0,10,20,0,50,0)",
+            [],
+        )
+        .unwrap();
+        let r = build(&db, "/rec").unwrap();
+        let d = &r.events[0].dragons[0];
+        let roar = d
+            .controls
+            .iter()
+            .find(|x| x.source == 20 && x.target == 10 && x.skill == 534)
+            .expect("провокация «Призывным рыком»");
+        assert_eq!(roar.skill_name, "Светлый призывный рык");
+        assert_eq!(roar.control, "Светлый призывный рык");
+        assert!((roar.from - 6.0).abs() < 1e-6);
+        assert!((roar.duration - 8.0).abs() < 1e-6);
+        assert!((roar.to - 14.0).abs() < 1e-6);
+        let slap = d
+            .controls
+            .iter()
+            .find(|x| x.source == 20 && x.target == 30 && x.skill == 3880)
+            .expect("провокация «Дразнящим шлепком»");
+        assert!((slap.duration - 4.0).abs() < 1e-6);
+        // Эффект на своего персонажа в контроль не попадает.
+        assert!(!d.controls.iter().any(|x| x.target == 40));
+        // Обе цели не били дракона и отмечены как не способные бить.
+        let c10 = d.casualties.iter().find(|x| x.id == 10).unwrap();
+        assert!(c10.controlled);
+        assert!(c10.control.contains("Светлый призывный рык"));
+        let c30 = d.casualties.iter().find(|x| x.id == 30).unwrap();
+        assert!(c30.controlled);
+        assert!(c30.control.contains("Великий дразнящий шлепок"));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

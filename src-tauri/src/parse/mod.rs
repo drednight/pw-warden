@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.20";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.21";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
