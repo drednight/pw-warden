@@ -2098,6 +2098,12 @@ struct CaptureHandle {
     decoded_packets: Arc<Mutex<u64>>,
     started: Instant,
     live: Arc<Mutex<LiveKeys>>,
+    /// Запись запущена внешним управлением (лаунчер/твиноферма):
+    /// её можно автоматически остановить, когда закроются все окна игры.
+    auto: bool,
+    /// Последний сигнал «запустить запись» от Твинофермы: сбрасывает таймер
+    /// автостопа, пока идут повторные запуски персонажей/пати.
+    last_launch: Arc<Mutex<Instant>>,
 }
 
 /// Фоновый живой декодер: принимает сырые IP-пакеты во время записи,
@@ -2208,7 +2214,8 @@ struct CaptureStatus {
 }
 
 /// Общее состояние записи: одновременно идёт не более одной.
-struct CaptureState(Mutex<Option<CaptureHandle>>);
+#[derive(Clone)]
+struct CaptureState(Arc<Mutex<Option<CaptureHandle>>>);
 
 /// Своя база: один писатель, чтение через те же команды.
 struct DbState(Arc<Mutex<store::Db>>);
@@ -2598,6 +2605,15 @@ fn start_capture(
     dir: String,
     ips: Vec<String>,
 ) -> Result<String, String> {
+    start_capture_core(state.inner(), dir, ips, false)
+}
+
+fn start_capture_core(
+    state: &CaptureState,
+    dir: String,
+    ips: Vec<String>,
+    auto: bool,
+) -> Result<String, String> {
     let mut guard = state.0.lock().map_err(|e| e.to_string())?;
     if guard.is_some() {
         return Err("запись уже идёт".into());
@@ -2740,6 +2756,8 @@ fn start_capture(
         decoded_packets,
         started,
         live,
+        auto,
+        last_launch: Arc::new(Mutex::new(Instant::now())),
     });
     Ok(pcap.display().to_string())
 }
@@ -2823,6 +2841,277 @@ fn capture_status(state: tauri::State<CaptureState>) -> Result<CaptureStatus, St
             decoded_packets: 0,
         })
     }
+}
+
+/// Проверка, запущен ли хоть один клиент игры (`elementclient*.exe`).
+#[cfg(windows)]
+fn game_clients_running() -> bool {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot as isize == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = size;
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let name = String::from_utf16_lossy(&entry.sz_exe_file);
+                let name = name.trim_end_matches('\0');
+                if name
+                    .get(..13)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("elementclient"))
+                {
+                    found = true;
+                    break;
+                }
+                entry.dw_size = size;
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn game_clients_running() -> bool {
+    false
+}
+
+fn http_reply(stream: &mut std::net::TcpStream, code: &str, body: &str) {
+    use std::io::Write;
+    let resp = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn capture_status_json(capture: &CaptureState) -> serde_json::Value {
+    let Ok(guard) = capture.0.lock() else {
+        return serde_json::json!({"running": false});
+    };
+    if let Some(h) = guard.as_ref() {
+        let keys = h.live.lock().map(|l| l.keys).unwrap_or(0);
+        let decoded_packets = h.decoded_packets.lock().map(|n| *n).unwrap_or(0);
+        serde_json::json!({
+            "ok": true,
+            "running": true,
+            "auto": h.auto,
+            "pcap": h.pcap.display().to_string(),
+            "packets": h.packets.load(Ordering::Relaxed),
+            "bytes": h.bytes.load(Ordering::Relaxed),
+            "keys": keys,
+            "decoded_packets": decoded_packets,
+        })
+    } else {
+        serde_json::json!({"ok": true, "running": false, "auto": false})
+    }
+}
+
+/// Локальный HTTP-пульт для Твинофермы: запуск записи при запуске персонажей.
+/// Слушает только 127.0.0.1:47832. Если запись уже идёт — ничего не делает.
+fn start_capture_control(capture: CaptureState) {
+    std::thread::spawn(move || {
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:47832") else {
+            return;
+        };
+        for mut stream in listener.incoming().flatten() {
+            use std::io::Read;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            match (method, path) {
+                ("GET", "/capture/status") => {
+                    let body = capture_status_json(&capture).to_string();
+                    http_reply(&mut stream, "200 OK", &body);
+                }
+                ("POST", "/capture/start") => {
+                    let already = capture
+                        .0
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
+                    if already {
+                        // Повторный запуск из Твинофермы: запись не дублируем,
+                        // но продлеваем ожидание автостопа после запуска новых окон.
+                        if let Ok(guard) = capture.0.lock() {
+                            if let Some(h) = guard.as_ref().filter(|h| h.auto) {
+                                if let Ok(mut t) = h.last_launch.lock() {
+                                    *t = Instant::now();
+                                }
+                            }
+                        }
+                        let mut body = capture_status_json(&capture);
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.insert("already".into(), serde_json::json!(true));
+                        }
+                        http_reply(&mut stream, "200 OK", &body.to_string());
+                        continue;
+                    }
+                    let dir = paths::recordings_root().display().to_string();
+                    match start_capture_core(&capture, dir, Vec::new(), true) {
+                        Ok(pcap) => {
+                            let body = serde_json::json!({
+                                "ok": true, "already": false, "running": true, "pcap": pcap
+                            })
+                            .to_string();
+                            http_reply(&mut stream, "200 OK", &body);
+                        }
+                        Err(e) => {
+                            let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                            http_reply(&mut stream, "500 Internal Server Error", &body);
+                        }
+                    }
+                }
+                ("POST", "/capture/stop") => {
+                    let auto = capture
+                        .0
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|h| h.auto))
+                        .unwrap_or(false);
+                    if !auto {
+                        let body = serde_json::json!({
+                            "ok": false,
+                            "error": "запись запущена вручную или не идёт"
+                        })
+                        .to_string();
+                        http_reply(&mut stream, "409 Conflict", &body);
+                        continue;
+                    }
+                    match stop_capture_inner(&capture) {
+                        Ok(pcap) => {
+                            let body = serde_json::json!({"ok": true, "pcap": pcap}).to_string();
+                            http_reply(&mut stream, "200 OK", &body);
+                        }
+                        Err(e) => {
+                            let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                            http_reply(&mut stream, "500 Internal Server Error", &body);
+                        }
+                    }
+                }
+                ("OPTIONS", _) => {
+                    use std::io::Write;
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                _ => {
+                    let body = serde_json::json!({"ok": false, "error": "unknown endpoint"}).to_string();
+                    http_reply(&mut stream, "404 Not Found", &body);
+                }
+            }
+        }
+    });
+}
+
+/// Автостоп записи, запущенной лаунчером: когда все окна игры закрыты
+/// и новых запусков не было, через 20 секунд запись останавливается.
+fn start_auto_stop_watchdog(capture: CaptureState, db: Arc<Mutex<store::Db>>) {
+    std::thread::spawn(move || {
+        const GRACE: Duration = Duration::from_secs(20);
+        const FIRST_WAIT: Duration = Duration::from_secs(90);
+        let mut was_auto = false;
+        let mut auto_started = Instant::now();
+        let mut seen_client = false;
+        let mut last_seen = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let (is_auto, pcap, last_launch) = capture
+                .0
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.as_ref()
+                        .map(|h| {
+                            (
+                                h.auto,
+                                Some(h.pcap.clone()),
+                                *h.last_launch.lock().unwrap_or_else(|e| e.into_inner()),
+                            )
+                        })
+                        .unwrap_or((false, None, Instant::now()))
+                })
+                .unwrap_or((false, None, Instant::now()));
+            if !is_auto {
+                was_auto = false;
+                seen_client = false;
+                continue;
+            }
+            if !was_auto {
+                was_auto = true;
+                auto_started = Instant::now();
+                seen_client = false;
+                last_seen = Instant::now();
+            }
+            if game_clients_running() {
+                seen_client = true;
+                last_seen = Instant::now();
+                continue;
+            }
+            // Свежий запуск персонажей/пати продлевает жизнь записи, даже если
+            // клиентские окна ещё не успели появиться в списке процессов.
+            let fresh_launch = last_launch.elapsed() < GRACE;
+            if seen_client && last_seen.elapsed() < GRACE {
+                continue;
+            }
+            if fresh_launch {
+                continue;
+            }
+            let expired = if seen_client {
+                last_seen.elapsed() >= GRACE
+            } else {
+                auto_started.elapsed() >= FIRST_WAIT && last_launch.elapsed() >= GRACE
+            };
+            if !expired {
+                continue;
+            }
+            let stopped = stop_capture_inner(&capture).ok().flatten();
+            was_auto = false;
+            seen_client = false;
+            if let Some(pcap) = stopped.or(pcap.map(|p| p.display().to_string())) {
+                let dir = Path::new(&pcap)
+                    .parent()
+                    .map(|p| p.display().to_string());
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    let _ = decode_to(Some(db.as_ref()), pcap, dir);
+                });
+            }
+        }
+    });
 }
 
 /// Откуда читать запись: pcap или pcapng.
@@ -6880,7 +7169,7 @@ fn start_incoming_watcher(app: tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(CaptureState(Mutex::new(None)))
+        .manage(CaptureState(Arc::new(Mutex::new(None))))
         .setup(|app| {
             // Свои папки и одноразовый перенос ключей/CSV из PWtool.
             let _ = paths::ensure_dirs();
@@ -6896,10 +7185,15 @@ pub fn run() {
             app.manage(SingleInstance(listener));
             let db = store::Db::open()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            app.manage(DbState(Arc::new(Mutex::new(db))));
+            let db_arc = Arc::new(Mutex::new(db));
+            app.manage(DbState(db_arc.clone()));
             app.manage(LiveState::default());
             app.manage(ingest::IngestState::default());
             app.manage(DecodeState::default());
+            // Пульт и автостоп для запуска записи из Твинофермы.
+            let capture_state = app.state::<CaptureState>().inner().clone();
+            start_capture_control(capture_state.clone());
+            start_auto_stop_watchdog(capture_state, db_arc);
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::TrayIconBuilder;
             let open = MenuItem::with_id(app, "open", "Открыть PW Warden", true, None::<&str>)?;
