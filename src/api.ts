@@ -1251,3 +1251,35 @@ export async function deleteGuild(id: number): Promise<void> {
   if (!inTauri()) return;
   await invoke("guild_delete", { id });
 }
+
+export interface WardenServerConfig {
+  url: string;
+  adminToken: string;
+  ageKey: string;
+  publicKey: string;
+}
+
+/** Настройки сервера приёма записей Warden. */
+export async function wardenServerConfigGet(): Promise<WardenServerConfig> {
+  if (!inTauri()) return { url: "", adminToken: "", ageKey: "", publicKey: "" };
+  return invoke<WardenServerConfig>("warden_server_config_get");
+}
+
+export async function wardenServerConfigSet(
+  url: string,
+  adminToken: string,
+  ageKey: string,
+): Promise<WardenServerConfig> {
+  if (!inTauri()) return { url, adminToken, ageKey, publicKey: "" };
+  return invoke<WardenServerConfig>("warden_server_config_set", { url, adminToken, ageKey });
+}
+
+export async function wardenServerGenerateKey(): Promise<WardenServerConfig> {
+  if (!inTauri()) throw new Error("ключ доступен только в приложении PW Warden");
+  return invoke<WardenServerConfig>("warden_server_generate_key");
+}
+
+export async function wardenServerImport(): Promise<string> {
+  if (!inTauri()) throw new Error("импорт с сервера доступен только в приложении PW Warden");
+  return invoke<string>("warden_server_import");
+}

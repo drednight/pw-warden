@@ -1,5 +1,16 @@
 import type { PageResult } from "../types";
-import { dbBackup, dbPruneBackups, dbStats, importLegacy, settingsGet, settingsSave } from "../api";
+import {
+  dbBackup,
+  dbPruneBackups,
+  dbStats,
+  importLegacy,
+  settingsGet,
+  settingsSave,
+  wardenServerConfigGet,
+  wardenServerConfigSet,
+  wardenServerGenerateKey,
+  wardenServerImport
+} from "../api";
 
 export function renderSettings(): PageResult {
   return {
@@ -54,6 +65,24 @@ export function renderSettings(): PageResult {
           <span class="muted" id="legacy-log" style="font-size:12px">ключи и CSV-база, если своих файлов ещё нет</span>
         </div>
       </div></div>
+      <div class="card"><div class="hd"><span class="t">Сервер приёма Warden</span></div><div class="bd">
+        <div class="muted" style="font-size:12px;margin-bottom:8px">Записи с других ПК приходят сюда зашифрованными. Укажите адрес сервера приёма, админ-токен и ключ расшифровки — PW Warden скачает новые записи, расшифрует их и добавит в базу. Публичный ключ передайте на сервер приёма в переменную <code>OWNER_PUBLIC_KEY</code>.</div>
+        <div class="field"><label>Адрес сервера приёма</label><input id="ws-url" placeholder="https://warden.example или http://127.0.0.1:8790" /></div>
+        <div class="field"><label>Админ-токен сервера</label><input id="ws-token" type="password" placeholder="ADMIN_TOKEN" /></div>
+        <div class="field"><label>Приватный ключ расшифровки (age)</label>
+          <input id="ws-key" type="password" placeholder="AGE-SECRET-KEY-1..." />
+          <div class="muted" style="font-size:11px">Хранится локально в настройках. Не передавайте его другим.</div>
+        </div>
+        <div class="field"><label>Публичный ключ для сервера</label>
+          <input id="ws-public" readonly placeholder="создайте или сохраните ключ" />
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <button class="btn pri" id="ws-save">Сохранить</button>
+          <button class="btn" id="ws-gen">Создать ключ</button>
+          <button class="btn" id="ws-import">Загрузить записи с сервера</button>
+          <span class="muted" id="ws-log" style="font-size:12px"></span>
+        </div>
+      </div></div>
       <div class="card"><div class="hd"><span class="t">О программе</span></div><div class="bd muted">
         PW Warden ${__APP_VERSION__} · разбор сетевого обмена Perfect World, таблицы, гильдии и бои.
         Логика на Rust (Tauri), интерфейс на TypeScript.
@@ -76,6 +105,52 @@ export function renderSettings(): PageResult {
         mapStandSec = s.map_stand_sec ?? 60;
         if (standInput) standInput.value = String(mapStandSec);
         if (towersInput) towersInput.checked = s.map_towers !== false;
+      });
+      const wsUrl = root.querySelector<HTMLInputElement>("#ws-url");
+      const wsToken = root.querySelector<HTMLInputElement>("#ws-token");
+      const wsKey = root.querySelector<HTMLInputElement>("#ws-key");
+      const wsPublic = root.querySelector<HTMLInputElement>("#ws-public");
+      const wsLog = root.querySelector<HTMLElement>("#ws-log");
+      const wsShow = (s: string) => {
+        if (wsLog) wsLog.textContent = s;
+      };
+      void wardenServerConfigGet()
+        .then((c) => {
+          if (wsUrl) wsUrl.value = c.url || "";
+          if (wsToken) wsToken.value = c.adminToken || "";
+          if (wsKey) wsKey.value = c.ageKey || "";
+          if (wsPublic) wsPublic.value = c.publicKey || "";
+        })
+        .catch((e) => wsShow(String(e)));
+      root.querySelector("#ws-save")?.addEventListener("click", async () => {
+        wsShow("сохраняю…");
+        try {
+          const c = await wardenServerConfigSet(wsUrl?.value || "", wsToken?.value || "", wsKey?.value || "");
+          if (wsPublic) wsPublic.value = c.publicKey || "";
+          wsShow("сохранено");
+        } catch (e) {
+          wsShow(String(e));
+        }
+      });
+      root.querySelector("#ws-gen")?.addEventListener("click", async () => {
+        if (!confirm("Создать новый ключ шифрования? Старый приватный ключ будет заменён.")) return;
+        wsShow("создаю ключ…");
+        try {
+          const c = await wardenServerGenerateKey();
+          if (wsKey) wsKey.value = c.ageKey || "";
+          if (wsPublic) wsPublic.value = c.publicKey || "";
+          wsShow("ключ создан; публичный ключ скопируйте в OWNER_PUBLIC_KEY на сервере");
+        } catch (e) {
+          wsShow(String(e));
+        }
+      });
+      root.querySelector("#ws-import")?.addEventListener("click", async () => {
+        wsShow("проверяю сервер приёма…");
+        try {
+          wsShow(await wardenServerImport());
+        } catch (e) {
+          wsShow(String(e));
+        }
       });
       const saveAll = async (out: HTMLElement | null) => {
         const sec = Math.max(5, Math.min(3600, Math.round(Number(standInput?.value) || mapStandSec)));

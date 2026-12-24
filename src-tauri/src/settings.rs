@@ -27,6 +27,13 @@ pub struct Settings {
     /// Токен приёма: без него сервер не принимает архивы.
     #[serde(default)]
     pub ingest_token: String,
+    /// Сервер приёма записей Warden: адрес, админ-токен и приватный age-ключ.
+    #[serde(default)]
+    pub warden_server_url: String,
+    #[serde(default)]
+    pub warden_admin_token: String,
+    #[serde(default)]
+    pub warden_age_key: String,
 }
 
 fn default_ingest_port() -> u16 {
@@ -85,6 +92,9 @@ mod tests {
             store_chat: false,
             ingest_port: 47654,
             ingest_token: "секрет".into(),
+            warden_server_url: "http://127.0.0.1:8790".into(),
+            warden_admin_token: "admin".into(),
+            warden_age_key: String::new(),
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();

@@ -25,3 +25,7 @@ notify = "9.0.0"
 # Живая ссылка: встроенный HTTP/WebSocket-сервер для синхронного просмотра.
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["net", "sync", "rt", "time", "macros", "io-util"] }
+# Сервер приёма записей Warden: скачивание и расшифровка age-архивов.
+age = { version = "0.13", default-features = false, features = ["legacy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
