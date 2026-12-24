@@ -4914,6 +4914,148 @@ fn is_taunt_skill(skill: u32, skill_names: &HashMap<u32, String>) -> bool {
         .unwrap_or(false)
 }
 
+/// Статусы, при которых контроль/провокация может не пройти:
+/// «Свобода выбора» (474), «Уверенность» (88), «Неуязвимость» (76),
+/// «Щит жизни» (406), «Боевая позиция» (444), «Неукротимость» (630) и др.
+/// Дополняется описаниями из `team_states.json` про иммунитет к негативным
+/// эффектам / «Призывному рыку».
+fn anti_control_ids() -> &'static HashSet<u16> {
+    static IDS: std::sync::OnceLock<HashSet<u16>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let mut set: HashSet<u16> = [
+            76u16, 88, 154, 158, 204, 220, 341, 406, 408, 444, 470, 474, 559, 630,
+        ]
+        .into_iter()
+        .collect();
+        let raw = include_str!("../../src/data/team_states.json");
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(states) = v.get("states").and_then(|s| s.as_object()) {
+                for (k, val) in states {
+                    let Ok(id) = k.parse::<u16>() else { continue };
+                    let desc = val
+                        .get("desc")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if desc.contains("иммунитет к негативным")
+                        || desc.contains("иммунитет к большинству негативных")
+                        || desc.contains("избежать наложения большинства негативных")
+                        || desc.contains("отражает негативные эффекты")
+                        || desc.contains("предотвращает получение урона и негативных эффектов")
+                        || desc.contains("иммунитет к умению призывный рык")
+                    {
+                        set.insert(id);
+                    }
+                }
+            }
+        }
+        set
+    })
+}
+
+/// Снимки активных статусов `cmd 125` по цели: только антиконтроль/иммунитет
+/// с временем окончания. Нужны, чтобы не считать провокацию прошедшей, если
+/// цель в этот момент была под иммунитетом к контролю.
+#[derive(Default)]
+struct StatusIndex {
+    anti: HashMap<u32, Vec<(f64, Vec<(u16, Option<u32>)>)>>,
+}
+
+impl StatusIndex {
+    fn immune_at(&self, target: u32, time: f64) -> bool {
+        let Some(list) = self.anti.get(&target) else {
+            return false;
+        };
+        let ids = anti_control_ids();
+        let has_active = |snap: &(f64, Vec<(u16, Option<u32>)>)| {
+            snap.1.iter().any(|(id, expires)| {
+                ids.contains(id) && expires.map_or(true, |e| e as f64 + 0.5 >= time)
+            })
+        };
+        // Последний полный снимок 125 не позже момента эффекта (+небольшой запас).
+        let idx = list.partition_point(|x| x.0 <= time + 0.25);
+        if idx > 0 {
+            let snap = &list[idx - 1];
+            if time - snap.0 <= 5.0 {
+                return has_active(snap);
+            }
+        }
+        // Если предыдущего снимка нет, допускаем ближайший после (в пределах 1 с).
+        if let Some(snap) = list.get(idx) {
+            if snap.0 - time <= 1.0 && has_active(snap) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Прочитать `cmd 125` из сырых потоков записи (если они есть рядом).
+/// Это только для проверки антиконтроля перед строкой провокации в «Контроле».
+fn load_status_index(session_path: &str) -> StatusIndex {
+    let dir = Path::new(session_path);
+    if !dir.is_dir() {
+        return StatusIndex::default();
+    }
+    let Some(times) = crate::sidecar_times(dir) else {
+        return StatusIndex::default();
+    };
+    let streams = if dir.join("расшифровка").is_dir() {
+        dir.join("расшифровка")
+    } else {
+        dir.to_path_buf()
+    };
+    let Ok(rd) = std::fs::read_dir(&streams) else {
+        return StatusIndex::default();
+    };
+    let ids = anti_control_ids();
+    let mut out = StatusIndex::default();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        let idx = if name == "s2c.bin" {
+            if times.contains_key(&0) {
+                Some(0)
+            } else if times.len() == 1 {
+                times.keys().next().copied()
+            } else {
+                None
+            }
+        } else if let Some(rest) = name.strip_prefix("s2c_").and_then(|s| s.strip_suffix(".bin")) {
+            rest.parse::<usize>().ok()
+        } else {
+            None
+        };
+        let Some(idx) = idx else { continue };
+        let Some(tmap) = times.get(&idx) else { continue };
+        let Ok(buf) = std::fs::read(ent.path()) else { continue };
+        if buf.len() < 2 {
+            continue;
+        }
+        let mut cursor = tmap.cursor("s2c");
+        let (_scan, packets) = crate::parse::frame::expand(&buf, &mut cursor);
+        for ev in crate::parse::icon_states::extract(&buf, &packets) {
+            let Some(time) = ev.time else { continue };
+            let active: Vec<(u16, Option<u32>)> = ev
+                .states
+                .into_iter()
+                .filter(|s| ids.contains(&s.id))
+                .map(|s| (s.id, s.expires_at))
+                .collect();
+            out.anti
+                .entry(ev.target & 0x7FFF_FFFF)
+                .or_default()
+                .push((time, active));
+        }
+    }
+    for list in out.anti.values_mut() {
+        list.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    out
+}
+
 /// Жёсткий контроль или провокация: оба попадают в таблицу «Контроль».
 fn is_control_skill(skill: u32, skill_names: &HashMap<u32, String>) -> bool {
     HARD_CC_SKILLS.contains(&skill) || is_taunt_skill(skill, skill_names)
@@ -4981,6 +5123,7 @@ fn dragon_extras(
     deadly_ids: &HashSet<u32>,
     self_by_stream: &HashMap<i64, u32>,
     recorder: Option<u32>,
+    statuses: &StatusIndex,
 ) -> (Vec<GvgDragonCasualty>, Vec<GvgDragonControl>, Vec<GvgDragonMass>) {
     let side = |id: u32| -> bool {
         matches!(
@@ -5053,6 +5196,27 @@ fn dragon_extras(
             || is_ally(e.source, e.target)
         {
             continue;
+        }
+        if is_taunt_skill(e.skill, skill_names) {
+            // 139 по «Призывному рыку» / «Дразнящему шлепку» — ещё не гарантия
+            // агра: цель могла быть в антиконтроле. Если в 125 виден активный
+            // иммунитет или цель в окне эффекта бьёт кого-то кроме провокатора,
+            // агра не сработал (или не удержался) — в контроль не пишем.
+            if statuses.immune_at(e.target, e.time) {
+                continue;
+            }
+            let duration = taunt_duration(e.skill);
+            let escaped = session_hits.iter().any(|h| {
+                h.attacker == e.target
+                    && h.target != e.source
+                    && h.damage > 0
+                    && h.time
+                        .map(|t| t >= e.time && t <= e.time + duration)
+                        .unwrap_or(false)
+            });
+            if escaped {
+                continue;
+            }
         }
         control.push((e.time, e.source, e.target, e.skill));
     }
@@ -5563,6 +5727,14 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
         .filter(|(_, name)| name.to_lowercase().contains("смертельная связь"))
         .map(|(id, _)| *id)
         .collect();
+    let status_index = if raw_effects
+        .iter()
+        .any(|e| is_taunt_skill(e.skill, &skill_names))
+    {
+        load_status_index(session_path)
+    } else {
+        StatusIndex::default()
+    };
     let recorder = recorder_identity(db, session_path).1;
     let self_by_stream = self_ids_by_stream(conn, sid, &raw_deaths, recorder);
 
@@ -5924,6 +6096,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             &deadly_ids,
             &self_by_stream,
             recorder,
+            &status_index,
         );
         prev_end = prev_end.max(last_hit);
         let dragon = GvgDragon {
@@ -12718,13 +12891,14 @@ mod tests {
         c.execute(
             "INSERT INTO characters(id,nickname,class,guild_id) VALUES
              (10,'Цель','Воин',5),(20,'Танк','Оборотень',6),
-             (30,'ВтораяЦель','Маг',5),(40,'Союзник','Маг',6)",
+             (30,'ВтораяЦель','Маг',5),(40,'Союзник','Маг',6),
+             (50,'Ушёл','Маг',5)",
             [],
         )
         .unwrap();
         c.execute(
             "INSERT INTO guild_membership(character_id,guild_id,post,session_id,seen_at) VALUES
-             (10,5,'',1,''),(20,6,'',1,''),(30,5,'',1,''),(40,6,'',1,'')",
+             (10,5,'',1,''),(20,6,'',1,''),(30,5,'',1,''),(40,6,'',1,''),(50,5,'',1,'')",
             [],
         )
         .unwrap();
@@ -12749,16 +12923,21 @@ mod tests {
                 "INSERT INTO effect_events(session_id,\"offset\",time,source,target,skill,flags,stream) VALUES
                  (1,10,1796577446.0,20,10,534,'',0),
                  (1,11,1796577450.0,20,30,3880,'',0),
-                 (1,12,1796577448.0,20,40,534,'',0)"
+                 (1,12,1796577448.0,20,40,534,'',0),
+                 (1,13,1796577452.0,20,50,534,'',0)"
             ),
             [],
         )
         .unwrap();
         // Цель провокации бьёт самого оборотня: это разрешено и не обрывает
-        // действие контроля.
+        // действие контроля. Цель 50 после эффекта бьёт дракона — значит,
+        // агр на неё не сработал/не удержался, в контроль её не пишем.
         c.execute(
-            "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
-             (1,200,1796577447.0,10,20,0,50,0)",
+            &format!(
+                "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,stream) VALUES
+                 (1,200,1796577447.0,10,20,0,50,0),
+                 (1,201,1796577453.0,50,{mob},0,100,0)"
+            ),
             [],
         )
         .unwrap();
@@ -12782,6 +12961,10 @@ mod tests {
         assert!((slap.duration - 4.0).abs() < 1e-6);
         // Эффект на своего персонажа в контроль не попадает.
         assert!(!d.controls.iter().any(|x| x.target == 40));
+        // Цель, которая после провокации продолжила бить дракона, не считается
+        // под контролем (агра не было / не удержался).
+        assert!(!d.controls.iter().any(|x| x.target == 50));
+        assert!(!d.casualties.iter().any(|x| x.id == 50));
         // Обе цели не били дракона и отмечены как не способные бить.
         let c10 = d.casualties.iter().find(|x| x.id == 10).unwrap();
         assert!(c10.controlled);
@@ -12789,6 +12972,14 @@ mod tests {
         let c30 = d.casualties.iter().find(|x| x.id == 30).unwrap();
         assert!(c30.controlled);
         assert!(c30.control.contains("Великий дразнящий шлепок"));
+        // Снимок 125 с антиконтролем отменяет провокацию.
+        let mut si = StatusIndex::default();
+        si.anti.insert(
+            77,
+            vec![(100.0, vec![(474, Some(200))])],
+        );
+        assert!(si.immune_at(77, 105.0));
+        assert!(!si.immune_at(77, 201.0));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
