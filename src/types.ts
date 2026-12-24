@@ -47,6 +47,18 @@ export interface TableData {
   rows: string[][];
 }
 
+/** Снимок самоцветов грёз в одной своей записи. */
+export interface GemSnapshot {
+  character_id: number;
+  character: string;
+  session: string;
+  started: number;
+  has_inventory: boolean;
+  weapon: number | null;
+  relic: number | null;
+  armor: number | null;
+}
+
 /** Камень в гнезде предмета. */
 export interface Stone {
   id: number;

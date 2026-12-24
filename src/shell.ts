@@ -9,6 +9,7 @@ import { renderMerit } from "./pages/merit";
 import { renderCapture } from "./pages/capture";
 import { renderDecode } from "./pages/decode";
 import { renderOverview } from "./pages/overview";
+import { renderGems } from "./pages/gems";
 import { renderResources } from "./pages/resources";
 import { renderSettings } from "./pages/settings";
 
@@ -66,6 +67,7 @@ export const NAV: NavGroup[] = [
       { id: "base", icon: "◈", title: "База", hint: "персонажи, гильдии, события", render: renderBase },
       { id: "chat", icon: "✉", title: "Чат", hint: "сообщения из записей", render: renderChat },
       { id: "merit", icon: "★", title: "Доблесть", hint: "доблесть клана и единство", render: renderMerit },
+      { id: "gems", icon: "❖", title: "Самоцветы", hint: "самоцветы грёз по своим персонажам", render: renderGems },
       { id: "assets", icon: "▦", title: "Игровые ресурсы", hint: "атласы иконок и справочники", render: renderResources },
       { id: "settings", icon: "⚙", title: "Настройки", hint: "окно, таблицы, пути", render: renderSettings },
     ],
@@ -76,7 +78,7 @@ const TITLES: Record<string, string> = {
   overview: "Обзор", capture: "Захват", decode: "Расшифровка", summary: "Разборы",
   gvg: "ГВГ", gvg_chronicle: "ГВГ · Хроника",
   arena: "Арена",
-  base: "База", chat: "Чат", merit: "Доблесть", assets: "Игровые ресурсы", settings: "Настройки",
+  base: "База", chat: "Чат", merit: "Доблесть", gems: "Самоцветы", assets: "Игровые ресурсы", settings: "Настройки",
 };
 
 function findNav(id: string): NavItem {

@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ArenaReport, Character, DiskStats, FocusDuel, Guild, GvgAssist, GvgChronicle, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgJournal, GvgJournalPairs, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
+import type { ArenaReport, Character, DiskStats, FocusDuel, GemSnapshot, Guild, GvgAssist, GvgChronicle, GvgCoverageUnion, GvgDeaths, GvgEffects, GvgEventRef, GvgFocus, GvgHealReport, GvgHistory, GvgJournal, GvgJournalPairs, GvgMap, GvgReport, MeritPoint, NewInfo, PlayersReport, Recording, StructuresReport, TableData, UnityPoint, ZoneReport } from "./types";
 
 export const inTauri = (): boolean => "__TAURI_INTERNALS__" in window;
 
@@ -235,6 +235,11 @@ export async function recentChat(limit = 8): Promise<TableData> {
   if (liveBridge()) return liveRpc<TableData>("recent_chat", { limit });
   if (!inTauri()) return DEMO_CHAT;
   return invoke<TableData>("recent_chat", { limit });
+}
+
+/** Самоцветы грёз по своим персонажам (снимки инвентаря из записей). */
+export async function gemsReport(): Promise<GemSnapshot[]> {
+  return inTauri() ? invoke<GemSnapshot[]>("gems_report") : [];
 }
 
 /** Чат, слитый из нескольких записей, с колонкой «Запись». */

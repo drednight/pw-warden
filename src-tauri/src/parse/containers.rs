@@ -141,9 +141,9 @@ fn candidate(b: &[u8], pos: usize, capacity: u8, relaxed: bool) -> Option<Candid
     if !flags_ok {
         return None;
     }
-    // У простых записей поле 8 всегда 0. Ненулевое встречается у
-    // экипировки и особых предметов, где старшие биты флагов ненулевые.
-    if field8 != 0 && (flags & 0xffff_0000) == 0 {
+    // У простых записей поле 8 обычно 0, но у вещей и особых предметов
+    // может быть ненулевым (например, при флагах с битом 0x4000).
+    if field8 != 0 && (flags & 0xffff_0000) == 0 && (flags & 0x4000) == 0 {
         return None;
     }
     Some(Candidate {
@@ -514,6 +514,28 @@ mod tests {
         assert!(names.contains(&"экипировка"));
         assert!(names.contains(&"банк"));
         assert!(!names.contains(&"карты"));
+    }
+
+    #[test]
+    fn allows_nonzero_field8_with_plain_flags() {
+        // В старых записях у вещей бывает ненулевое поле 8 и флаги 0x4013.
+        let mut s2c = Vec::new();
+        let inv = payload(
+            0,
+            96,
+            &[
+                record(7, 74826, 0x6b217052, 0x4013, 1, 0x7c772b),
+                record(88, 50410, 0, 0x4013, 136, 0),
+            ],
+            &[0u8; 100],
+        );
+        let p = packet(&mut s2c, &inv);
+        let entries = extract(&s2c, &[p]);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].slot, 7);
+        assert_eq!(entries[0].item_id, 74826);
+        assert_eq!(entries[1].slot, 88);
+        assert_eq!(entries[1].count, 136);
     }
 
     #[test]
