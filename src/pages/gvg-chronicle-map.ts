@@ -727,7 +727,7 @@ export function drawChronicleMap(
     ["▰", "машина"],
     ["☠", "смерть"],
   ];
-  const legendColors = ["#ff7a70", "#5aa9ff", "#94a3b8", "#f0ba62", "#f7cf73", "#ff7a80"];
+  const legendColors = ["#5aa9ff", "#ff7a70", "#94a3b8", "#f0ba62", "#f7cf73", "#ff7a80"];
   let lx = 28;
   ctx.font = "600 11px 'Segoe UI', sans-serif";
   ctx.textBaseline = "middle";

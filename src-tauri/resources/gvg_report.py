@@ -666,7 +666,7 @@ def write_pdf(R, path: Path, icons_dir: Path | None) -> None:
 
     book, info = R["book"], R["info"]
     T = dict(page="#0E1420", card="#17202F", fg="#E6EBF3", mut="#8FA0B8", acc="#F2B84B", acc2="#4FC3F7", th_bg="#1F2C43", th_fg="#F2B84B", zebra="#121B2A", line="#26344B",
-             c_eter="#FF7A70", c_aura="#5AA9FF", c_other="#7C8BA3", band="#F2B84B", band_fg="#0E1420")
+             c_eter="#5AA9FF", c_aura="#FF7A70", c_other="#7C8BA3", band="#F2B84B", band_fg="#0E1420")
     C = lambda k: colors.HexColor(T[k])
     # шрифты: Fira Sans / Carlito / Segoe UI / Arial / DejaVu — что найдётся (нужна кириллица)
     cands = [("FiraSans-Regular.ttf", "FiraSans-Bold.ttf"), ("segoeui.ttf", "segoeuib.ttf"), ("calibri.ttf", "calibrib.ttf"), ("arial.ttf", "arialbd.ttf"),

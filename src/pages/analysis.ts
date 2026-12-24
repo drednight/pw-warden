@@ -2638,8 +2638,8 @@ async function drawGvg(
 }
 
 const GVG_COLORS: Record<string, string> = {
-  Eternals: "#ff7a70",
-  Aura: "#5aa9ff",
+  Eternals: "#5aa9ff",
+  Aura: "#ff7a70",
   "Не игрок": "#4a5568",
 };
 

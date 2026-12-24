@@ -6732,8 +6732,8 @@ fn html_esc(s: &str) -> String {
 
 fn clan_color(name: &str) -> &'static str {
     match name {
-        "Eternals" => "#ff7a70",
-        "Aura" => "#5aa9ff",
+        "Eternals" => "#5aa9ff",
+        "Aura" => "#ff7a70",
         _ => "#7c8ba3",
     }
 }
@@ -6783,10 +6783,10 @@ fn svg_chart(d: &GvgDragon) -> String {
         "<div class=\"chart\"><svg viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"none\">\
          <rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"#17202f\"/>\
          <line x1=\"{pad}\" y1=\"{h2}\" x2=\"{w2}\" y2=\"{h2}\" stroke=\"#26344b\"/>\
-         <polyline fill=\"none\" stroke=\"#ff7a70\" stroke-width=\"2.4\" points=\"{e}\"/>\
-         <polyline fill=\"none\" stroke=\"#5aa9ff\" stroke-width=\"2.4\" points=\"{o}\"/>\
-         </svg><div class=\"sub\">накопленный урон · <span style=\"color:#ff7a70\">Eternals</span> / \
-         <span style=\"color:#5aa9ff\">остальные</span> · {:.1} с</div></div>",
+         <polyline fill=\"none\" stroke=\"#5aa9ff\" stroke-width=\"2.4\" points=\"{e}\"/>\
+         <polyline fill=\"none\" stroke=\"#ff7a70\" stroke-width=\"2.4\" points=\"{o}\"/>\
+         </svg><div class=\"sub\">накопленный урон · <span style=\"color:#5aa9ff\">Eternals</span> / \
+         <span style=\"color:#ff7a70\">остальные</span> · {:.1} с</div></div>",
         d.chart_span,
         h2 = h - pad,
         w2 = w - pad,

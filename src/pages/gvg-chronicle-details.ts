@@ -819,6 +819,8 @@ function renderDragons(ctx: ChronicleDrillContext): string {
   // Затем последовательно: дракон 1 целиком, дракон 2 целиком и так далее.
   for (const d of raw) {
     const title = d.title || d.name || `Дракон ${d.n}`;
+    const godsByClan = new Map((d.gods ?? []).map((g) => [g.clan, g.players]));
+    const godsTotal = (d.gods ?? []).reduce((n, g) => n + (g.players || 0), 0);
     const clans = (d.clans ?? [])
       .slice()
       .sort((a, b) => b.damage - a.damage)
@@ -827,6 +829,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         esc(exactNum(c.damage)),
         esc(exactNum(c.hits)),
         esc(String(c.players)),
+        esc(String(godsByClan.get(c.name) ?? 0)),
         esc(pct(c.share)),
       ]);
     if (clans.length) {
@@ -834,10 +837,18 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         section(
           `Кланы по цветам · ${title}`,
           tbl(
-            [{ label: "Цвет · клан" }, { label: "Урон", num: true }, { label: "Срабатываний", num: true }, { label: "Игроков", num: true }, { label: "Доля", num: true }],
+            [
+              { label: "Цвет · клан" },
+              { label: "Урон", num: true },
+              { label: "Срабатываний", num: true },
+              { label: "Игроков", num: true },
+              { label: "Богов (Покров света)", num: true },
+              { label: "Доля", num: true },
+            ],
             clans,
             "Нет разбивки по кланам.",
           ),
+          `использовано богов (Покров света): ${godsTotal}`,
         ),
       );
     }
@@ -883,15 +894,6 @@ function renderDragons(ctx: ChronicleDrillContext): string {
             skills,
             "Навыки по дракону отсутствуют.",
           ),
-        ),
-      );
-    }
-    const gods = (d.gods ?? []).map((g) => [clanCell(g.clan), esc(String(g.players))]);
-    if (gods.length) {
-      sections.push(
-        section(
-          `Покров света · ${title}`,
-          tbl([{ label: "Цвет · клан" }, { label: "Игроков", num: true }], gods, "Нет данных о «Покрове света»."),
         ),
       );
     }
@@ -1145,6 +1147,32 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
     ]);
   return [
     section(
+      "Игроки: убийства и смерти",
+      tbl(
+        [
+          { label: "№", num: true },
+          { label: "Игрок" },
+          { label: "Класс" },
+          { label: "Цвет · клан" },
+          { label: "Убийства", num: true },
+          { label: "Смерти", num: true },
+          { label: "K/D", num: true },
+        ],
+        playerRows,
+        "Нет игроков с убийствами.",
+      ),
+      "только игроки с убийствами; колонки раздельные",
+    ),
+    section(
+      "Убийства и смерти по цветам (кланам)",
+      tbl(
+        [{ label: "Цвет · клан" }, { label: "Игроков", num: true }, { label: "Убийства", num: true }, { label: "Смерти", num: true }, { label: "K/D", num: true }],
+        clanRows,
+        "Нет данных по кланам.",
+      ),
+      "общая информация",
+    ),
+    section(
       "Итоги убийств и смертей",
       tbl(
         [{ label: "Показатель" }, { label: "Значение", num: true }],
@@ -1157,15 +1185,6 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
         ].map(([a, b]) => [esc(a), esc(b)]),
       ),
       "отфильтровано по убийствам игроков",
-    ),
-    section(
-      "Убийства и смерти по цветам (кланам)",
-      tbl(
-        [{ label: "Цвет · клан" }, { label: "Игроков", num: true }, { label: "Убийства", num: true }, { label: "Смерти", num: true }, { label: "K/D", num: true }],
-        clanRows,
-        "Нет данных по кланам.",
-      ),
-      "общая информация",
     ),
     section(
       "Убийства игроков",
@@ -1183,23 +1202,6 @@ function renderDeaths(ctx: ChronicleDrillContext): string {
         deathRows,
         "Убийств игроков в событии нет.",
       ),
-    ),
-    section(
-      "Игроки: убийства и смерти",
-      tbl(
-        [
-          { label: "№", num: true },
-          { label: "Игрок" },
-          { label: "Класс" },
-          { label: "Цвет · клан" },
-          { label: "Убийства", num: true },
-          { label: "Смерти", num: true },
-          { label: "K/D", num: true },
-        ],
-        playerRows,
-        "Нет игроков с убийствами.",
-      ),
-      "только игроки с убийствами; колонки раздельные",
     ),
   ].join("");
 }

@@ -110,8 +110,8 @@ export interface ChronicleHealer extends GvgHealPlayer {
 }
 
 export const CLAN_COLORS: Record<string, string> = {
-  Eternals: "#ff7a70",
-  Aura: "#5aa9ff",
+  Eternals: "#5aa9ff",
+  Aura: "#ff7a70",
   "Не игрок": "#667085",
 };
 

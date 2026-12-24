@@ -129,7 +129,10 @@ const data: ChronicleData = {
               { name: "Eternals", damage: 200000, hits: 8, players: 1, share: 66.7 },
               { name: "Aura", damage: 100000, hits: 4, players: 1, share: 33.3 },
             ],
-            gods: [],
+            gods: [
+              { clan: "Eternals", players: 2 },
+              { clan: "Aura", players: 1 },
+            ],
             top_players: [],
             all_players: [
               { rank: 1, id: 1, nick: "Герой", class: "Воин", clan: "Eternals", recs: 1, pos: 5, zero: 0, damage: 200000, share: 66.7, caps: 0, skills: "" },
@@ -612,6 +615,13 @@ describe("Убийства и смерти: фильтр по убийствам
     expect(html).toContain("Смерти");
     expect(html).not.toContain("моб/не игрок");
     expect(html).not.toContain("Мирный");
+    // Сначала таблица игроков, потом общая информация.
+    expect(html.indexOf("Игроки: убийства и смерти")).toBeLessThan(html.indexOf("Убийства и смерти по цветам"));
+    expect(html.indexOf("Игроки: убийства и смерти")).toBeLessThan(html.indexOf("Итоги убийств"));
+    expect(html.indexOf("Игроки: убийства и смерти")).toBeLessThan(html.indexOf("Убийства игроков</b>"));
+    // Цвета: Eternals синий, Aura красный.
+    expect(html).toContain("--c:#5aa9ff");
+    expect(html).toContain("--c:#ff7a70");
     const playersHtml = html.slice(html.indexOf("Игроки: убийства и смерти"));
     expect(playersHtml).toContain("Герой");
     expect(playersHtml).not.toContain("БезУбийств");
@@ -636,6 +646,11 @@ describe("Дракон подробно: без скрытий, чекбоксо
     expect(all.indexOf("Драконы · общая информация")).toBeLessThan(all.indexOf("Кланы по цветам ·"));
     expect(all.indexOf("Кланы по цветам ·")).toBeLessThan(all.indexOf("Все игроки ·"));
     expect(all.indexOf("Все игроки ·")).toBeLessThan(all.indexOf("Массовые навыки ·"));
+    // Цвета: Eternals синий, Aura красный.
+    expect(all).toContain("--c:#5aa9ff");
+    expect(all).toContain("--c:#ff7a70");
+    expect(all).toContain("Богов (Покров света)");
+    expect(all).toContain("использовано богов (Покров света): 3");
     // В таблице «Дракон подробно» массовые навыки идут от минуса к плюсу.
     const massHtml = all.slice(all.indexOf("Массовые навыки ·"));
     expect(massHtml.indexOf("-03.500")).toBeGreaterThan(-1);
