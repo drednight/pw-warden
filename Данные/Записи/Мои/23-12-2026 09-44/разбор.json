@@ -1,5 +1,5 @@
 {
-  "parser_version": "pw-warden-parse 1.18",
+  "parser_version": "pw-warden-parse 1.22",
   "tables": {
     "appearance_guilds": 51,
     "clan": 190,
@@ -9,6 +9,8 @@
     "guilds": 29,
     "role_clan": 1,
     "role_faction": 1,
+    "инвентарь": 47,
+    "карты": 33,
     "мои_характеристики": 12,
     "характеристики_цели": 3
   },
