@@ -4160,12 +4160,12 @@ fn dragon_name(text: &str) -> String {
     name[start..].to_string()
 }
 
-fn parse_messages(msgs: &[Msg]) -> (Vec<(i64, String)>, Vec<(i64, String)>) {
+fn parse_messages(msgs: &[Msg]) -> (Vec<(i64, String, Option<f64>)>, Vec<(i64, String, Option<f64>)>) {
     let mut spawns = Vec::new();
     let mut wins = Vec::new();
     for m in msgs {
         if m.text.contains("появился в своем логове") {
-            spawns.push((m.offset, dragon_name(&m.text)));
+            spawns.push((m.offset, dragon_name(&m.text), m.time));
         } else if m.text.contains("победили дракона") {
             let side = if m.text.contains("Защитники победили дракона") {
                 Some("защитники")
@@ -4175,7 +4175,7 @@ fn parse_messages(msgs: &[Msg]) -> (Vec<(i64, String)>, Vec<(i64, String)>) {
                 None
             };
             if let Some(side) = side {
-                wins.push((m.offset, side.to_string()));
+                wins.push((m.offset, side.to_string(), m.time));
             }
         }
     }
@@ -4322,7 +4322,10 @@ fn load(db: &Db, session_path: &str) -> Result<Option<(i64, Vec<Hit>, Vec<Msg>, 
         if let Ok((h, rows)) = crate::read_csv(&Path::new(session_path).join("чат_весь.csv")) {
             let text_col = h.iter().position(|c| c == "текст");
             let off_col = h.iter().position(|c| c == "смещение");
-            let time_col = h.iter().position(|c| c == "время");
+            let time_col = h
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("Время МСК"))
+                .or_else(|| h.iter().position(|c| c.eq_ignore_ascii_case("время")));
             if let (Some(tc), Some(oc)) = (text_col, off_col) {
                 for r in rows {
                     if let (Some(text), Some(off)) = (r.get(tc), r.get(oc)) {
@@ -5781,24 +5784,6 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
     if god_ids.is_empty() {
         god_ids.insert(6070);
     }
-    let mut time_pairs: Vec<(i64, f64)> = hits
-        .iter()
-        .filter_map(|h| h.time.map(|t| (h.offset, t)))
-        .collect();
-    time_pairs.sort_by_key(|(o, _)| *o);
-    // Точное время сообщения чата важнее интерполяции по смещению: в
-    // объединённой записи смещения разных потоков пересекаются.
-    let msg_times: BTreeMap<i64, f64> = msgs
-        .iter()
-        .filter_map(|m| m.time.map(|t| (m.offset, t)))
-        .collect();
-    let stamp_at = |off: i64| {
-        msg_times
-            .get(&off)
-            .copied()
-            .or_else(|| time_at_offset(&time_pairs, off))
-    };
-
     // Все удары записи для массовых навыков: окно дракона фильтрует их по времени.
     let session_hits = &hits;
     let mut caps: HashMap<u32, usize> = HashMap::new();
@@ -5877,20 +5862,31 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
                 .map(|(off, t)| (*m, (off, t)))
         })
         .collect();
-    // Сопоставляем по времени, а не по смещению: в объединённой записи
-    // смещения потоков пересекаются и порядок сообщений путается.
-    let mut spawn_times: Vec<(i64, String, f64)> = spawns
+    // Сопоставляем по точному времени чата: в объединённой записи смещения
+    // потоков пересекаются, а одно и то же системное сообщение приходит
+    // нескольким наблюдателям с разной задержкой. Дубликаты появления в
+    // пределах 10 с объединяем и берём самое раннее сообщение.
+    let mut spawn_events: Vec<(i64, String, f64)> = spawns
         .iter()
-        .filter_map(|(off, name)| stamp_at(*off).map(|t| (*off, name.clone(), t)))
+        .filter_map(|(off, name, time)| time.map(|t| (*off, name.clone(), t)))
         .collect();
-    spawn_times.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    spawn_events.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut spawn_times: Vec<(i64, String, f64)> = Vec::new();
+    for ev in spawn_events {
+        let duplicate = spawn_times.last().is_some_and(|last| {
+            ev.2 - last.2 <= 10.0 && (ev.1.is_empty() || last.1.is_empty() || ev.1 == last.1)
+        });
+        if !duplicate {
+            spawn_times.push(ev);
+        }
+    }
     let mut spawn_used = vec![false; spawn_times.len()];
     let mut mob_times: Vec<(u32, f64)> = first_offsets
         .iter()
         .map(|(m, (_, t))| (*m, *t))
         .collect();
     mob_times.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut spawn_for: HashMap<u32, (i64, String)> = HashMap::new();
+    let mut spawn_for: HashMap<u32, (i64, String, f64)> = HashMap::new();
     for (m, ft) in mob_times {
         // Ближайшее ещё не занятое появление не позже первого удара.
         let pick = spawn_times
@@ -5902,9 +5898,9 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
                     .partial_cmp(&b.1 .2)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-        if let Some((i, (off, name, _))) = pick {
+        if let Some((i, (off, name, t))) = pick {
             spawn_used[i] = true;
-            spawn_for.insert(m, (*off, name.clone()));
+            spawn_for.insert(m, (*off, name.clone(), *t));
         }
     }
     // Конец предыдущего дракона: его бой не должен попасть в «25 с до».
@@ -6159,19 +6155,25 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             });
 
         let spawn = spawn_for.get(mob).cloned();
-        let next_spawn = spawns
+        let next_spawn = spawn_times
             .iter()
-            .find(|(off, _)| *off > first_off)
-            .map(|(off, _)| *off)
-            .unwrap_or(i64::MAX);
+            .filter(|(_, _, t)| *t > first)
+            .map(|(_, _, t)| *t)
+            .fold(f64::INFINITY, f64::min);
         let win = wins
             .iter()
-            .find(|(off, _)| *off > first_off && *off < next_spawn)
-            .cloned();
+            .filter_map(|(off, side, time)| {
+                let t = (*time)?;
+                (t > first && t < next_spawn).then(|| (*off, side.clone(), t))
+            })
+            .min_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
 
         let name = spawn
             .as_ref()
-            .map(|(_, n)| n.clone())
+            .map(|(_, n, _)| n.clone())
             .unwrap_or_else(|| format!("0x{mob:08x}"));
 
         let mut skill_agg: BTreeMap<u32, (usize, u64)> = BTreeMap::new();
@@ -6220,11 +6222,11 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
         };
         let spawn_ts = spawn
             .as_ref()
-            .and_then(|(off, _)| stamp_at(*off))
+            .map(|(_, _, time)| *time)
             .filter(|t| *t <= first + 5.0 && *t >= first - 3600.0);
         let win_ts = win
             .as_ref()
-            .and_then(|(off, _)| stamp_at(*off))
+            .map(|(_, _, time)| *time)
             .filter(|t| *t >= last_hit - 5.0 && *t <= last_hit + 3600.0);
         let spawn_time = spawn_ts.map(msk_time);
         let win_time = win_ts.map(msk_time);
@@ -6272,7 +6274,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             end_ts: last_hit,
             spawn_ts,
             win_ts,
-            side: win.map(|(_, s)| s),
+            side: win.map(|(_, side, _)| side),
             duration: (last_hit - first).max(0.0),
             total,
             pos: pos_hits.len(),
@@ -6531,25 +6533,6 @@ fn coverage_for(db: &Db, sid: i64, ev: &GvgEvent, locs: &[Loc]) -> Option<GvgCov
         chat: chat.len(),
         players: all.len(),
     })
-}
-
-/// Время по смещению: линейная интерполяция между соседними ударами.
-fn time_at_offset(pairs: &[(i64, f64)], off: i64) -> Option<f64> {
-    if pairs.is_empty() {
-        return None;
-    }
-    let idx = pairs.partition_point(|(o, _)| *o <= off);
-    match (
-        idx.checked_sub(1).and_then(|i| pairs.get(i)),
-        pairs.get(idx),
-    ) {
-        (Some((o0, t0)), Some((o1, t1))) if *o1 > *o0 => Some(
-            t0 + (t1 - t0) * (off - o0) as f64 / (o1 - o0) as f64,
-        ),
-        (Some((_, t0)), _) => Some(*t0),
-        (None, Some((_, t1))) => Some(*t1),
-        _ => None,
-    }
 }
 
 /// ГВГ по всем записям базы: объединяем события каждого разбора.
@@ -12924,7 +12907,10 @@ mod tests {
         .unwrap();
         c.execute(
             "INSERT INTO chat_messages(session_id,ts,text,packet_offset) VALUES
-             (1,'06.12.2026 20:17:10','Древний дракон появился в своем логове',10)",
+             (1,'06.12.2026 20:17:10','Древний дракон появился в своем логове',10),
+             (1,'06.12.2026 20:17:12.500','Древний дракон появился в своем логове',5),
+             (1,'06.12.2026 20:17:40','Атакующие победили дракона - их машины наносят больше урона!',7),
+             (1,'06.12.2026 20:17:42','Атакующие победили дракона - их машины наносят больше урона!',12)",
             [],
         )
         .unwrap();
@@ -12970,6 +12956,15 @@ mod tests {
         let r = build(&db, "/rec").unwrap();
         let d = &r.events[0].dragons[0];
         assert_eq!(d.name, "Древний дракон");
+        // Дубликаты системных сообщений из разных потоков: берём точное
+        // время чата и самое раннее появление/победу.
+        assert_eq!(d.spawn.as_deref(), Some("20:17:10"));
+        assert_eq!(d.win.as_deref(), Some("20:17:40"));
+        assert_eq!(d.side.as_deref(), Some("атакующие"));
+        assert_eq!(
+            d.spawn_ts,
+            Some(parse_msk_stamp("06.12.2026 20:17:10").unwrap())
+        );
         // Умер за 20 с до первого удара рядом с драконом.
         let near = d.casualties.iter().find(|x| x.id == 40).unwrap();
         assert_eq!(near.t, Some(-20.0));
@@ -13041,7 +13036,7 @@ mod tests {
         assert!(p20.skills.contains("Смертельная связь×1"), "{}", p20.skills);
         assert!(p20.first_hit_ts.is_some());
         assert!(!p20.first_hit_text.is_empty());
-        assert!(p20.first_hit_spawn.is_some());
+        assert_eq!(p20.first_hit_spawn, Some(10.0));
         // Известный массовый навык из списка по врагу.
         assert!(d
             .mass
