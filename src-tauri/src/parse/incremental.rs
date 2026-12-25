@@ -402,6 +402,7 @@ pub(super) fn run(
     super::clear_old_tables(&tables_dir);
     let mut fresh_tables = tables::extract(s2c_packets, s2c);
     fresh_tables.extend(super::containers::tables(s2c, s2c_packets));
+    let owner_names = super::owner_nicknames(&fresh_tables);
     fresh_tables.sort_by(|a, b| a.name.cmp(b.name));
     for table in &mut fresh_tables {
         if table.is_empty() {
@@ -462,9 +463,10 @@ pub(super) fn run(
 
     // Эти извлекатели сканируют весь буфер маркеров, а не список пакетов:
     // дешевле честно пересобрать их целиком, чем ловить повторы на стыке.
+    let full_casts = super::casts::extract(s2c, s2c_packets);
     write_casts(
         &session_dir.join("skill_casts.csv"),
-        &super::casts::extract(s2c, s2c_packets),
+        &full_casts,
         &owners_hash,
     )?;
     write_structures(
@@ -495,6 +497,30 @@ pub(super) fn run(
     // Позиции зависят от предыстории прореживания: пересобираем целиком.
     let position_points = positions::extract(s2c, s2c_packets);
     write_positions(&session_dir.join("positions.csv"), &position_points)?;
+
+    // Таблица питомцев строится по полному потоку: владелец мог быть виден
+    // в старых пакетах, а навык — в новых.
+    let spawn_records = spawns::extract(s2c, s2c_packets);
+    let pet_damage = damage::extract_all(s2c, s2c_packets);
+    let pet_heals = heals::extract(s2c, s2c_packets);
+    let pet_effects = effects::extract(s2c, s2c_packets);
+    let pets = super::build_pets_table(
+        &spawn_records,
+        &pet_damage,
+        &pet_heals,
+        &full_casts,
+        &pet_effects,
+        &owner_names,
+    );
+    let pets_csv = tables_dir.join("питомцы.csv");
+    let pets_prov = tables_dir.join("питомцы.provenance.jsonl");
+    if pets.is_empty() {
+        let _ = std::fs::remove_file(&pets_csv);
+        let _ = std::fs::remove_file(&pets_prov);
+    } else {
+        pets.write_csv(&pets_csv)?;
+        pets.write_provenance(&pets_prov)?;
+    }
 
     let report = build_report(session_dir, s2c_scan, s2c_packets, c2s_scan, c2s_packets);
     write_coverage(&session_dir.join("покрытие.csv"), &report.s2c, &report.c2s)?;

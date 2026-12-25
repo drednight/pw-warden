@@ -9478,7 +9478,7 @@ impl ClockEvidence {
     where
         I: IntoIterator<Item = ((usize, i64), f64, (u32, u32, u32, u64))>,
     {
-        let mut by_key: HashMap<(u32, u32, u32, u64), Vec<((usize, i64), f64)>> = HashMap::new();
+        let mut by_key: BTreeMap<(u32, u32, u32, u64), Vec<((usize, i64), f64)>> = BTreeMap::new();
         for (obs, t, key) in items {
             *self.counts.entry(obs).or_default() += 1;
             by_key.entry(key).or_default().push((obs, t));

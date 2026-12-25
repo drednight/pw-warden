@@ -3443,6 +3443,108 @@ fn concat_tables(items: Vec<TableData>) -> TableData {
     TableData { header, rows }
 }
 
+/// Слить таблицы `питомцы.csv` из разных потоков по WID: владелец/вид/кличка
+/// берутся из первой непустой ячейки, навыки объединяются.
+fn merge_pets_tables(items: Vec<TableData>) -> TableData {
+    #[derive(Default)]
+    struct Acc {
+        wid: String,
+        owner: String,
+        owner_nick: String,
+        kind: String,
+        template: String,
+        pet_name: String,
+        skills: BTreeSet<String>,
+        first: String,
+        last: String,
+    }
+    let mut header: Vec<String> = Vec::new();
+    let mut rows: BTreeMap<String, Acc> = BTreeMap::new();
+    for t in items {
+        if header.is_empty() {
+            header = t.header.clone();
+        }
+        let idx = |name: &str| header.iter().position(|h| h == name);
+        let (Some(wi), Some(oi), Some(ni), Some(ki), Some(ti), Some(pi), Some(si), Some(fi), Some(li)) = (
+            idx("WID"),
+            idx("Владелец"),
+            idx("Владелец ник"),
+            idx("Вид"),
+            idx("Шаблон"),
+            idx("Кличка"),
+            idx("Навыки"),
+            idx("Первое появление"),
+            idx("Последнее"),
+        ) else {
+            return concat_tables(vec![t]);
+        };
+        for r in t.rows {
+            let get = |i: usize| r.get(i).cloned().unwrap_or_default();
+            let wid = get(wi).trim().to_string();
+            if wid.is_empty() {
+                continue;
+            }
+            let e = rows.entry(wid.clone()).or_default();
+            e.wid = wid;
+            let assign = |dst: &mut String, src: String| {
+                if dst.is_empty() && !src.is_empty() {
+                    *dst = src;
+                }
+            };
+            assign(&mut e.owner, get(oi));
+            assign(&mut e.owner_nick, get(ni));
+            assign(&mut e.kind, get(ki));
+            assign(&mut e.template, get(ti));
+            assign(&mut e.pet_name, get(pi));
+            for s in get(si).split(';') {
+                let s = s.trim();
+                if !s.is_empty() {
+                    e.skills.insert(s.to_string());
+                }
+            }
+            let first = get(fi);
+            if !first.is_empty() && (e.first.is_empty() || first < e.first) {
+                e.first = first;
+            }
+            let last = get(li);
+            if last > e.last {
+                e.last = last;
+            }
+        }
+    }
+    if header.is_empty() {
+        return TableData {
+            header,
+            rows: Vec::new(),
+        };
+    }
+    let idx = |name: &str| header.iter().position(|h| h == name);
+    let mut out_rows = Vec::new();
+    for a in rows.into_values() {
+        let mut row = vec![String::new(); header.len()];
+        for (name, value) in [
+            ("WID", a.wid),
+            ("Владелец", a.owner),
+            ("Владелец ник", a.owner_nick),
+            ("Вид", a.kind),
+            ("Шаблон", a.template),
+            ("Кличка", a.pet_name),
+            ("Навыки", a.skills.into_iter().collect::<Vec<_>>().join("; ")),
+            ("Первое появление", a.first),
+            ("Последнее", a.last),
+        ] {
+            if let Some(i) = idx(name) {
+                row[i] = value;
+            }
+        }
+        out_rows.push(row);
+    }
+    TableData {
+        header,
+        rows: out_rows,
+    }
+}
+
 /// Слить простой событийный CSV (применения навыков/эффекты) из нескольких
 /// потоков: владельцы призывов переносятся, строки сортируются по времени,
 /// дубли из разных потоков в пределах `tol` секунд отбрасываются.
@@ -3662,7 +3764,11 @@ fn merge_parses(
         }
     }
     for (name, items) in tables {
-        let merged = concat_tables(items);
+        let merged = if name == "питомцы.csv" {
+            merge_pets_tables(items)
+        } else {
+            concat_tables(items)
+        };
         write_csv(&out_tables.join(&name), &merged.header, &merged.rows)?;
         report
             .tables

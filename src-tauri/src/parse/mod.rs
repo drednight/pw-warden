@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use frame::PacketTimes;
 
-pub const PARSER_VERSION: &str = "pw-warden-parse 1.21";
+pub const PARSER_VERSION: &str = "pw-warden-parse 1.22";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Coverage {
@@ -197,6 +197,7 @@ fn clear_old_tables(tables_dir: &Path) {
         "appearance_guilds.csv",
         "мои_характеристики.csv",
         "характеристики_цели.csv",
+        "питомцы.csv",
     ] {
         let _ = std::fs::remove_file(tables_dir.join(name));
         let _ = std::fs::remove_file(tables_dir.join(name.replace(".csv", ".provenance.jsonl")));
@@ -390,6 +391,296 @@ fn write_effects(
         text.push('\n');
     }
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn skill_names_for_pets() -> &'static HashMap<u32, String> {
+    static CACHE: std::sync::OnceLock<HashMap<u32, String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = HashMap::new();
+        let path = crate::paths::db_path();
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT id,name FROM skill_names") else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (id, name) in rows.flatten() {
+                if id >= 0 && !name.trim().is_empty() {
+                    out.insert(id as u32, name);
+                }
+            }
+        }
+        out
+    })
+}
+
+fn skill_label(skill: u32) -> String {
+    if skill == 0 {
+        return "Автоатака".to_string();
+    }
+    skill_names_for_pets()
+        .get(&skill)
+        .cloned()
+        .unwrap_or_else(|| format!("Навык {skill}"))
+}
+
+fn character_nicknames_db() -> &'static HashMap<u32, String> {
+    static CACHE: std::sync::OnceLock<HashMap<u32, String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = HashMap::new();
+        let path = crate::paths::db_path();
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT id,nickname FROM characters WHERE nickname<>''")
+        else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (id, nick) in rows.flatten() {
+                if id >= 0 && !nick.trim().is_empty() {
+                    out.insert(id as u32, nick);
+                }
+            }
+        }
+        out
+    })
+}
+
+fn pet_kind_catalog() -> &'static HashMap<u32, String> {
+    static CACHE: std::sync::OnceLock<HashMap<u32, String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = HashMap::new();
+        let path = crate::paths::references_dir().join("elements_id_имена.csv");
+        if let Ok((h, rows)) = crate::read_csv(&path) {
+            let section = h.iter().position(|x| x == "секция");
+            let id_col = h.iter().position(|x| x == "id");
+            let name_col = h.iter().position(|x| x == "имя");
+            if let (Some(sec), Some(idc), Some(nc)) = (section, id_col, name_col) {
+                for r in rows {
+                    if r.get(sec).map(String::as_str) != Some("95") {
+                        continue;
+                    }
+                    let Some(id) = r.get(idc).and_then(|x| x.trim().parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    let Some(name) = r.get(nc).map(|x| x.trim()) else {
+                        continue;
+                    };
+                    if !name.is_empty() {
+                        out.entry(id).or_insert_with(|| name.to_string());
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn pet_kind(template: u32, template2: u32) -> String {
+    let cat = pet_kind_catalog();
+    for id in [template, template2] {
+        if id == 0 {
+            continue;
+        }
+        if let Some(name) = cat.get(&id) {
+            return name.clone();
+        }
+    }
+    if template != 0 {
+        format!("Шаблон {template}")
+    } else if template2 != 0 {
+        format!("Шаблон {template2}")
+    } else {
+        String::new()
+    }
+}
+
+fn owner_nicknames(tables: &[tables::Table]) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    for t in tables {
+        let id_col = t
+            .header
+            .iter()
+            .position(|h| *h == "id" || *h == "ID");
+        let nick_col = t
+            .header
+            .iter()
+            .position(|h| *h == "Никнейм" || *h == "Игрок" || *h == "Ник");
+        let (Some(ic), Some(nc)) = (id_col, nick_col) else {
+            continue;
+        };
+        for row in &t.rows {
+            let Some(id) = row
+                .cells
+                .get(ic)
+                .and_then(|c| c.text.trim().parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Some(nick) = row.cells.get(nc).map(|c| c.text.trim()) else {
+                continue;
+            };
+            if !nick.is_empty() {
+                out.entry(id).or_insert_with(|| nick.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct PetAcc {
+    owner: u32,
+    template: u32,
+    template2: u32,
+    name: String,
+    first: Option<f64>,
+    last: Option<f64>,
+    skills: BTreeMap<u32, usize>,
+}
+
+impl PetAcc {
+    fn see(&mut self, t: Option<f64>) {
+        let Some(t) = t else { return };
+        if self.first.map_or(true, |x| t < x) {
+            self.first = Some(t);
+        }
+        if self.last.map_or(true, |x| t > x) {
+            self.last = Some(t);
+        }
+    }
+    fn skill(&mut self, skill: u32, t: Option<f64>) {
+        *self.skills.entry(skill).or_default() += 1;
+        self.see(t);
+    }
+}
+
+/// Таблица `питомцы`: кто владелец, вид/кличка существа и его навыки.
+///
+/// В объединённой записи одинаковый питомец виден нескольким потокам; строки
+/// сводятся по WID, поэтому дубликаты не появляются.
+fn build_pets_table(
+    spawn_records: &[spawns::Spawn],
+    damage_hits: &[damage::Hit],
+    heal_events: &[heals::HealEvent],
+    cast_events: &[casts::SkillCast],
+    effect_events: &[effects::SkillEffect],
+    owner_names: &HashMap<u32, String>,
+) -> tables::Table {
+    let mut pets: BTreeMap<u32, PetAcc> = BTreeMap::new();
+    for s in spawn_records {
+        let wid = s.wid & 0x7FFF_FFFF;
+        if wid == 0 || s.owner == 0 || wid == s.owner {
+            continue;
+        }
+        let e = pets.entry(wid).or_default();
+        if e.owner == 0 {
+            e.owner = s.owner;
+        }
+        if e.template == 0 && s.template != 0 {
+            e.template = s.template;
+        }
+        if e.template2 == 0 && s.template2 != 0 {
+            e.template2 = s.template2;
+        }
+        if !s.name.is_empty() {
+            e.name = s.name.clone();
+        }
+        e.see(s.time);
+    }
+    for h in damage_hits {
+        let Some(att) = h.attacker else { continue };
+        if let Some(p) = pets.get_mut(&(att & 0x7FFF_FFFF)) {
+            p.skill(h.skill, h.time);
+        }
+    }
+    for c in cast_events {
+        if let Some(p) = pets.get_mut(&(c.caster & 0x7FFF_FFFF)) {
+            p.skill(c.skill, c.time);
+        }
+    }
+    for e in effect_events {
+        if let Some(p) = pets.get_mut(&(e.source & 0x7FFF_FFFF)) {
+            p.skill(e.skill, e.time);
+        }
+    }
+    for h in heal_events {
+        if let Some(p) = pets.get_mut(&(h.source & 0x7FFF_FFFF)) {
+            p.skill(h.skill, h.time);
+        }
+    }
+
+    let mut table = tables::Table::new(
+        "питомцы",
+        &[
+            "WID",
+            "Владелец",
+            "Владелец ник",
+            "Вид",
+            "Шаблон",
+            "Кличка",
+            "Навыки",
+            "Первое появление",
+            "Последнее",
+        ],
+    );
+    for (wid, p) in pets {
+        let mut skills: Vec<(u32, usize)> = p.skills.into_iter().collect();
+        skills.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut seen_names = BTreeSet::new();
+        let mut skill_names = Vec::new();
+        for (id, _) in skills {
+            let label = skill_label(id);
+            if seen_names.insert(label.clone()) {
+                skill_names.push(label);
+            }
+        }
+        let owner_nick = owner_names
+            .get(&p.owner)
+            .cloned()
+            .or_else(|| character_nicknames_db().get(&p.owner).cloned())
+            .unwrap_or_default();
+        let cells = [
+            wid.to_string(),
+            p.owner.to_string(),
+            owner_nick,
+            pet_kind(p.template, p.template2),
+            if p.template != 0 {
+                p.template.to_string()
+            } else {
+                p.template2.to_string()
+            },
+            p.name,
+            skill_names.join("; "),
+            p.first.map(crate::msk_datetime_ms).unwrap_or_default(),
+            p.last.map(crate::msk_datetime_ms).unwrap_or_default(),
+        ]
+        .into_iter()
+        .map(|text| tables::Cell {
+            text,
+            num: None,
+            offset: 0,
+            length: 0,
+        })
+        .collect();
+        table.rows.push(tables::Row {
+            cells,
+            packet_offset: 0,
+        });
+    }
+    table
 }
 
 fn write_deaths(path: &Path, deaths: &[deaths::Death]) -> Result<(), String> {
@@ -824,11 +1115,16 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
         ));
         damage_hits.sort_by_key(|h| h.offset);
     }
-    // Питомцы и призывы: владелец из команды 16 по WID существа без старшего бита.
-    let spawn_owners: HashMap<u32, u32> = spawns::extract(&s2c, &s2c_packets)
-        .into_iter()
-        .map(|s| (s.wid & 0x7FFF_FFFF, s.owner))
-        .collect();
+    // Питомцы и призывы: владелец из команд 16 (появление) и 11 (вход в зону
+    // видимости). Вторая команда важна для питомцев, призванных до начала
+    // записи или попавших в кадр без cmd 16.
+    let spawn_records = spawns::extract(&s2c, &s2c_packets);
+    let mut spawn_owners: HashMap<u32, u32> = HashMap::new();
+    for s in &spawn_records {
+        if s.owner != 0 {
+            spawn_owners.insert(s.wid & 0x7FFF_FFFF, s.owner);
+        }
+    }
     for h in &mut damage_hits {
         if let Some(attacker) = h.attacker {
             if let Some(&owner) = spawn_owners.get(&attacker) {
@@ -864,6 +1160,27 @@ pub fn process(session_dir: &Path, times: &PacketTimes) -> Result<ParseReport, S
     let structure_targets = structures::extract_targets(&s2c, &s2c_packets);
     let machine_binds = structures::extract_machine_binds(&s2c, &s2c_packets);
     let machine_controls = structures::extract_controls(&s2c, &s2c_packets);
+    let mut owner_names = owner_nicknames(&tables);
+    for c in &chat_lines {
+        if let Some(id) = c.author_id {
+            if !c.author.trim().is_empty() {
+                owner_names
+                    .entry(id)
+                    .or_insert_with(|| c.author.trim().to_string());
+            }
+        }
+    }
+    let pets_table = build_pets_table(
+        &spawn_records,
+        &damage_hits,
+        &heal_events,
+        &cast_events,
+        &effect_events,
+        &owner_names,
+    );
+    if !pets_table.is_empty() {
+        tables.push(pets_table);
+    }
 
     let tables_dir = session_dir.join("таблицы");
     std::fs::create_dir_all(&tables_dir).map_err(|e| e.to_string())?;
@@ -978,6 +1295,70 @@ pub fn known_types() -> BTreeSet<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pets_table_records_owner_kind_name_and_skills() {
+        let wid = 0x27f00364u32;
+        let owner = 2071398112u32;
+        let spawn = spawns::Spawn {
+            time: Some(100.0),
+            wid: 0xa7f00364,
+            template: 37899,
+            template2: 64323,
+            owner,
+            name: "I'mNIT".into(),
+        };
+        let hit = damage::Hit {
+            offset: 1,
+            time: Some(101.5),
+            attacker: Some(wid),
+            target: 10,
+            packet_target: 10,
+            skill: 2079,
+            damage: 1234,
+            flag: 0,
+            extra: 0,
+            variant: 1,
+            direction: 2,
+            packet: 34,
+            owner: None,
+        };
+        let cast = casts::SkillCast {
+            offset: 2,
+            time: Some(99.5),
+            caster: 0xa7f00364,
+            target: 0xa7f00364,
+            skill: 1561,
+        };
+        let names = HashMap::from([(owner, "Нaглocть".to_string())]);
+        let table = build_pets_table(
+            &[spawn],
+            &[hit],
+            &[],
+            &[cast],
+            &[],
+            &names,
+        );
+        assert_eq!(table.name, "питомцы");
+        assert_eq!(table.rows.len(), 1);
+        let cells: Vec<&str> = table.rows[0].cells.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(cells[0], wid.to_string());
+        assert_eq!(cells[1], owner.to_string());
+        assert_eq!(cells[2], "Нaглocть");
+        assert!(cells[3] == "Великий Баобао" || cells[3] == "Шаблон 37899", "{}", cells[3]);
+        assert_eq!(cells[4], "37899");
+        assert_eq!(cells[5], "I'mNIT");
+        assert!(
+            cells[6].contains("Бог в латах") || cells[6].contains("2079"),
+            "{}",
+            cells[6]
+        );
+        assert!(
+            cells[6].contains("Мощная сила духа") || cells[6].contains("1561"),
+            "{}",
+            cells[6]
+        );
+    }
 
     #[test]
     fn damage_csv_writes_owner() {
