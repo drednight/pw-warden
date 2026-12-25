@@ -598,10 +598,11 @@ function renderDragons(ctx: ChronicleDrillContext): string {
     const sign = t < 0 ? "-" : "+";
     return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
   };
-  const firstHitText = (p: { first_hit_text?: string; first_hit_spawn?: number | null }): string => {
-    const txt = p.first_hit_text || "—";
+  const firstHitText = (p: { first_hit_spawn?: number | null }): string => {
     const fromSpawn = p.first_hit_spawn;
-    return fromSpawn == null ? txt : `${txt} (+${fromSpawn.toFixed(3)} с)`;
+    if (fromSpawn == null) return "—";
+    const sign = fromSpawn < 0 ? "-" : "+";
+    return `${sign}${Math.abs(fromSpawn).toFixed(3)} с`;
   };
   const linkSourcesText = (sources?: { id: number; nick: string; hits: number; transferred: number }[]): string =>
     (sources ?? [])
@@ -881,7 +882,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
             { label: "С уроном", num: true },
             { label: "Нулевых", num: true },
             { label: "Потолок", num: true },
-            { label: "Первый удар (от спавна)" },
+            { label: "Первый удар от спавна" },
             { label: "Навыки" },
           ],
           playerRowsOf(d),

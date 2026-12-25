@@ -667,8 +667,9 @@ describe("Дракон подробно: без скрытий, чекбоксо
     expect(all).toContain("--c:#ff7a70");
     expect(all).toContain("Богов (Покров света)");
     expect(all).toContain("использовано богов (Покров света): 3");
-    expect(all).toContain("Первый удар (от спавна)");
-    expect(all).toContain("20:00:01.626 (+1.626 с)");
+    expect(all).toContain("Первый удар от спавна");
+    expect(all).toContain("+1.626 с");
+    expect(all).not.toContain("20:00:01.626");
     expect(all).toContain("Смертельная связь");
     expect(all).toContain("Упавший×2 (654)");
     // Печатный HTML не разрывает заголовок таблицы от самой таблицы.

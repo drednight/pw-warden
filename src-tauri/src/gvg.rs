@@ -8160,7 +8160,7 @@ fn export_report(
         for d in &ev.dragons {
         let head = vec![
             "№", "Игрок", "ID", "Класс", "Клан", "Записей урона", "Попадание", "Нулевых",
-            "Урон", "Доля", "×100 000", "Первый удар", "От появления, с", "Навыки",
+            "Урон", "Доля", "×100 000", "Первый удар от спавна, с", "Навыки",
         ]
         .into_iter()
         .map(String::from)
@@ -8181,8 +8181,7 @@ fn export_report(
                     p.damage.to_string(),
                     format!("{:.1}%", p.share),
                     p.caps.to_string(),
-                    p.first_hit_text.clone(),
-                    p.first_hit_spawn.map(|v| format!("{v:.3}")).unwrap_or_default(),
+                    p.first_hit_spawn.map(|v| format!("{v:+.3}")).unwrap_or_default(),
                     p.skills.clone(),
                 ]
             })
