@@ -598,6 +598,15 @@ function renderDragons(ctx: ChronicleDrillContext): string {
     const sign = t < 0 ? "-" : "+";
     return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
   };
+  const firstHitText = (p: { first_hit_text?: string; first_hit_spawn?: number | null }): string => {
+    const txt = p.first_hit_text || "—";
+    const fromSpawn = p.first_hit_spawn;
+    return fromSpawn == null ? txt : `${txt} (+${fromSpawn.toFixed(3)} с)`;
+  };
+  const linkSourcesText = (sources?: { id: number; nick: string; hits: number; transferred: number }[]): string =>
+    (sources ?? [])
+      .map((s) => `${s.nick || `#${s.id}`}×${s.hits}${s.transferred ? ` (${exactNum(s.transferred)})` : ""}`)
+      .join("; ") || "—";
   const mainRows = raw.map((d) => [
     esc(d.title || `Дракон ${d.n}`),
     esc(d.name),
@@ -626,6 +635,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
       esc(exactNum(p.pos)),
       esc(exactNum(p.zero)),
       esc(exactNum(p.caps)),
+      esc(firstHitText(p)),
       `<span class="chr-skills-cell">${esc(p.skills || "—")}</span>`,
     ]);
   const detailSectionsFor = (d: (typeof raw)[number]): string[] => {
@@ -713,13 +723,13 @@ function renderDragons(ctx: ChronicleDrillContext): string {
         `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
         esc(exactNum(x.link_received ?? 0)),
         esc(exactNum(x.link_damage ?? 0)),
-        esc(exactNum(x.targets)),
-        esc(x.on_dragon ? "да" : "нет"),
+        esc(exactNum(x.link_hits ?? 0)),
+        esc(linkSourcesText(x.link_sources)),
       ]);
       out.push(
         block(
           `Смертельная связь · ${title}`,
-          "self-бафф Убийцы: получено — урон по убийце за время связи, перенесено — доп. удары по дракону",
+          "получено — урон по убийце за время связи; перенесено — доп. удары по дракону; ударов — сколько перенесено; от кого — источники входящего урона",
           links.length,
           tbl(
             [
@@ -729,8 +739,8 @@ function renderDragons(ctx: ChronicleDrillContext): string {
               { label: "Навык" },
               { label: "Получено", num: true },
               { label: "Перенесено", num: true },
-              { label: "Целей", num: true },
-              { label: "По дракону" },
+              { label: "Ударов", num: true },
+              { label: "От кого" },
             ],
             rows,
             "Нет строк.",
@@ -871,6 +881,7 @@ function renderDragons(ctx: ChronicleDrillContext): string {
             { label: "С уроном", num: true },
             { label: "Нулевых", num: true },
             { label: "Потолок", num: true },
+            { label: "Первый удар (от спавна)" },
             { label: "Навыки" },
           ],
           playerRowsOf(d),

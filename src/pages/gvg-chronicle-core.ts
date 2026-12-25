@@ -565,6 +565,15 @@ export interface ChronicleLink {
   transferred: number;
   /** Число перенесённых ударов. */
   hits: number;
+  /** Источники входящего урона, который был перенесён. */
+  sources: {
+    id: number;
+    nick: string;
+    class: string;
+    hits: number;
+    transferred: number;
+    received: number;
+  }[];
 }
 
 /** Применения «Смертельной связи» Убийцами по драконам. */
@@ -585,6 +594,7 @@ export function chronicleLinks(data: ChronicleData): ChronicleLink[] {
           received: m.link_received ?? 0,
           transferred: m.link_damage ?? 0,
           hits: m.link_hits ?? 0,
+          sources: m.link_sources ?? [],
         });
       }
     }

@@ -671,6 +671,21 @@ export interface GvgPlayer {
   share: number;
   caps: number;
   skills: string;
+  /** Первый положительный удар по дракону (Unix-время). */
+  first_hit_ts?: number | null;
+  /** Первый удар по дракону по МСК: ЧЧ:ММ:СС.ммм. */
+  first_hit_text?: string;
+  /** Через сколько секунд после появления дракона нанесён первый удар. */
+  first_hit_spawn?: number | null;
+}
+
+export interface GvgLinkSource {
+  id: number;
+  nick: string;
+  class: string;
+  hits: number;
+  transferred: number;
+  received: number;
 }
 
 export interface GvgSkill {
@@ -755,6 +770,8 @@ export interface GvgDragonMass {
   link_damage?: number;
   /** Число перенесённых ударов по дракону. */
   link_hits?: number;
+  /** Источники входящего урона, который был перенесён на дракона. */
+  link_sources?: GvgLinkSource[];
 }
 
 export interface GvgDragon {

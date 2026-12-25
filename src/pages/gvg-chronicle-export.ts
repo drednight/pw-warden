@@ -44,6 +44,16 @@ function relativeDragonTime(t?: number | null): string {
   return `${sign}${Math.abs(t).toFixed(3).padStart(6, "0")}`;
 }
 
+function linkSourcesText(
+  sources?: { id: number; nick: string; hits: number; transferred: number }[],
+): string {
+  return (
+    (sources ?? [])
+      .map((s) => `${s.nick || `#${s.id}`}×${s.hits}${s.transferred ? ` (${exactNum(s.transferred)})` : ""}`)
+      .join("; ") || "—"
+  );
+}
+
 export function buildChronicleMarkdown(data: ChronicleData): string {
   const kpi = chronicleKpis(data);
   const clans = chronicleClans(data);
@@ -128,7 +138,7 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
     out.push("");
     out.push(
       mdTable(
-        ["Дракон", "Убийца", "Класс · клан", "Навык", "Получено", "Перенесено", "Секунда"],
+        ["Дракон", "Убийца", "Класс · клан", "Навык", "Получено", "Перенесено", "Ударов", "От кого", "Секунда"],
         links.map((x) => [
           x.dragon,
           x.nick,
@@ -136,6 +146,8 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
           x.skill,
           exactNum(x.received),
           exactNum(x.transferred),
+          x.hits,
+          linkSourcesText(x.sources),
           x.at.toFixed(1),
         ]),
       ),
@@ -208,7 +220,7 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
         out.push("");
         out.push(
           mdTable(
-            ["Секунда", "Убийца", "Класс · клан", "Навык", "Получено", "Перенесено", "Целей", "По дракону"],
+            ["Секунда", "Убийца", "Класс · клан", "Навык", "Получено", "Перенесено", "Ударов", "От кого"],
             links.map((x) => [
               relativeDragonTime(x.at),
               x.nick || `#${x.id}`,
@@ -216,8 +228,8 @@ export function buildChronicleMarkdown(data: ChronicleData): string {
               x.skill_name || `#${x.skill}`,
               exactNum(x.link_received ?? 0),
               exactNum(x.link_damage ?? 0),
-              x.targets,
-              x.on_dragon ? "да" : "нет",
+              x.link_hits ?? 0,
+              linkSourcesText(x.link_sources),
             ]),
           ),
         );
@@ -402,6 +414,11 @@ export const PRINT_CSS = `
   .kpi .v { font-size: 20px; font-weight: 800; color: #fff; margin-top: 2px; }
   .kpi .s { font-size: 9px; color: #6f82a2; margin-top: 1px; }
   .section { margin: 0 0 14px; break-inside: avoid; }
+  .chr-drill-section { break-inside: avoid; page-break-inside: avoid; }
+  .chr-table-title { break-after: avoid; page-break-after: avoid; break-inside: avoid; }
+  .chr-table-block { break-before: avoid; page-break-before: avoid; }
+  .dragon-detail h4 { break-after: avoid; page-break-after: avoid; }
+  thead { display: table-header-group; }
   .section h2 { font-size: 13px; color: #fff; margin: 0 0 7px; padding-left: 9px; border-left: 3px solid #6ee7d0; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .card { background: #0c172c; border: 1px solid #26395d; border-radius: 11px; padding: 10px 12px; break-inside: avoid; }
@@ -683,8 +700,8 @@ export function buildChroniclePrintHtml(
           `${skillIconHtml(x.skill)}${esc(x.skill_name || `#${x.skill}`)}`,
           esc(exactNum(x.link_received ?? 0)),
           esc(exactNum(x.link_damage ?? 0)),
-          esc(exactNum(x.targets)),
-          esc(x.on_dragon ? "да" : "нет"),
+          esc(exactNum(x.link_hits ?? 0)),
+          esc(linkSourcesText(x.link_sources)),
         ]);
         chunks.push(
           `<h4>Смертельная связь</h4>${detailTable(
@@ -695,8 +712,8 @@ export function buildChroniclePrintHtml(
               { label: "Навык" },
               { label: "Получено", num: true },
               { label: "Перенесено", num: true },
-              { label: "Целей", num: true },
-              { label: "По дракону" },
+              { label: "Ударов", num: true },
+              { label: "От кого" },
             ],
             rows,
             "Нет строк.",
@@ -773,12 +790,12 @@ export function buildChroniclePrintHtml(
     const rows = links
       .map(
         (x) =>
-          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${skillIconHtml(x.skillId)}${esc(x.skill)}</td><td class="num">${esc(exactNum(x.received))}</td><td class="num">${esc(exactNum(x.transferred))}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
+          `<tr><td>${esc(x.dragon)}</td><td>${esc(x.nick)}</td><td>${esc([x.class, x.clan].filter(Boolean).join(" · ") || "—")}</td><td>${skillIconHtml(x.skillId)}${esc(x.skill)}</td><td class="num">${esc(exactNum(x.received))}</td><td class="num">${esc(exactNum(x.transferred))}</td><td class="num">${x.hits}</td><td>${esc(linkSourcesText(x.sources))}</td><td class="num">${x.at.toFixed(1)}</td></tr>`,
       )
       .join("");
     blocks.push(`<div class="section"><h2>Смертельная связь · по драконам</h2><div class="card" style="padding:0;overflow:hidden">
-      <table><thead><tr><th>Дракон</th><th>Убийца</th><th>Класс · клан</th><th>Навык</th><th class="num">Получено</th><th class="num">Перенесено</th><th class="num">Секунда</th></tr></thead>
-      <tbody>${rows || `<tr><td colspan="7">Связь не применялась.</td></tr>`}</tbody></table>
+      <table><thead><tr><th>Дракон</th><th>Убийца</th><th>Класс · клан</th><th>Навык</th><th class="num">Получено</th><th class="num">Перенесено</th><th class="num">Ударов</th><th>От кого</th><th class="num">Секунда</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="9">Связь не применялась.</td></tr>`}</tbody></table>
     </div></div>`);
   }
   if (on("dragon_details")) {
@@ -850,7 +867,7 @@ export function buildTablePrintHtml(title: string, sub: string, body: string, fo
   const cleanBody = body.replace(/<div class="chr-table-tools">[\s\S]*?<\/div>/g, "");
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
 <style>${PRINT_CSS}${skillIconCss(skillAtlasUrl)}
-  .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; }
+  .chr-table-title { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; break-after: avoid; page-break-after: avoid; break-inside: avoid; }
   .chr-table-title b { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #cfe0f8; }
   .chr-table-title span { font-size: 10px; color: #7f92b2; }
   .chr-empty-mini { color: #7f92b2; font-size: 10px; }

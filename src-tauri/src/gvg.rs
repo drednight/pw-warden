@@ -55,6 +55,25 @@ pub struct GvgPlayer {
     pub share: f64,
     pub caps: usize,
     pub skills: String,
+    /// Первый положительный удар по дракону (Unix-время).
+    pub first_hit_ts: Option<f64>,
+    /// Первый удар по дракону по МСК: ЧЧ:ММ:СС.ммм.
+    pub first_hit_text: String,
+    /// Через сколько секунд после появления дракона нанесён первый удар.
+    pub first_hit_spawn: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GvgLinkSource {
+    pub id: u32,
+    pub nick: String,
+    pub class: String,
+    /// Сколько перенесённых ударов дал этот источник.
+    pub hits: usize,
+    /// Сколько урона перенесено на дракона от этого источника.
+    pub transferred: u64,
+    /// Сколько входящего урона от него получил убийца по этим ударам.
+    pub received: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -154,6 +173,8 @@ pub struct GvgDragonMass {
     pub link_damage: u64,
     /// Число перенесённых ударов по дракону.
     pub link_hits: usize,
+    /// От кого пришёл урон, перенесённый на дракона.
+    pub link_sources: Vec<GvgLinkSource>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3309,6 +3330,13 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
                 e.zero = e.zero.max(p.zero);
                 e.caps = e.caps.max(p.caps);
                 e.recs = e.recs.max(p.recs);
+                if let Some(fts) = p.first_hit_ts {
+                    if e.first_hit_ts.map_or(true, |cur| fts < cur) {
+                        e.first_hit_ts = Some(fts);
+                        e.first_hit_text = p.first_hit_text.clone();
+                        e.first_hit_spawn = p.first_hit_spawn;
+                    }
+                }
                 if e.nick.is_empty() {
                     e.nick = p.nick.clone();
                 }
@@ -3490,6 +3518,35 @@ fn merge_dragon(dst: &mut GvgDragon, src: &GvgDragon) {
                 e.link_received = e.link_received.max(m.link_received);
                 e.link_damage = e.link_damage.max(m.link_damage);
                 e.link_hits = e.link_hits.max(m.link_hits);
+                if !m.link_sources.is_empty() {
+                    let mut by_id: BTreeMap<u32, GvgLinkSource> = e
+                        .link_sources
+                        .iter()
+                        .cloned()
+                        .map(|s| (s.id, s))
+                        .collect();
+                    for s in &m.link_sources {
+                        by_id
+                            .entry(s.id)
+                            .and_modify(|old| {
+                                old.nick = if old.nick.is_empty() {
+                                    s.nick.clone()
+                                } else {
+                                    old.nick.clone()
+                                };
+                                old.class = if old.class.is_empty() {
+                                    s.class.clone()
+                                } else {
+                                    old.class.clone()
+                                };
+                                old.hits = old.hits.max(s.hits);
+                                old.transferred = old.transferred.max(s.transferred);
+                                old.received = old.received.max(s.received);
+                            })
+                            .or_insert_with(|| s.clone());
+                    }
+                    e.link_sources = by_id.into_values().collect();
+                }
                 e.at = e.at.min(m.at);
                 if e.source != m.source {
                     e.source = if e.source == "связь" || m.source == "связь" {
@@ -4042,6 +4099,13 @@ fn msk_date(ts: f64) -> String {
 fn msk_time(ts: f64) -> String {
     let (_, _, _, h, mi, s) = msk_parts(ts);
     format!("{h:02}:{mi:02}:{s:02}")
+}
+
+/// Время МСК с миллисекундами: ЧЧ:ММ:СС.ммм.
+fn msk_time_ms(ts: f64) -> String {
+    let (_, _, _, h, mi, s) = msk_parts(ts);
+    let ms = ((ts - ts.floor()) * 1000.0).round() as u32 % 1000;
+    format!("{h:02}:{mi:02}:{s:02}.{ms:03}")
 }
 
 /// Разобрать `ДД.ММ.ГГГГ ЧЧ:ММ:СС[.ммм]` (время МСК) обратно в Unix-секунды.
@@ -5536,7 +5600,7 @@ fn dragon_extras(
         // действия эффекта и сколько из него перенеслось на дракона.
         // Перенесённые удары приходят обычной автоатакой (skill=0) с
         // дополнительным признаком 0x10 в хвосте пакета урона.
-        let (link_received, link_damage, link_hits) = if deadly {
+        let (link_received, link_damage, link_hits, link_sources) = if deadly {
             let mut starts: Vec<f64> = effects
                 .iter()
                 .filter(|e| e.source == src && e.target == src && e.skill == skill)
@@ -5563,32 +5627,83 @@ fn dragon_extras(
             // Урон от самой цели-дракона не переносится (и в «получено» для
             // таблицы не учитывается). В Hit атакующий уже без старшего бита.
             let target_attacker = mob & 0x7FFF_FFFF;
-            let received = session_hits
+            let incoming: Vec<&Hit> = session_hits
+                .iter()
+                .filter(|h| h.target == src && h.attacker != target_attacker && h.damage > 0)
+                .filter(|h| h.time.map(active).unwrap_or(false))
+                .collect();
+            let received: u64 = incoming.iter().map(|h| h.damage).sum();
+            let extras: Vec<&Hit> = session_hits
                 .iter()
                 .filter(|h| {
-                    h.target == src
-                        && h.attacker != target_attacker
+                    h.attacker == src
+                        && h.target == mob
+                        && h.extra == 0x10
                         && h.damage > 0
+                        && h.time.map(active).unwrap_or(false)
                 })
-                .filter(|h| h.time.map(active).unwrap_or(false))
-                .map(|h| h.damage)
-                .sum::<u64>();
-            let mut transferred = 0u64;
-            let mut hits = 0usize;
-            for h in session_hits {
-                if h.attacker == src
-                    && h.target == mob
-                    && h.extra == 0x10
-                    && h.damage > 0
-                    && h.time.map(active).unwrap_or(false)
-                {
-                    transferred += h.damage;
-                    hits += 1;
+                .collect();
+            let transferred: u64 = extras.iter().map(|h| h.damage).sum();
+            let hits = extras.len();
+            // Сопоставляем перенесённые удары с входящими по варианту и
+            // времени (перенос приходит в ту же или следующую метку, обычно
+            // 0–0.4 с). Так видно, от кого именно был перенесённый урон.
+            let mut used = vec![false; incoming.len()];
+            let mut by_src: BTreeMap<u32, (usize, u64, u64)> = BTreeMap::new();
+            for ex in &extras {
+                let mut best: Option<(f64, usize)> = None;
+                if let Some(et) = ex.time {
+                    for (i, inc) in incoming.iter().enumerate() {
+                        if used[i] || inc.variant != ex.variant {
+                            continue;
+                        }
+                        let Some(it) = inc.time else { continue };
+                        if et < it - 0.05 || et - it > 0.65 {
+                            continue;
+                        }
+                        let diff = (et - it).abs();
+                        if best.map_or(true, |(b, _)| diff < b) {
+                            best = Some((diff, i));
+                        }
+                    }
+                }
+                let acc = match best {
+                    Some((_, i)) => {
+                        used[i] = true;
+                        by_src.entry(incoming[i].attacker).or_default()
+                    }
+                    None => by_src.entry(0).or_default(),
+                };
+                acc.0 += 1;
+                acc.1 += ex.damage;
+                if let Some((_, i)) = best {
+                    acc.2 += incoming[i].damage;
                 }
             }
-            (received, transferred, hits)
+            let mut sources: Vec<GvgLinkSource> = by_src
+                .into_iter()
+                .map(|(id, (hits, transferred, received))| GvgLinkSource {
+                    id,
+                    nick: if id == 0 {
+                        "неизвестно".to_string()
+                    } else {
+                        nick_of(id)
+                    },
+                    class: class_of(id),
+                    hits,
+                    transferred,
+                    received,
+                })
+                .collect();
+            sources.sort_by(|a, b| {
+                b.transferred
+                    .cmp(&a.transferred)
+                    .then_with(|| b.hits.cmp(&a.hits))
+                    .then_with(|| a.nick.cmp(&b.nick))
+            });
+            (received, transferred, hits, sources)
         } else {
-            (0, 0, 0)
+            (0, 0, 0, Vec::new())
         };
         mass.push(GvgDragonMass {
             id: src,
@@ -5613,6 +5728,7 @@ fn dragon_extras(
             link_received,
             link_damage,
             link_hits,
+            link_sources,
         });
     }
     mass.sort_by(|a, b| {
@@ -5735,6 +5851,17 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
     } else {
         StatusIndex::default()
     };
+    // Окна «Смертельной связи»: self-эффект и длительность навыка.
+    let mut link_windows_by_src: HashMap<u32, Vec<(f64, f64, u32)>> = HashMap::new();
+    for e in &raw_effects {
+        if e.source != 0 && e.source == e.target && deadly_ids.contains(&e.skill) {
+            let duration = deadly_link_duration(e.skill);
+            link_windows_by_src
+                .entry(e.source)
+                .or_default()
+                .push((e.time, e.time + duration, e.skill));
+        }
+    }
     let recorder = recorder_identity(db, session_path).1;
     let self_by_stream = self_ids_by_stream(conn, sid, &raw_deaths, recorder);
 
@@ -5823,6 +5950,29 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
         if hits.is_empty() {
             continue;
         }
+        let first = hits
+            .iter()
+            .filter_map(|h| h.time)
+            .fold(f64::INFINITY, f64::min);
+        let first = if first.is_finite() { first } else { 0.0 };
+        // Перенесённый «Смертельной связью» удар приходит как обычная
+        // автоатака (skill=0, extra=0x10). В навыках по дракону показываем
+        // его отдельным навыком связи, а не автоатакой.
+        let hit_skill = |h: &Hit| -> u32 {
+            if h.extra == 0x10 && h.skill == 0 {
+                if let Some(t) = h.time {
+                    if let Some(list) = link_windows_by_src.get(&h.attacker) {
+                        if let Some((_, _, link_skill)) = list
+                            .iter()
+                            .find(|(start, end, _)| t >= *start - 0.01 && t <= *end + 0.01)
+                        {
+                            return *link_skill;
+                        }
+                    }
+                }
+            }
+            h.skill
+        };
 
         #[derive(Default)]
         struct P {
@@ -5832,6 +5982,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             dmg: u64,
             caps: usize,
             skills: HashMap<u32, usize>,
+            first_hit: Option<f64>,
         }
         let mut per: HashMap<u32, P> = HashMap::new();
         for h in &hits {
@@ -5842,7 +5993,10 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             p.dmg += h.damage;
             p.caps += (h.damage == CAP) as usize;
             if h.damage > 0 {
-                *p.skills.entry(h.skill).or_default() += 1;
+                if let Some(t) = h.time {
+                    p.first_hit = Some(p.first_hit.map_or(t, |v| v.min(t)));
+                }
+                *p.skills.entry(hit_skill(h)).or_default() += 1;
             }
         }
 
@@ -5899,6 +6053,9 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
                     },
                     caps: p.caps,
                     skills,
+                    first_hit_ts: p.first_hit,
+                    first_hit_text: p.first_hit.map(msk_time_ms).unwrap_or_default(),
+                    first_hit_spawn: None,
                 }
             })
             .collect();
@@ -5954,11 +6111,6 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             .collect();
 
         let pos_hits: Vec<&Hit> = hits.iter().cloned().filter(|h| h.damage > 0).collect();
-        let first = hits
-            .iter()
-            .filter_map(|h| h.time)
-            .fold(f64::INFINITY, f64::min);
-        let first = if first.is_finite() { first } else { 0.0 };
         let last_hit = pos_hits
             .iter()
             .chain(hits.iter())
@@ -6024,7 +6176,7 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
 
         let mut skill_agg: BTreeMap<u32, (usize, u64)> = BTreeMap::new();
         for h in &pos_hits {
-            let e = skill_agg.entry(h.skill).or_default();
+            let e = skill_agg.entry(hit_skill(h)).or_default();
             e.0 += 1;
             e.1 += h.damage;
         }
@@ -6076,6 +6228,13 @@ pub fn build(db: &Db, session_path: &str) -> Result<GvgReport, String> {
             .filter(|t| *t >= last_hit - 5.0 && *t <= last_hit + 3600.0);
         let spawn_time = spawn_ts.map(msk_time);
         let win_time = win_ts.map(msk_time);
+        // Через сколько секунд после появления дракона нанесён первый удар.
+        for row in &mut rows {
+            row.first_hit_spawn = match (spawn_ts, row.first_hit_ts) {
+                (Some(sp), Some(fh)) => Some(fh - sp),
+                _ => None,
+            };
+        }
         // Ноль времени подробностей — первый удар по дракону.
         let pre_start = (first - 25.0).max(prev_end);
         let (casualties, controls, mass) = dragon_extras(
@@ -6925,6 +7084,28 @@ fn who(nick: &str, id: u32) -> String {
     } else {
         nick.to_string()
     }
+}
+
+fn link_sources_text(x: &GvgDragonMass) -> String {
+    if x.link_sources.is_empty() {
+        return String::new();
+    }
+    x.link_sources
+        .iter()
+        .map(|s| {
+            format!(
+                "{}×{}{}",
+                who(&s.nick, s.id),
+                s.hits,
+                if s.transferred > 0 {
+                    format!(" ({})", num(s.transferred))
+                } else {
+                    String::new()
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn safe_file(name: &str) -> String {
@@ -7979,7 +8160,7 @@ fn export_report(
         for d in &ev.dragons {
         let head = vec![
             "№", "Игрок", "ID", "Класс", "Клан", "Записей урона", "Попадание", "Нулевых",
-            "Урон", "Доля", "×100 000", "Навыки",
+            "Урон", "Доля", "×100 000", "Первый удар", "От появления, с", "Навыки",
         ]
         .into_iter()
         .map(String::from)
@@ -8000,6 +8181,8 @@ fn export_report(
                     p.damage.to_string(),
                     format!("{:.1}%", p.share),
                     p.caps.to_string(),
+                    p.first_hit_text.clone(),
+                    p.first_hit_spawn.map(|v| format!("{v:.3}")).unwrap_or_default(),
                     p.skills.clone(),
                 ]
             })
@@ -8022,7 +8205,7 @@ fn export_report(
             "Событие", "Дракон", "Таблица", "Игрок", "ID", "Класс", "Клан", "Цель",
             "Секунда", "До", "Длит.", "Убийца", "Урон по дракону", "Контроль", "Навык",
             "ID навыка", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Связь",
-            "Получено", "Перенесено",
+            "Получено", "Перенесено", "Ударов связи", "От кого",
         ]
         .into_iter()
         .map(String::from)
@@ -8048,6 +8231,8 @@ fn export_report(
                         x.killer_nick.clone(),
                         x.damage.to_string(),
                         x.control.clone(),
+                        empty(),
+                        empty(),
                         empty(),
                         empty(),
                         empty(),
@@ -8084,6 +8269,8 @@ fn export_report(
                         empty(),
                         empty(),
                         empty(),
+                        empty(),
+                        empty(),
                     ]);
                 }
                 for x in &d.mass {
@@ -8111,6 +8298,8 @@ fn export_report(
                         if x.deadly { "да" } else { "нет" }.to_string(),
                         x.link_received.to_string(),
                         x.link_damage.to_string(),
+                        x.link_hits.to_string(),
+                        link_sources_text(x),
                     ]);
                 }
             }
@@ -8458,6 +8647,8 @@ fn export_report(
                             if x.deadly { "да" } else { "нет" }.to_string(),
                             x.link_received.to_string(),
                             x.link_damage.to_string(),
+                            x.link_hits.to_string(),
+                            link_sources_text(x),
                         ]
                     })
                     .collect::<Vec<_>>();
@@ -8465,7 +8656,7 @@ fn export_report(
                     md,
                     "\n#### Массовые навыки\n\n{}",
                     md_table(
-                        &["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Смертельная связь", "Получено", "Перенесено"],
+                        &["Игрок", "Класс · клан", "Навык", "Целей", "Всплеск 2 с", "По дракону", "Источник", "Секунда", "Смертельная связь", "Получено", "Перенесено", "Ударов связи", "От кого"],
                         &rows
                     )
                 );
@@ -12534,6 +12725,9 @@ mod tests {
                     share: 0.0,
                     caps: 0,
                     skills: String::new(),
+                    first_hit_ts: None,
+                    first_hit_text: String::new(),
+                    first_hit_spawn: None,
                 })
                 .collect(),
             chart: Vec::new(),
@@ -12768,7 +12962,7 @@ mod tests {
         c.execute(
             &format!(
                 "INSERT INTO damage_hits(session_id,\"offset\",time,attacker,target,skill,damage,flag,extra,variant,stream) VALUES
-                 (1,206,1796577447.0,50,20,1002,400,0,0,0,0),
+                 (1,206,1796577447.0,50,20,1002,400,0,0,1,0),
                  (1,207,1796577447.0,20,{mob},0,300,0,16,1,0)"
             ),
             [],
@@ -12829,6 +13023,26 @@ mod tests {
         assert_eq!(deadly.link_received, 400);
         assert_eq!(deadly.link_damage, 300);
         assert_eq!(deadly.link_hits, 1);
+        assert_eq!(deadly.link_sources.len(), 1);
+        assert_eq!(deadly.link_sources[0].id, 50);
+        assert_eq!(deadly.link_sources[0].hits, 1);
+        assert_eq!(deadly.link_sources[0].transferred, 300);
+        assert_eq!(deadly.link_sources[0].received, 400);
+        // Перенесённый удар показывается в навыках дракона отдельной связью,
+        // а не автоатакой.
+        let link_skill = d
+            .skills
+            .iter()
+            .find(|s| s.id == 33720)
+            .expect("связь в навыках по дракону");
+        assert_eq!(link_skill.hits, 1);
+        assert_eq!(link_skill.damage, 300);
+        assert!(!d.skills.iter().any(|s| s.id == 0));
+        let p20 = d.all_players.iter().find(|p| p.id == 20).unwrap();
+        assert!(p20.skills.contains("Смертельная связь×1"), "{}", p20.skills);
+        assert!(p20.first_hit_ts.is_some());
+        assert!(!p20.first_hit_text.is_empty());
+        assert!(p20.first_hit_spawn.is_some());
         // Известный массовый навык из списка по врагу.
         assert!(d
             .mass
@@ -12857,6 +13071,12 @@ mod tests {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
         assert!(details.contains("павшие") && details.contains("массовые"), "{details}");
+        assert!(details.contains("Ударов связи") && details.contains("От кого"), "{details}");
+        let widths: Vec<usize> = details
+            .lines()
+            .map(|l| l.trim_start_matches('\u{feff}').split(';').count())
+            .collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}");
         let md = files
             .iter()
             .find(|p| p.ends_with("ГВГ_разбор.md"))
@@ -12864,6 +13084,7 @@ mod tests {
             .unwrap_or_default();
         assert!(md.contains("#### Не смогли бить дракона"), "{md}");
         assert!(md.contains("#### Массовые навыки"), "{md}");
+        assert!(md.contains("Ударов связи") && md.contains("От кого"), "{md}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

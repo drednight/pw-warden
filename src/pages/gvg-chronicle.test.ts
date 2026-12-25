@@ -135,7 +135,7 @@ const data: ChronicleData = {
             ],
             top_players: [],
             all_players: [
-              { rank: 1, id: 1, nick: "Герой", class: "Воин", clan: "Eternals", recs: 1, pos: 5, zero: 0, damage: 200000, share: 66.7, caps: 0, skills: "" },
+              { rank: 1, id: 1, nick: "Герой", class: "Воин", clan: "Eternals", recs: 1, pos: 5, zero: 0, damage: 200000, share: 66.7, caps: 0, skills: "", first_hit_ts: 1001.626, first_hit_text: "20:00:01.626", first_hit_spawn: 1.626 },
             ],
             skills: [],
             killer: "Герой",
@@ -146,7 +146,7 @@ const data: ChronicleData = {
               { source: 2, source_nick: "Враг", source_class: "Маг", source_clan: "Aura", target: 3, target_nick: "Упавший", target_class: "Маг", target_clan: "Eternals", skill: 1826, skill_name: "Колдовство", control: "Колдовство", from: -2.201, to: 3.35, duration: 5.551 },
             ],
             mass: [
-              { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 1839, skill_name: "Яньфу - Смертельная связь", targets: 1, on_dragon: true, burst: 1, source: "связь", at: 2.1, deadly: true, link_received: 987, link_damage: 654, link_hits: 2 },
+              { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 1839, skill_name: "Яньфу - Смертельная связь", targets: 1, on_dragon: true, burst: 1, source: "связь", at: 2.1, deadly: true, link_received: 987, link_damage: 654, link_hits: 2, link_sources: [{ id: 3, nick: "Упавший", class: "Маг", hits: 2, transferred: 654, received: 987 }] },
               { id: 2, nick: "Враг", class: "Маг", clan: "Aura", skill: 3568, skill_name: "Великое рассеивание", targets: 3, on_dragon: true, burst: 3, source: "данные+список", at: 5.2, deadly: false },
               { id: 5, nick: "Враг2", class: "Маг", clan: "Aura", skill: 3754, skill_name: "Великое изгнание", targets: 2, on_dragon: false, burst: 2, source: "список", at: -3.5, deadly: false },
             ],
@@ -488,8 +488,8 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(md).toContain("#### Контроль");
     expect(md).toContain("| -02.201 |");
     expect(md).toContain("#### Смертельная связь");
-    expect(md).toContain("| Получено | Перенесено |");
-    expect(md).toContain("| 987 | 654 |");
+    expect(md).toContain("| Получено | Перенесено | Ударов | От кого |");
+    expect(md).toContain("| 987 | 654 | 2 | Упавший×2 (654) |");
     expect(md).toContain("Великое рассеивание");
     expect(md).toContain("| Герой |");
     expect(md).toContain("| 00:12 | Герой | Враг | Aura |");
@@ -513,8 +513,11 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(html).toContain("Смертельная связь");
     expect(html).toContain("Получено");
     expect(html).toContain("Перенесено");
+    expect(html).toContain("Ударов");
+    expect(html).toContain("От кого");
     expect(html).toContain("987");
     expect(html).toContain("654");
+    expect(html).toContain("Упавший×2 (654)");
     expect(html).toContain("Великое изгнание");
     expect(html).toContain("Великое рассеивание");
     expect(html).toContain("Враг2");
@@ -567,6 +570,8 @@ describe("ГВГ · Хроника: экспорт", () => {
     expect(html).toContain("Смертельная связь · по драконам");
     expect(html).toContain("Получено");
     expect(html).toContain("Перенесено");
+    expect(html).toContain("Ударов");
+    expect(html).toContain("От кого");
     expect(html).not.toContain("Игроки · топ по урону");
   });
 
@@ -662,6 +667,12 @@ describe("Дракон подробно: без скрытий, чекбоксо
     expect(all).toContain("--c:#ff7a70");
     expect(all).toContain("Богов (Покров света)");
     expect(all).toContain("использовано богов (Покров света): 3");
+    expect(all).toContain("Первый удар (от спавна)");
+    expect(all).toContain("20:00:01.626 (+1.626 с)");
+    expect(all).toContain("Смертельная связь");
+    expect(all).toContain("Упавший×2 (654)");
+    // Печатный HTML не разрывает заголовок таблицы от самой таблицы.
+    expect(buildTablePrintHtml("Тест", "Подпись", all, "", "")).toContain(".chr-table-title { break-after: avoid");
     // В таблице «Дракон подробно» массовые навыки идут от минуса к плюсу.
     const massHtml = all.slice(all.indexOf("Массовые навыки ·"));
     expect(massHtml.indexOf("-03.500")).toBeGreaterThan(-1);
