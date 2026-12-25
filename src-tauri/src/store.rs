@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{Character, CharacterStats, EquipmentItem, Guild, Stone, TableData};
 
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// Сколько автоматических бэкапов перед пересборкой хранить.
 const KEEP_AUTO_BACKUPS: usize = 5;
@@ -313,9 +313,76 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), String> {
         // Таблица character_stats (характеристики из карточки cmd 273).
         version = 22;
     }
+    if version < 23 {
+        // Питомцы и призывы (таблица `питомцы.csv`): для уже
+        // импортированных записей заполняем метаданные без переразбора.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pets (
+                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                wid INTEGER NOT NULL,
+                owner_id INTEGER NOT NULL DEFAULT 0,
+                owner_nick TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '',
+                template INTEGER NOT NULL DEFAULT 0,
+                pet_name TEXT NOT NULL DEFAULT '',
+                skills TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (session_id, wid)
+             );",
+        )
+        .map_err(|e| e.to_string())?;
+        if let Ok(mut stmt) = conn.prepare("SELECT id,path FROM sessions") {
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            for (sid, path) in rows {
+                let tables = Path::new(&path).join("таблицы");
+                let _ = ingest_pets_table(conn, sid, &tables);
+            }
+        }
+        version = 23;
+    }
     if version != from {
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
             .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Загрузить метаданные питомцев записи из `таблицы/питомцы.csv`.
+fn ingest_pets_table(conn: &Connection, sid: i64, tables: &Path) -> Result<(), String> {
+    let Some((h, rows)) = read_table(&tables.join("питомцы.csv")) else {
+        return Ok(());
+    };
+    let c_wid = col(&h, "WID");
+    let c_owner = col(&h, "Владелец");
+    let c_owner_nick = col(&h, "Владелец ник");
+    let c_kind = col(&h, "Вид");
+    let c_template = col(&h, "Шаблон");
+    let c_name = col(&h, "Кличка");
+    let c_skills = col(&h, "Навыки");
+    for r in &rows {
+        let Ok(wid) = text(r, c_wid).parse::<i64>() else {
+            continue;
+        };
+        if wid <= 0 {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO pets(session_id,wid,owner_id,owner_nick,kind,template,pet_name,skills)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                sid,
+                wid,
+                text(r, c_owner).parse::<i64>().unwrap_or(0),
+                text(r, c_owner_nick),
+                text(r, c_kind),
+                text(r, c_template).parse::<i64>().unwrap_or(0),
+                text(r, c_name),
+                text(r, c_skills),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -877,6 +944,17 @@ impl Db {
                     name TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT '',
                     priority INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS pets (
+                    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    wid INTEGER NOT NULL,
+                    owner_id INTEGER NOT NULL DEFAULT 0,
+                    owner_nick TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    template INTEGER NOT NULL DEFAULT 0,
+                    pet_name TEXT NOT NULL DEFAULT '',
+                    skills TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (session_id, wid)
                  );
                  CREATE TABLE IF NOT EXISTS manual_overrides (
                     entity TEXT NOT NULL,
@@ -1512,6 +1590,7 @@ impl Db {
             "structure_targets",
             "machine_binds",
             "machine_controls",
+            "pets",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), params![sid])
                 .map_err(|e| e.to_string())?;
@@ -1781,6 +1860,11 @@ impl Db {
                 .map_err(|e| e.to_string())?;
             }
         }
+
+        // Питомцы и призывы из таблицы `питомцы.csv`: WID → владелец, вид,
+        // кличка и навыки. Нужны ГВГ-отчётам для отдельной подписи
+        // «Великий Баобао (Нaглocть)» и разведения урона питомца и владельца.
+        ingest_pets_table(&tx, sid, &tables)?;
 
         if crate::settings::Settings::load().store_chat {
             if let Some((h, rows)) = read_table(&dir.join("чат_весь.csv")) {

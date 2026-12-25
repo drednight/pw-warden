@@ -7522,6 +7522,30 @@ mod tests {
         }
     }
 
+    /// Дамп полной хроники ГВГ в JSON для проверки/генерации PDF:
+    /// `PW_GVG_CHRONICLE_OUT="...json" PW_GVG_SESSIONS_JSON='["..."]' PW_GVG_PERIOD="22:00" cargo test --lib dump_gvg_chronicle_if_requested -- --nocapture`.
+    #[test]
+    fn dump_gvg_chronicle_if_requested() {
+        let Ok(out) = std::env::var("PW_GVG_CHRONICLE_OUT") else {
+            return;
+        };
+        let sessions: Vec<String> = serde_json::from_str(
+            &std::env::var("PW_GVG_SESSIONS_JSON").expect("PW_GVG_SESSIONS_JSON"),
+        )
+        .expect("sessions json");
+        let period = std::env::var("PW_GVG_PERIOD").unwrap_or_default();
+        let mut db = store::Db::open().unwrap();
+        db.ensure_synced().unwrap();
+        let ch = gvg::chronicle(&db, &sessions, &period).unwrap();
+        std::fs::write(&out, serde_json::to_string(&ch).unwrap()).unwrap();
+        println!(
+            "хроника: событий {}, игроков {}, смертей {}",
+            ch.report.events.len(),
+            ch.players.players.len(),
+            ch.deaths.deaths.len()
+        );
+    }
+
     /// Проверка живой расшифровки на готовом pcap:
     /// `PW_LIVE_REPLAY=1 PW_LIVE_PCAP="...\запись.pcap" cargo test --lib live_decode_replay_if_requested -- --nocapture`.
     #[test]
